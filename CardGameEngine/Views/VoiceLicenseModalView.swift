@@ -140,7 +140,7 @@ public struct VoiceLicenseModalView: View {
 
                         Text(licenseService.isVoiceUnlocked
                              ? "Nhập Key gia hạn do Admin cấp. Thời gian mới sẽ tự động được cộng dồn vào hạn hiện tại."
-                             : "Dán Key kích hoạt do Admin cấp vào ô dưới và bấm Kích Hoạt (yêu cầu bật mạng lần đầu).")
+                             : "Dán Key kích hoạt do Admin cấp vào ô dưới và bấm Kích Hoạt.")
                             .font(.caption)
                             .foregroundColor(.secondary)
 
@@ -195,7 +195,7 @@ public struct VoiceLicenseModalView: View {
                             Image(systemName: "wifi")
                                 .foregroundColor(.secondary)
                                 .font(.caption)
-                            Text("Chỉ cần bật mạng khi bấm Kích Hoạt / Gia Hạn. Sau đó sử dụng Offline 100%.")
+                            Text("Trạng thái bản quyền được kiểm tra và đồng bộ trực tiếp từ máy chủ.")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -236,6 +236,9 @@ public struct VoiceLicenseModalView: View {
             .navigationBarItems(trailing: Button("Đóng") {
                 presentationMode.wrappedValue.dismiss()
             })
+            .onAppear {
+                licenseService.syncLicenseStatusFromServer(serverUrl: serverUrl)
+            }
             .alert(isPresented: $showAlert) {
                 Alert(title: Text(alertTitle), message: Text(alertMessage), dismissButton: .default(Text("OK")))
             }
@@ -254,10 +257,13 @@ public struct VoiceLicenseModalView: View {
                 isProcessing = false
                 switch result {
                 case .success(let msg):
-                    alertTitle = "Thành Công"
-                    alertMessage = msg
-                    showAlert = true
                     inputKey = ""
+                    // Xin quyền Micro & Nhận diện giọng nói liền nếu máy chưa cấp
+                    licenseService.requestVoicePermissionsIfNeeded { _ in
+                        alertTitle = "Thành Công"
+                        alertMessage = msg
+                        showAlert = true
+                    }
                 case .failure(let error):
                     alertTitle = "Gia Hạn Thất Bại"
                     alertMessage = error.localizedDescription
@@ -270,10 +276,13 @@ public struct VoiceLicenseModalView: View {
                 isProcessing = false
                 switch result {
                 case .success(let msg):
-                    alertTitle = "Kích Hoạt Thành Công"
-                    alertMessage = "\(msg)\nBây giờ bạn có thể tắt mạng và sử dụng Giọng Nói hoàn toàn Offline."
-                    showAlert = true
                     inputKey = ""
+                    // Kích key xong -> hỏi quyền Micro & Nhận diện giọng nói liền lập tức!
+                    licenseService.requestVoicePermissionsIfNeeded { _ in
+                        alertTitle = "Kích Hoạt Thành Công"
+                        alertMessage = "\(msg)\nĐã đồng bộ bản quyền từ máy chủ và sẵn sàng sử dụng Giọng Nói."
+                        showAlert = true
+                    }
                 case .failure(let error):
                     alertTitle = "Kích Hoạt Thất Bại"
                     alertMessage = error.localizedDescription

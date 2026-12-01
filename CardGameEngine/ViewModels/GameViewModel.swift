@@ -210,6 +210,20 @@ public class GameViewModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .licenseLost)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                if self.sherpaService.isRecording || self.voiceService.isRecording {
+                    self.sherpaService.stopRecording()
+                    self.voiceService.stopRecording(callEndAudio: false)
+                }
+                if self.isVoiceMode {
+                    self.isVoiceMode = false
+                }
+                self.voiceBannerText = "🔒 Bản quyền giọng nói không còn hiệu lực trên máy chủ."
+            }
+            .store(in: &cancellables)
         if self.isLiveSyncEnabled {
             startLiveSyncSession()
         }
@@ -804,16 +818,58 @@ public class GameViewModel: ObservableObject {
                 }
             }
         } else {
-            // Kiểm tra Bản quyền giọng nói theo máy (chạy Offline 100%)
-            LicenseService.shared.checkLicenseOffline()
+            // Kiểm tra trạng thái Bản quyền trực tiếp từ Server (không mở khóa từ token cũ trong máy)
             if !LicenseService.shared.isVoiceUnlocked {
-                self.showVoiceLicenseModal = true
+                self.voiceBannerText = "🔄 Đang kiểm tra bản quyền từ máy chủ..."
+                LicenseService.shared.syncLicenseStatusFromServer(promptPermissionsIfActive: true) { [weak self] unlocked in
+                    guard let self = self else { return }
+                    if unlocked {
+                        self.voiceBannerText = nil
+                        self.startVoiceRecordingNow()
+                    } else {
+                        self.voiceBannerText = nil
+                        self.showVoiceLicenseModal = true
+                    }
+                }
                 return
             }
 
-            if sherpaService.isModelLoaded {
-                self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
-                self.sherpaService.startRecording(
+            // Đang mở khóa trên RAM -> bật mic tức thì & đồng bộ kiểm tra nền với Server (nếu Admin vừa xóa key sẽ tự dừng mic ngay)
+            LicenseService.shared.syncLicenseStatusFromServer()
+            startVoiceRecordingNow()
+        }
+    }
+
+    private func startVoiceRecordingNow() {
+        if sherpaService.isModelLoaded {
+            self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
+            self.sherpaService.startRecording(
+                onResult: { [weak self] spokenText, segmentID in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.processSpokenVoice(spokenText, segmentID: segmentID)
+                    }
+                },
+                onError: { [weak self] errorMsg in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.voiceBannerText = errorMsg
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                            if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                                self?.voiceBannerText = nil
+                            }
+                        }
+                    }
+                }
+            )
+            return
+        }
+
+        voiceService.requestAuthorization { [weak self] authorized in
+            guard let self = self else { return }
+            if authorized {
+                self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
+                self.voiceService.startRecording(
                     onResult: { [weak self] spokenText, segmentID in
                         DispatchQueue.main.async {
                             guard let self = self else { return }
@@ -832,36 +888,8 @@ public class GameViewModel: ObservableObject {
                         }
                     }
                 )
-                return
-            }
-
-            voiceService.requestAuthorization { [weak self] authorized in
-
-                guard let self = self else { return }
-                if authorized {
-                    self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
-                    self.voiceService.startRecording(
-                        onResult: { [weak self] spokenText, segmentID in
-                            DispatchQueue.main.async {
-                                guard let self = self else { return }
-                                self.processSpokenVoice(spokenText, segmentID: segmentID)
-                            }
-                        },
-                        onError: { [weak self] errorMsg in
-                            DispatchQueue.main.async {
-                                guard let self = self else { return }
-                                self.voiceBannerText = errorMsg
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                                    if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                        self?.voiceBannerText = nil
-                                    }
-                                }
-                            }
-                        }
-                    )
-                } else {
-                    self.voiceBannerText = "Chưa cấp quyền microphone/nhận diện giọng nói."
-                }
+            } else {
+                self.voiceBannerText = "Chưa cấp quyền microphone/nhận diện giọng nói."
             }
         }
     }

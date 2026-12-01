@@ -40,6 +40,10 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     public init() {
         targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
         initModelAsync()
+        NotificationCenter.default.addObserver(forName: .licenseLost, object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.isRecording else { return }
+            self.stopRecording()
+        }
     }
     
     /// Tìm file mô hình trong App Bundle
@@ -152,6 +156,32 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         guard !isRecording else { return }
         
         let audioSession = AVAudioSession.sharedInstance()
+        switch audioSession.recordPermission {
+        case .denied:
+            let msg = "Quyền micro bị từ chối. Vui lòng bật Micro trong Cài đặt iPhone để nói bài."
+            self.errorMessage = msg
+            onError?(msg)
+            return
+        case .undetermined:
+            audioSession.requestRecordPermission { [weak self] granted in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if granted {
+                        self.startRecording(onResult: onResult, onError: onError)
+                    } else {
+                        let msg = "Chưa cấp quyền micro. Vui lòng cho phép Micro để nói bài."
+                        self.errorMessage = msg
+                        onError?(msg)
+                    }
+                }
+            }
+            return
+        case .granted:
+            break
+        @unknown default:
+            break
+        }
+        
         do {
             try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .allowBluetooth, .defaultToSpeaker])
             try? audioSession.setPreferredSampleRate(16000.0)

@@ -1,6 +1,8 @@
 import Foundation
 import Combine
-import CommonCrypto
+import UIKit
+import AVFoundation
+import Speech
 
 public enum LicenseStatus {
     case unactivated
@@ -12,16 +14,17 @@ public extension Notification.Name {
     static let licenseLost = Notification.Name("LicenseServiceLicenseLost")
 }
 
-/// LicenseService quản lý bản quyền Giọng nói:
-/// - Kích hoạt lần đầu / Gia hạn: Cần mạng kết nối Server
-/// - Khi sử dụng Giọng nói: Hoàn toàn 100% OFFLINE (không gửi request mạng)
+/// LicenseService quản lý bản quyền Giọng nói theo trạng thái trực tiếp từ Server:
+/// - KHÔNG lưu token mở khóa trong Keychain máy (tránh máy bị Admin xóa key vẫn mở khóa được).
+/// - Tự động đồng bộ trạng thái từ GET /api/license/status/:deviceFingerprint khi mở app,
+///   khi quay lại app, khi bấm mic và định kỳ mỗi 30 giây.
 public class LicenseService: ObservableObject {
     public static let shared = LicenseService()
 
-    private let licenseTokenKey = "voice_license_token"
-    private let licenseDataKey = "voice_license_data_json"
-    private let lastClockTimestampKey = "voice_license_last_clock_timestamp"
-    private let licenseSecretKey = "VOICE_LICENSE_MASTER_HMAC_KEY_SECURE_2026"
+    // Các key Keychain cũ cần dọn sạch để không còn tồn dư bản quyền lưu cục bộ
+    private let legacyLicenseTokenKey = "voice_license_token"
+    private let legacyLicenseDataKey = "voice_license_data_json"
+    private let legacyLicenseOwnerKey = "voice_license_owner_username"
 
     public static let defaultServerUrl = "http://157.66.100.10:4000"
 
@@ -30,101 +33,278 @@ public class LicenseService: ObservableObject {
     @Published public var registeredAtDate: Date? = nil
     @Published public var expiresAtDate: Date? = nil
     @Published public var isLifetime: Bool = false
-    @Published public var remainingTimeText: String = "Chưa kích hoạt"
+    @Published public var remainingTimeText: String = "Đang kiểm tra máy chủ..."
     @Published public var statusMessage: String = ""
+    @Published public var isSyncingFromServer: Bool = false
 
     private var timer: Timer?
+    private var lastServerVerifiedAt: Date? = nil
+    private var lastSyncAttemptAt: Date? = nil
+    private var consecutiveNetworkFailures: Int = 0
+    private var activeObserver: NSObjectProtocol?
 
     private init() {
-        checkLicenseOffline()
+        purgeLegacyLocalLicenseStorage()
         startPeriodicCheck()
+
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, AppAuthManager.shared.isAuthenticated else { return }
+            self.syncLicenseStatusFromServer()
+        }
     }
 
     deinit {
         timer?.invalidate()
+        if let obs = activeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    /// Xóa bỏ hoàn toàn dữ liệu bản quyền lưu cục bộ cũ trong Keychain
+    private func purgeLegacyLocalLicenseStorage() {
+        KeychainManager.shared.delete(key: legacyLicenseTokenKey)
+        KeychainManager.shared.delete(key: legacyLicenseDataKey)
+        KeychainManager.shared.delete(key: legacyLicenseOwnerKey)
     }
 
     private func startPeriodicCheck() {
-        timer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
-            self?.checkLicenseOffline()
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            guard let self = self, AppAuthManager.shared.isAuthenticated else { return }
+            self.syncLicenseStatusFromServer()
         }
     }
 
-    private let licenseOwnerKey = "voice_license_owner_username"
-
-    /// Ghi nhận tài khoản sở hữu bản quyền hiện tại
+    /// Giữ tương thích chữ ký cũ (không lưu owner vào Keychain nữa)
     public func bindLicenseToCurrentUser() {
-        if let user = AppAuthManager.shared.currentUsername {
-            KeychainManager.shared.save(key: licenseOwnerKey, value: user)
-        }
+        purgeLegacyLocalLicenseStorage()
     }
 
-    /// Xóa bản quyền nếu tài khoản đăng nhập khác chủ sở hữu bản quyền đã lưu
+    /// Xóa trạng thái bản quyền trên RAM khi đổi tài khoản
     public func clearLicenseIfOwnerMismatch(currentUser: String) {
-        if let owner = KeychainManager.shared.load(key: licenseOwnerKey), owner == currentUser { return }
         clearLicense()
     }
 
-    /// Xóa toàn bộ bản quyền trên máy (về trạng thái chưa kích hoạt)
+    /// Khóa bản quyền ngay lập tức trên RAM và dọn sạch Keychain cũ
     public func clearLicense() {
-        KeychainManager.shared.delete(key: licenseTokenKey)
-        KeychainManager.shared.delete(key: licenseDataKey)
-        KeychainManager.shared.delete(key: licenseOwnerKey)
-        checkLicenseOffline()
+        purgeLegacyLocalLicenseStorage()
+        lastServerVerifiedAt = nil
+        consecutiveNetworkFailures = 0
+        applyLockedState(status: .unactivated, text: "Chưa kích hoạt")
     }
 
-    /// Kiểm tra bản quyền hoàn toàn Offline từ iOS Keychain (không cần kết nối mạng)
+    /// Kiểm tra nhanh trạng thái hiện tại trên RAM (từ lần đồng bộ Server gần nhất)
+    /// và tự kích hoạt đồng bộ lại từ Server nếu đã quá 5 giây.
     public func checkLicenseOffline() {
-        guard let token = KeychainManager.shared.load(key: licenseTokenKey), !token.isEmpty else {
-            DispatchQueue.main.async {
-                self.isVoiceUnlocked = false
-                NotificationCenter.default.post(name: .licenseLost, object: nil)
-                self.licenseStatus = .unactivated
-                self.remainingTimeText = "Chưa kích hoạt"
+        if isVoiceUnlocked {
+            if !isLifetime, let exp = expiresAtDate, Date() > exp {
+                applyLockedState(status: .expired(expiredAt: exp), text: "Đã hết hạn vào: \(formatDate(exp))")
+                return
             }
+            if !isLifetime, let exp = expiresAtDate {
+                DispatchQueue.main.async {
+                    self.remainingTimeText = self.formatRemainingTime(from: Date(), to: exp)
+                }
+            }
+        }
+
+        let shouldResync: Bool
+        if let lastAttempt = lastSyncAttemptAt {
+            shouldResync = Date().timeIntervalSince(lastAttempt) > 5.0
+        } else {
+            shouldResync = true
+        }
+        if shouldResync && AppAuthManager.shared.isAuthenticated {
+            syncLicenseStatusFromServer()
+        }
+    }
+
+    /// Hỏi trực tiếp trạng thái bản quyền từ Server (GET /api/license/status/:deviceFingerprint)
+    public func syncLicenseStatusFromServer(
+        serverUrl: String? = nil,
+        authToken: String? = nil,
+        promptPermissionsIfActive: Bool = false,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let baseRaw = serverUrl ?? AppAuthManager.shared.serverURL
+        let cleanUrl = AppAuthManager.normalizeURL(baseRaw.isEmpty ? LicenseService.defaultServerUrl : baseRaw)
+        let myFingerprint = DeviceIdentityService.shared.getDeviceFingerprint()
+        let encodedFp = myFingerprint.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? myFingerprint
+
+        guard let url = URL(string: "\(cleanUrl)/api/license/status/\(encodedFp)") else {
+            DispatchQueue.main.async { completion?(self.isVoiceUnlocked) }
             return
         }
 
-        let myFingerprint = DeviceIdentityService.shared.getDeviceFingerprint()
-        let verifyResult = verifyOfflineToken(token: token, expectedFingerprint: myFingerprint)
-
+        lastSyncAttemptAt = Date()
         DispatchQueue.main.async {
-            if verifyResult.valid {
-                self.isVoiceUnlocked = true
-                self.registeredAtDate = verifyResult.registeredAt
-                self.expiresAtDate = verifyResult.expiresAt
-                self.isLifetime = verifyResult.isLifetime
+            self.isSyncingFromServer = true
+        }
 
-                if verifyResult.isLifetime {
-                    self.licenseStatus = .active(expiresAt: verifyResult.expiresAt ?? Date(), isLifetime: true)
-                    self.remainingTimeText = "Vĩnh viễn (Lifetime)"
-                } else if let exp = verifyResult.expiresAt {
-                    self.licenseStatus = .active(expiresAt: exp, isLifetime: false)
-                    self.remainingTimeText = self.formatRemainingTime(from: Date(), to: exp)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 8.0)
+        request.httpMethod = "GET"
+        let resolvedToken = authToken ?? AppAuthManager.shared.authToken
+        if let token = resolvedToken, !token.isEmpty {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+
+            DispatchQueue.main.async {
+                self.isSyncingFromServer = false
+
+                guard error == nil,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    self.consecutiveNetworkFailures += 1
+                    let verifiedExpired: Bool
+                    if let lastOk = self.lastServerVerifiedAt {
+                        verifiedExpired = Date().timeIntervalSince(lastOk) > 60.0
+                    } else {
+                        verifiedExpired = true
+                    }
+
+                    // Nếu chưa từng xác thực từ Server hoặc mất mạng liên tiếp (>= 2 lần / > 60s) -> khóa giọng nói
+                    if self.consecutiveNetworkFailures >= 2 || verifiedExpired {
+                        self.applyLockedState(status: .unactivated, text: "Cần kết nối mạng để xác thực máy chủ")
+                    }
+                    completion?(self.isVoiceUnlocked)
+                    return
                 }
-            } else {
-                self.isVoiceUnlocked = false
-                // Mất bản quyền: dừng ngay mọi hoạt động mic đang chạy
-                NotificationCenter.default.post(name: .licenseLost, object: nil)
-                if let exp = verifyResult.expiresAt {
-                    self.licenseStatus = .expired(expiredAt: exp)
-                    self.remainingTimeText = "Đã hết hạn vào: \(self.formatDate(exp))"
-                } else {
-                    self.licenseStatus = .unactivated
-                    self.remainingTimeText = verifyResult.error ?? "Chưa kích hoạt"
+
+                self.consecutiveNetworkFailures = 0
+
+                let registered = json["registered"] as? Bool ?? false
+                let isUsed = json["isUsed"] as? Bool ?? false
+                let isExpired = json["isExpired"] as? Bool ?? false
+                let life = json["isLifetime"] as? Bool ?? false
+                let regDate = self.parseISODate(json["registeredAt"] as? String)
+                let expDate = self.parseISODate(json["expiresAt"] as? String)
+
+                // Key bị Admin xóa trên Server hoặc chưa kích hoạt
+                if !registered || !isUsed {
+                    self.lastServerVerifiedAt = nil
+                    self.applyLockedState(status: .unactivated, text: "Chưa kích hoạt")
+                    completion?(false)
+                    return
                 }
+
+                // Key đã hết hạn
+                if isExpired || (!life && expDate != nil && expDate! < Date()) {
+                    self.lastServerVerifiedAt = nil
+                    let exp = expDate ?? Date()
+                    self.applyLockedState(status: .expired(expiredAt: exp), text: "Đã hết hạn vào: \(self.formatDate(exp))")
+                    completion?(false)
+                    return
+                }
+
+                // Hợp lệ từ Server -> mở khóa trên RAM (không lưu xuống Keychain)
+                self.applyUnlockedState(registeredAt: regDate, expiresAt: expDate, isLifetime: life)
+                if promptPermissionsIfActive {
+                    self.requestVoicePermissionsIfNeeded()
+                }
+                completion?(true)
             }
+        }.resume()
+    }
+
+    private func applyUnlockedState(registeredAt: Date?, expiresAt: Date?, isLifetime: Bool) {
+        self.lastServerVerifiedAt = Date()
+        self.consecutiveNetworkFailures = 0
+        self.isVoiceUnlocked = true
+        self.registeredAtDate = registeredAt
+        self.expiresAtDate = expiresAt
+        self.isLifetime = isLifetime
+
+        if isLifetime {
+            self.licenseStatus = .active(expiresAt: expiresAt ?? Date(), isLifetime: true)
+            self.remainingTimeText = "Vĩnh viễn (Lifetime)"
+        } else if let exp = expiresAt {
+            self.licenseStatus = .active(expiresAt: exp, isLifetime: false)
+            self.remainingTimeText = self.formatRemainingTime(from: Date(), to: exp)
+        } else {
+            self.licenseStatus = .active(expiresAt: Date(), isLifetime: false)
+            self.remainingTimeText = "Đang hoạt động"
         }
     }
 
-    /// Kích hoạt bản quyền qua Server (CẦN MẠNG LẦN ĐẦU)
+    private func applyLockedState(status: LicenseStatus, text: String) {
+        let update = {
+            let wasUnlocked = self.isVoiceUnlocked
+            self.isVoiceUnlocked = false
+            self.licenseStatus = status
+            self.remainingTimeText = text
+            switch status {
+            case .unactivated:
+                self.registeredAtDate = nil
+                self.expiresAtDate = nil
+                self.isLifetime = false
+            case .expired(let exp):
+                self.expiresAtDate = exp
+                self.isLifetime = false
+            case .active:
+                break
+            }
+            if wasUnlocked {
+                NotificationCenter.default.post(name: .licenseLost, object: nil)
+            }
+        }
+        if Thread.isMainThread {
+            update()
+        } else {
+            DispatchQueue.main.async(execute: update)
+        }
+    }
+
+    /// Xin tuần tự quyền Micro và quyền Nhận diện giọng nói ngay lập tức nếu máy chưa cấp
+    public func requestVoicePermissionsIfNeeded(completion: ((Bool) -> Void)? = nil) {
+        let requestSpeechThenFinish: (Bool) -> Void = { micGranted in
+            let speechStatus = SFSpeechRecognizer.authorizationStatus()
+            if speechStatus == .notDetermined {
+                SFSpeechRecognizer.requestAuthorization { _ in
+                    DispatchQueue.main.async {
+                        completion?(micGranted)
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    completion?(micGranted)
+                }
+            }
+        }
+
+        let audioSession = AVAudioSession.sharedInstance()
+        switch audioSession.recordPermission {
+        case .undetermined:
+            audioSession.requestRecordPermission { granted in
+                DispatchQueue.main.async {
+                    requestSpeechThenFinish(granted)
+                }
+            }
+        case .granted:
+            requestSpeechThenFinish(true)
+        case .denied:
+            requestSpeechThenFinish(false)
+        @unknown default:
+            requestSpeechThenFinish(false)
+        }
+    }
+
+    /// Kích hoạt bản quyền trực tiếp trên Server (KHÔNG lưu token mở khóa cục bộ vào Keychain)
     public func activateWithKey(
         serverUrl: String = defaultServerUrl,
         licenseKey: String,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
         let cleanKey = licenseKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let cleanUrl = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanUrl = AppAuthManager.normalizeURL(serverUrl.isEmpty ? LicenseService.defaultServerUrl : serverUrl)
         let myFingerprint = DeviceIdentityService.shared.getDeviceFingerprint()
         let myModel = DeviceIdentityService.shared.getDeviceModelName()
 
@@ -139,13 +319,14 @@ public class LicenseService: ObservableObject {
             "deviceModel": myModel
         ]
 
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 10.0)
         request.httpMethod = "POST"
-        request.timeoutInterval = 10.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+
             if let error = error {
                 DispatchQueue.main.async {
                     completion(.failure(NSError(domain: "LicenseService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Không thể kết nối Server: \(error.localizedDescription)"])))
@@ -167,38 +348,36 @@ public class LicenseService: ObservableObject {
                 return
             }
 
-            guard let token = json["licenseToken"] as? String else {
+            let isSuccess = (json["success"] as? Bool == true) || (json["licenseToken"] as? String != nil)
+            guard isSuccess else {
                 DispatchQueue.main.async {
-                    completion(.failure(NSError(domain: "LicenseService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Server không trả về License Token hợp lệ."])))
+                    completion(.failure(NSError(domain: "LicenseService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Server không xác nhận kích hoạt thành công."])))
                 }
                 return
             }
 
-            // Lưu trữ an toàn Token vào iOS Keychain
-            KeychainManager.shared.save(key: self.licenseTokenKey, value: token)
-            if let jsonString = String(data: data, encoding: .utf8) {
-                KeychainManager.shared.save(key: self.licenseDataKey, value: jsonString)
-            }
-
-            // Cập nhật trạng thái
-            self.bindLicenseToCurrentUser()
-            self.checkLicenseOffline()
+            self.purgeLegacyLocalLicenseStorage()
+            let regDate = self.parseISODate(json["registeredAt"] as? String)
+            let expDate = self.parseISODate(json["expiresAt"] as? String)
+            let life = json["isLifetime"] as? Bool ?? false
+            let msg = json["message"] as? String ?? "Kích hoạt bản quyền thành công!"
 
             DispatchQueue.main.async {
-                let msg = json["message"] as? String ?? "Kích hoạt bản quyền thành công!"
+                self.applyUnlockedState(registeredAt: regDate, expiresAt: expDate, isLifetime: life)
+                self.syncLicenseStatusFromServer(serverUrl: cleanUrl)
                 completion(.success(msg))
             }
         }.resume()
     }
 
-    /// Gia hạn bản quyền qua Server (CẦN MẠNG KHI GIA HẠN)
+    /// Gia hạn bản quyền trực tiếp trên Server (KHÔNG lưu token mở khóa cục bộ vào Keychain)
     public func renewWithKey(
         serverUrl: String = defaultServerUrl,
         renewKey: String,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
         let cleanKey = renewKey.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        let cleanUrl = serverUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanUrl = AppAuthManager.normalizeURL(serverUrl.isEmpty ? LicenseService.defaultServerUrl : serverUrl)
         let myFingerprint = DeviceIdentityService.shared.getDeviceFingerprint()
 
         guard let url = URL(string: "\(cleanUrl)/api/license/renew") else {
@@ -211,13 +390,14 @@ public class LicenseService: ObservableObject {
             "deviceFingerprint": myFingerprint
         ]
 
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 10.0)
         request.httpMethod = "POST"
-        request.timeoutInterval = 10.0
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self else { return }
+
             if let error = error {
                 DispatchQueue.main.async {
                     completion(.failure(NSError(domain: "LicenseService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Không thể kết nối Server: \(error.localizedDescription)"])))
@@ -239,117 +419,34 @@ public class LicenseService: ObservableObject {
                 return
             }
 
-            guard let newToken = json["licenseToken"] as? String else {
+            let isSuccess = (json["success"] as? Bool == true) || (json["licenseToken"] as? String != nil)
+            guard isSuccess else {
                 DispatchQueue.main.async {
-                    completion(.failure(NSError(domain: "LicenseService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Server không trả về Token gia hạn mới."])))
+                    completion(.failure(NSError(domain: "LicenseService", code: 500, userInfo: [NSLocalizedDescriptionKey: "Server không xác nhận gia hạn thành công."])))
                 }
                 return
             }
 
-            // Cập nhật Token mới vào Keychain
-            KeychainManager.shared.save(key: self.licenseTokenKey, value: newToken)
-            if let jsonString = String(data: data, encoding: .utf8) {
-                KeychainManager.shared.save(key: self.licenseDataKey, value: jsonString)
-            }
-
-            self.bindLicenseToCurrentUser()
-            self.checkLicenseOffline()
+            self.purgeLegacyLocalLicenseStorage()
+            let regDate = self.parseISODate(json["registeredAt"] as? String)
+            let expDate = self.parseISODate(json["expiresAt"] as? String)
+            let life = json["isLifetime"] as? Bool ?? false
+            let msg = json["message"] as? String ?? "Gia hạn bản quyền thành công!"
 
             DispatchQueue.main.async {
-                let msg = json["message"] as? String ?? "Gia hạn bản quyền thành công!"
+                self.applyUnlockedState(registeredAt: regDate, expiresAt: expDate, isLifetime: life)
+                self.syncLicenseStatusFromServer(serverUrl: cleanUrl)
                 completion(.success(msg))
             }
         }.resume()
     }
 
-    /// Xác thực offline token bằng chữ ký số HMAC-SHA256 cục bộ
-    private func verifyOfflineToken(
-        token: String,
-        expectedFingerprint: String
-    ) -> (valid: Bool, registeredAt: Date?, expiresAt: Date?, isLifetime: Bool, error: String?) {
-        let parts = token.components(separatedBy: ".")
-        guard parts.count == 2 else {
-            return (false, nil, nil, false, "Token cấu trúc không hợp lệ")
-        }
-
-        let payloadB64 = parts[0]
-        let providedSig = parts[1]
-
-        // Tính lại HMAC-SHA256 signature
-        let expectedSig = computeHmacSha256Base64Url(message: payloadB64, key: licenseSecretKey)
-        if providedSig != expectedSig {
-            return (false, nil, nil, false, "Chữ ký Token không hợp lệ")
-        }
-
-        guard let payloadData = base64UrlDecode(payloadB64),
-              let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
-            return (false, nil, nil, false, "Không thể đọc dữ liệu Token")
-        }
-
-        guard let tokenFp = json["fp"] as? String, tokenFp == expectedFingerprint else {
-            return (false, nil, nil, false, "Token không khớp với thiết bị này")
-        }
-
-        let isLifetime = (json["life"] as? Int) == 1
-        let regStr = json["reg"] as? String
-        let expStr = json["exp"] as? String
-
-        let isoFormatter = ISO8601DateFormatter()
-        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let regDate = regStr.flatMap { isoFormatter.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
-        let expDate = expStr.flatMap { isoFormatter.date(from: $0) ?? ISO8601DateFormatter().date(from: $0) }
-
-        if !isLifetime {
-            guard let expiry = expDate else {
-                return (false, regDate, nil, false, "Thiếu thời hạn bản quyền")
-            }
-
-            let now = Date()
-
-            // Kiểm tra chống tua lùi giờ hệ thống
-            if let lastClockStr = KeychainManager.shared.load(key: lastClockTimestampKey),
-               let lastTimestamp = Double(lastClockStr) {
-                let lastDate = Date(timeIntervalSince1970: lastTimestamp)
-                if now < lastDate.addingTimeInterval(-300) { // Lùi hơn 5 phút
-                    return (false, regDate, expiry, false, "Phát hiện thay đổi đồng hồ hệ thống")
-                }
-            }
-            KeychainManager.shared.save(key: lastClockTimestampKey, value: "\(now.timeIntervalSince1970)")
-
-            if now > expiry {
-                return (false, regDate, expiry, false, "Bản quyền đã hết hạn")
-            }
-        }
-
-        return (true, regDate, expDate, isLifetime, nil)
-    }
-
-    private func computeHmacSha256Base64Url(message: String, key: String) -> String {
-        guard let keyData = key.data(using: .utf8),
-              let messageData = message.data(using: .utf8) else { return "" }
-
-        var hmac = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        keyData.withUnsafeBytes { keyBytes in
-            messageData.withUnsafeBytes { messageBytes in
-                CCHmac(CCHmacAlgorithm(kCCHmacAlgSHA256), keyBytes.baseAddress, keyData.count, messageBytes.baseAddress, messageData.count, &hmac)
-            }
-        }
-
-        let rawData = Data(hmac)
-        return rawData.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-    }
-
-    private func base64UrlDecode(_ base64Url: String) -> Data? {
-        var base64 = base64Url
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while base64.count % 4 != 0 {
-            base64.append("=")
-        }
-        return Data(base64Encoded: base64)
+    private func parseISODate(_ raw: String?) -> Date? {
+        guard let str = raw, !str.isEmpty else { return nil }
+        let isoWithFrac = ISO8601DateFormatter()
+        isoWithFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoWithFrac.date(from: str) { return d }
+        return ISO8601DateFormatter().date(from: str)
     }
 
     public func formatRemainingTime(from start: Date, to end: Date) -> String {

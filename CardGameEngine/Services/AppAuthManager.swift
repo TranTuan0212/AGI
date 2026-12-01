@@ -33,6 +33,8 @@ public class AppAuthManager: ObservableObject {
     @Published public var errorMessage: String? = nil
     @Published public var isLoading: Bool = false
 
+    private var sessionValidationTimer: Timer?
+
     private init() {
         self.serverURL = AppAuthManager.defaultServerURL
         UserDefaults.standard.set(AppAuthManager.defaultServerURL, forKey: serverUrlDefaultsKey)
@@ -44,6 +46,16 @@ public class AppAuthManager: ObservableObject {
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.validateSessionOnline()
         }
+
+        // Kiểm tra định kỳ mỗi 45 giây khi đang mở app (Admin xóa tài khoản / xóa máy là đá ra ngay)
+        sessionValidationTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.isAuthenticated else { return }
+            self.validateSessionOnline()
+        }
+    }
+
+    deinit {
+        sessionValidationTimer?.invalidate()
     }
 
     /// Khôi phục phiên đăng nhập từ iOS Keychain
@@ -73,20 +85,24 @@ public class AppAuthManager: ObservableObject {
         self.userExpiresAt = savedExpires
         self.isAuthenticated = true
 
-        validateSessionOnline()
+        // Trì hoãn sang chu kỳ main runloop kế tiếp để hoàn tất init() singleton (tránh deadlock dispatch_once)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.validateSessionOnline()
+            LicenseService.shared.syncLicenseStatusFromServer(serverUrl: self.serverURL, authToken: savedToken)
+        }
     }
 
     /// Kiểm tra online với server (GET /api/auth/me) giống app Live.
     /// - Server trả 401/403/404 (tài khoản bị xóa, token vô hiệu, hết hạn) -> đăng xuất + xóa bản quyền.
-    /// - Lỗi mạng (không có kết nối) -> giữ nguyên phiên để dùng offline.
+    /// - Nếu tài khoản USER nhưng máy này đã bị Admin gỡ khỏi danh sách devices -> đăng xuất + khóa giọng nói ngay.
     public func validateSessionOnline() {
         guard let token = self.authToken, !token.isEmpty else { return }
         let clean = AppAuthManager.normalizeURL(serverURL)
         guard let url = URL(string: "\(clean)/api/auth/me") else { return }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 8.0)
         request.httpMethod = "GET"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 8.0
 
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self, error == nil, let http = response as? HTTPURLResponse else { return }
@@ -99,6 +115,30 @@ public class AppAuthManager: ObservableObject {
                 guard http.statusCode == 200, let data = data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let user = json["user"] as? [String: Any] else { return }
+
+                // Kiểm tra thiết bị hiện tại có còn trong danh sách devices trên Server không (Admin Reset/Xóa máy)
+                let role = (user["role"] as? String ?? "USER").uppercased()
+                if role != "ADMIN", let devices = user["devices"] as? [[String: Any]] {
+                    let myUuid = DeviceIdentityService.shared.getOrCreateHardwareUUID()
+                    let myFpNorm = Self.normalizeFingerprintForMatch(DeviceIdentityService.shared.getDeviceFingerprint())
+                    let stillBound = devices.contains { dev in
+                        if let devUuid = dev["deviceUuid"] as? String, devUuid == myUuid {
+                            return true
+                        }
+                        if let devFp = dev["deviceFingerprint"] as? String,
+                           !devFp.isEmpty,
+                           Self.normalizeFingerprintForMatch(devFp) == myFpNorm {
+                            return true
+                        }
+                        return false
+                    }
+                    if !stillBound {
+                        self.logout()
+                        self.errorMessage = "Thiết bị này đã bị Admin gỡ khỏi tài khoản. Vui lòng đăng nhập lại!"
+                        return
+                    }
+                }
+
                 var didUpdateIdentity = false
                 if let uid = user["id"] as? String, !uid.isEmpty, uid != self.currentUserId {
                     self.currentUserId = uid
@@ -110,7 +150,6 @@ public class AppAuthManager: ObservableObject {
                     UserDefaults.standard.set(exp, forKey: self.expiresDefaultsKey)
                 }
                 if let uname = user["username"] as? String, uname != self.currentUsername {
-                    // Token thuộc tài khoản khác chủ bản quyền -> xóa bản quyền cũ
                     LicenseService.shared.clearLicenseIfOwnerMismatch(currentUser: uname)
                     self.currentUsername = uname
                     UserDefaults.standard.set(uname, forKey: self.usernameDefaultsKey)
@@ -119,8 +158,15 @@ public class AppAuthManager: ObservableObject {
                 if didUpdateIdentity {
                     NotificationCenter.default.post(name: .appAuthSessionUpdated, object: nil)
                 }
+
+                // Đồng bộ luôn trạng thái Key giọng nói trực tiếp từ Server
+                LicenseService.shared.syncLicenseStatusFromServer(serverUrl: clean)
             }
         }.resume()
+    }
+
+    private static func normalizeFingerprintForMatch(_ raw: String) -> String {
+        return raw.uppercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
     }
 
     public static func normalizeURL(_ raw: String) -> String {
@@ -228,12 +274,12 @@ public class AppAuthManager: ObservableObject {
                     UserDefaults.standard.set(exp, forKey: self.expiresDefaultsKey)
                 }
 
-                // Nếu tài khoản đã được kích hoạt license trước đó và server trả về token, lưu luôn
-                if let licToken = json["licenseToken"] as? String, !licToken.isEmpty {
-                    KeychainManager.shared.save(key: "voice_license_token", value: licToken)
-                    LicenseService.shared.bindLicenseToCurrentUser()
-                    LicenseService.shared.checkLicenseOffline()
-                }
+                // KHÔNG lưu token bản quyền cục bộ vào Keychain — luôn hỏi trạng thái sống từ Server
+                // Nếu máy đã kích hoạt trên Server -> mở khóa và hỏi luôn quyền Micro + Giọng nói nếu chưa cấp
+                LicenseService.shared.syncLicenseStatusFromServer(
+                    serverUrl: cleanServer,
+                    promptPermissionsIfActive: true
+                )
 
                 NotificationCenter.default.post(name: .appAuthSessionUpdated, object: nil)
                 completion(true)

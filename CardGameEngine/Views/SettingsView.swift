@@ -383,6 +383,9 @@ public struct SettingsView: View {
                     }
                 }
             }
+            .onAppear {
+                licenseService.syncLicenseStatusFromServer()
+            }
             .onDisappear {
                 if isTrainingRecording {
                     viewModel.voiceService.stopRecording(callEndAudio: false)
