@@ -26,28 +26,28 @@ public struct VietnameseCardVoiceParser {
         "à": .ace, "á": .ace, "ây": .ace, "ay": .ace, "dách": .ace, "dach": .ace, "một": .ace, "1": .ace,
         
         // 2
-        "hai": .two, "nhị": .two, "nhi": .two, "heo": .two, "2": .two,
+        "hai": .two, "hài": .two, "nhị": .two, "nhi": .two, "heo": .two, "2": .two,
         
         // 3
         "ba": .three, "tam": .three, "bà": .three, "bá": .three, "3": .three,
         
         // 4
-        "bốn": .four, "bon": .four, "tư": .four, "tu": .four, "bóng": .four, "bón": .four, "4": .four,
+        "bốn": .four, "bon": .four, "bố": .four, "tư": .four, "tu": .four, "bóng": .four, "bón": .four, "4": .four,
         
         // 5
-        "năm": .five, "nam": .five, "lăm": .five, "lam": .five, "ngũ": .five, "ngu": .five, "5": .five,
+        "năm": .five, "nam": .five, "nắm": .five, "lăm": .five, "lam": .five, "ngăm": .five, "ngũ": .five, "ngu": .five, "5": .five,
         
         // 6
-        "sáu": .six, "sau": .six, "lục": .six, "luc": .six, "6": .six,
+        "sáu": .six, "sau": .six, "sấu": .six, "xấu": .six, "xáu": .six, "cháu": .six, "lục": .six, "luc": .six, "6": .six,
         
         // 7
-        "bảy": .seven, "bay": .seven, "bẩy": .seven, "bey": .seven, "thất": .seven, "that": .seven, "7": .seven,
+        "bảy": .seven, "bay": .seven, "bẩy": .seven, "bey": .seven, "bẫy": .seven, "bãi": .seven, "thất": .seven, "that": .seven, "7": .seven,
         
         // 8
-        "tám": .eight, "tam8": .eight, "bát": .eight, "bat": .eight, "tấm": .eight, "tán": .eight, "8": .eight,
+        "tám": .eight, "tắm": .eight, "tam8": .eight, "bát": .eight, "bat": .eight, "tấm": .eight, "tán": .eight, "8": .eight,
         
         // 9
-        "chín": .nine, "chin": .nine, "cửu": .nine, "cuu": .nine, "chính": .nine, "chinh": .nine, "9": .nine,
+        "chín": .nine, "chin": .nine, "chiến": .nine, "cửu": .nine, "cuu": .nine, "chính": .nine, "chinh": .nine, "9": .nine,
         
         // 10
         "mười": .ten, "muoi": .ten, "chục": .ten, "chuc": .ten, "mời": .ten, "mươi": .ten, "10": .ten,
@@ -98,7 +98,6 @@ public struct VietnameseCardVoiceParser {
         "và", "va", "với", "voi", "vài", "vai", "dài", "dai",
         "thì", "thi", "là", "la", "mà", "ma",
         "nhập", "nhap", "thêm", "them", "lấy", "lay",
-        "không", "khong",
         "nữa", "nua", "nhé", "nhe", "rồi", "roi", "ơi", "oi", "vâng", "vang", "dạ",
         "__pause__"
     ]
@@ -328,6 +327,16 @@ public struct VietnameseCardVoiceParser {
             .replacingOccurrences(of: "la mu", with: "__hidden__")
             .replacingOccurrences(of: "cây mù", with: "__hidden__")
             .replacingOccurrences(of: "cay mu", with: "__hidden__")
+            .replacingOccurrences(of: "không thấy", with: "__hidden__")
+            .replacingOccurrences(of: "khong thay", with: "__hidden__")
+            .replacingOccurrences(of: "lá không", with: "__hidden__")
+            .replacingOccurrences(of: "la khong", with: "__hidden__")
+            .replacingOccurrences(of: "con không", with: "__hidden__")
+            .replacingOccurrences(of: "con khong", with: "__hidden__")
+            .replacingOccurrences(of: "cây không", with: "__hidden__")
+            .replacingOccurrences(of: "cay khong", with: "__hidden__")
+            .replacingOccurrences(of: "bài không", with: "__hidden__")
+            .replacingOccurrences(of: "bai khong", with: "__hidden__")
 
         
         var activeRankMap = rankMap
@@ -347,6 +356,7 @@ public struct VietnameseCardVoiceParser {
                    t == "úp" || t == "up" || t == "ụp" ||
                    t == "ấp" || t == "ap" || t == "ập" ||
                    t == "mù" || t == "mu" ||
+                   t == "không" || t == "khong" || t == "hông" || t == "hong" ||
                    t == "0"
         }
         
@@ -355,6 +365,7 @@ public struct VietnameseCardVoiceParser {
             
             if token == "__pause__" {
                 hadPauseSinceLastCard = true
+                multiplier = 1
                 i += 1
                 continue
             }
@@ -413,6 +424,7 @@ public struct VietnameseCardVoiceParser {
                 }
                 
                 let countToAppend = multiplier
+                multiplier = 1
                 hadPauseSinceLastCard = false
                 for _ in 0..<countToAppend {
                     result.append(ParsedVoiceCard(rank: rank, suit: detectedSuit, wasMultiplied: countToAppend > 1, tokenIndex: tokenStart))

@@ -3,7 +3,7 @@ import UIKit
 
 /// LiveRemoteSocketService: Kết nối Realtime 2 chiều với Server (Socket.IO v4 over WebSocket)
 /// Lắng nghe số được bấm trực tiếp trên Bảng Nhập Nổi khi phóng to Màn hình Live trên Web
-/// và bắn lập tức về App điện thoại với độ trễ ~0ms.
+/// và đồng bộ ngược số đọc giọng nói từ App điện thoại lên Web với tự động kết nối lại.
 public class LiveRemoteSocketService: NSObject, ObservableObject {
     public static let shared = LiveRemoteSocketService()
 
@@ -16,9 +16,19 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
     @Published public var lastReceivedCard: String? = nil
 
     private var webSocketTask: URLSessionWebSocketTask?
+    private var urlSession: URLSession?
     private var pingTimer: Timer?
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var reconnectAttempt: Int = 0
     private var isIntentionalDisconnect: Bool = false
+    private var isConnecting: Bool = false
+
+    private var lastServerURL: String? = nil
+    private var lastToken: String? = nil
     private var activeRoomId: String? = nil
+
+    // Hàng đợi tạm các gói gửi lên Web khi socket đang kết nối lại (tối đa 30 gói, hết hạn sau 8s)
+    private var pendingOutgoingPackets: [(packet: String, createdAt: Date)] = []
 
     /// Callback khi nhận số từ Web Live: cardValue ("1"..."13", "0", "__hidden__"), action ("ADD", "DELETE", "CLEAR")
     public var onRemoteCardReceived: ((_ cardValue: String?, _ action: String) -> Void)?
@@ -27,13 +37,54 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reconnectIfNeeded()
+        }
     }
 
     /// Bắt đầu kết nối Socket.IO tới Server
     public func connect(serverURL: String, token: String?, roomId: String?) {
-        disconnect()
+        let resolvedRoom = roomId ?? AppAuthManager.shared.currentUserId ?? AppAuthManager.shared.currentUsername
+        self.lastServerURL = serverURL
+        self.lastToken = token ?? AppAuthManager.shared.authToken
+        self.activeRoomId = resolvedRoom
+
+        teardownSocketOnly()
         isIntentionalDisconnect = false
-        self.activeRoomId = roomId ?? AppAuthManager.shared.currentUserId ?? AppAuthManager.shared.currentUsername
+        reconnectAttempt = 0
+        openSocketConnection()
+    }
+
+    /// Tự động kết nối lại nếu bị mất kết nối (khi mở lại app hoặc gửi số lúc socket vừa rớt)
+    public func reconnectIfNeeded() {
+        guard !isIntentionalDisconnect else { return }
+        guard !isConnected && !isConnecting else { return }
+        if lastServerURL == nil {
+            let auth = AppAuthManager.shared
+            guard auth.isAuthenticated, let token = auth.authToken, !token.isEmpty else { return }
+            lastServerURL = auth.serverURL
+            lastToken = token
+            activeRoomId = auth.currentUserId ?? auth.currentUsername
+        }
+        // Cập nhật token/roomId mới nhất nếu Auth vừa làm mới từ /api/auth/me
+        if let latestToken = AppAuthManager.shared.authToken, !latestToken.isEmpty {
+            lastToken = latestToken
+        }
+        if let latestUid = AppAuthManager.shared.currentUserId, !latestUid.isEmpty {
+            activeRoomId = latestUid
+        }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        openSocketConnection()
+    }
+
+    private func openSocketConnection() {
+        guard let serverURL = lastServerURL, !serverURL.isEmpty else { return }
+        let token = lastToken ?? AppAuthManager.shared.authToken
 
         var wsBase = AppAuthManager.normalizeURL(serverURL)
         if wsBase.hasPrefix("https://") {
@@ -48,7 +99,9 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
         }
 
         guard let url = URL(string: fullUrlStr) else {
-            self.connectionStatus = "URL không hợp lệ"
+            DispatchQueue.main.async {
+                self.connectionStatus = "URL không hợp lệ"
+            }
             return
         }
 
@@ -58,61 +111,97 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
             request.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
 
+        isConnecting = true
         let session = URLSession(configuration: .default, delegate: nil, delegateQueue: OperationQueue.main)
-        self.webSocketTask = session.webSocketTask(with: request)
-        self.connectionStatus = "Đang kết nối tới Live Server..."
-        self.webSocketTask?.resume()
-
-        listenForMessages(roomId: roomId)
+        self.urlSession = session
+        let task = session.webSocketTask(with: request)
+        self.webSocketTask = task
+        DispatchQueue.main.async {
+            self.connectionStatus = "Đang kết nối tới Live Server..."
+        }
+        task.resume()
+        listenForMessages(task: task)
     }
 
-    /// Đóng kết nối
-    public func disconnect() {
-        isIntentionalDisconnect = true
+    private func teardownSocketOnly() {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
         pingTimer?.invalidate()
         pingTimer = nil
+        isConnecting = false
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+    }
+
+    /// Đóng kết nối chủ động (không tự kết nối lại)
+    public func disconnect() {
+        isIntentionalDisconnect = true
+        pendingOutgoingPackets.removeAll()
+        teardownSocketOnly()
         DispatchQueue.main.async {
             self.isConnected = false
             self.connectionStatus = "Đã ngắt kết nối"
         }
     }
 
-    private func listenForMessages(roomId: String?) {
-        webSocketTask?.receive { [weak self] result in
-            guard let self = self, !self.isIntentionalDisconnect else { return }
+    private func scheduleReconnect() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.scheduleReconnect() }
+            return
+        }
+        guard !isIntentionalDisconnect else { return }
+        reconnectWorkItem?.cancel()
+        teardownSocketOnly()
+
+        let delay = min(10.0, pow(2.0, Double(min(reconnectAttempt, 4))))
+        reconnectAttempt += 1
+
+        DispatchQueue.main.async {
+            self.isConnected = false
+            self.connectionStatus = "🟡 Mất nối, thử lại sau \(Int(delay))s..."
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, !self.isIntentionalDisconnect, !self.isConnected else { return }
+            self.openSocketConnection()
+        }
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func listenForMessages(task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self = self, !self.isIntentionalDisconnect, self.webSocketTask === task else { return }
 
             switch result {
             case .failure(let error):
-                DispatchQueue.main.async {
-                    self.isConnected = false
-                    self.connectionStatus = "Lỗi kết nối: \(error.localizedDescription)"
-                }
+                print("[LiveRemoteSocketService] Socket nhận lỗi: \(error.localizedDescription)")
+                self.scheduleReconnect()
             case .success(let message):
                 switch message {
                 case .string(let text):
-                    self.handleSocketIOPacket(text, roomId: roomId)
+                    self.handleSocketIOPacket(text)
                 case .data(let data):
                     if let text = String(data: data, encoding: .utf8) {
-                        self.handleSocketIOPacket(text, roomId: roomId)
+                        self.handleSocketIOPacket(text)
                     }
                 @unknown default:
                     break
                 }
                 // Tiếp tục lắng nghe tin nhắn tiếp theo
-                self.listenForMessages(roomId: roomId)
+                self.listenForMessages(task: task)
             }
         }
     }
 
     /// Phân giải các gói tin theo giao thức chuẩn Socket.IO v4 Engine.IO
-    private func handleSocketIOPacket(_ packet: String, roomId: String?) {
+    private func handleSocketIOPacket(_ packet: String) {
         guard !packet.isEmpty else { return }
 
         // Gói tin bắt đầu bằng '0': Server Engine.IO Handshake
         if packet.hasPrefix("0") {
-            // Gửi gói '40' (Socket.IO CONNECT)
             sendRaw("40")
             startHeartbeat()
         }
@@ -122,14 +211,25 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
         }
         // Gói tin '40': Socket.IO Connected thành công
         else if packet.hasPrefix("40") {
+            isConnecting = false
+            reconnectAttempt = 0
+            reconnectWorkItem?.cancel()
+            reconnectWorkItem = nil
+
+            let targetRoom = AppAuthManager.shared.currentUserId ?? self.activeRoomId ?? AppAuthManager.shared.currentUsername ?? "viewer"
+            self.activeRoomId = targetRoom
+            let joinPacket = "42[\"join_room\",{\"roomId\":\"\(targetRoom)\"}]"
+            sendRaw(joinPacket)
+
             DispatchQueue.main.async {
                 self.isConnected = true
                 self.connectionStatus = "🟢 Đã kết nối Live Realtime"
+                self.flushPendingOutgoingPackets()
             }
-            // Gửi lệnh join_room
-            let targetRoom = roomId ?? self.activeRoomId ?? AppAuthManager.shared.currentUserId ?? AppAuthManager.shared.currentUsername ?? "viewer"
-            let joinPacket = "42[\"join_room\",{\"roomId\":\"\(targetRoom)\"}]"
-            sendRaw(joinPacket)
+        }
+        // Gói tin '41' hoặc '1': Server đóng namespace / engine -> tự kết nối lại
+        else if packet == "41" || packet == "1" {
+            scheduleReconnect()
         }
         // Gói tin '42': Socket.IO Event chứa JSON Array: ["event_name", payload]
         else if packet.hasPrefix("42") {
@@ -159,26 +259,42 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
     }
 
     private func sendRaw(_ text: String) {
+        guard let task = webSocketTask else { return }
         let msg = URLSessionWebSocketTask.Message.string(text)
-        webSocketTask?.send(msg) { error in
+        task.send(msg) { [weak self] error in
             if let err = error {
                 print("[LiveRemoteSocketService] Lỗi gửi socket:", err)
+                self?.scheduleReconnect()
             }
+        }
+    }
+
+    private func flushPendingOutgoingPackets() {
+        let now = Date()
+        let valid = pendingOutgoingPackets.filter { now.timeIntervalSince($0.createdAt) <= 8.0 }
+        pendingOutgoingPackets.removeAll()
+        for item in valid {
+            sendRaw(item.packet)
         }
     }
 
     private func startHeartbeat() {
         pingTimer?.invalidate()
-        // Gửi ping mỗi 25s để giữ kết nối
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 25.0, repeats: true) { [weak self] _ in
-            self?.sendRaw("3")
+        // Kiểm tra kết nối sống bằng WebSocket protocol ping mỗi 20s để phát hiện sớm rớt mạng/khóa máy
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 20.0, repeats: true) { [weak self] _ in
+            guard let self = self, let task = self.webSocketTask else { return }
+            task.sendPing { [weak self] error in
+                if let error = error {
+                    print("[LiveRemoteSocketService] Ping lỗi: \(error.localizedDescription)")
+                    self?.scheduleReconnect()
+                }
+            }
         }
     }
 
     /// Gửi một lá bài vừa đọc bằng giọng nói hoặc thao tác lên Server để đồng bộ sang Web
     public func sendRemoteCard(cardValue: String?, action: String = "ADD", roomId: String? = nil) {
-        guard isConnected else { return }
-        let targetRoom = roomId ?? self.activeRoomId ?? AppAuthManager.shared.currentUserId ?? AppAuthManager.shared.currentUsername ?? "viewer"
+        let targetRoom = roomId ?? AppAuthManager.shared.currentUserId ?? self.activeRoomId ?? AppAuthManager.shared.currentUsername ?? "viewer"
         var dict: [String: Any] = [
             "action": action,
             "roomId": targetRoom,
@@ -192,6 +308,19 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
             return
         }
         let packet = "42[\"live_remote_card\",\(jsonStr)]"
-        sendRaw(packet)
+
+        if isConnected && webSocketTask != nil {
+            sendRaw(packet)
+        } else {
+            // Lưu vào hàng đợi tạm và kích hoạt kết nối lại để không rơi số trên Web
+            pendingOutgoingPackets.append((packet: packet, createdAt: Date()))
+            if pendingOutgoingPackets.count > 30 {
+                pendingOutgoingPackets.removeFirst(pendingOutgoingPackets.count - 30)
+            }
+            if isIntentionalDisconnect {
+                isIntentionalDisconnect = false
+            }
+            reconnectIfNeeded()
+        }
     }
 }

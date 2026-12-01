@@ -70,6 +70,8 @@ public class GameViewModel: ObservableObject {
     private var processedVoiceCardsCount: Int = 0
     private var currentVoiceSegmentID: Int = 0
     private var lastVoiceCardPlacedTime: CFAbsoluteTime = 0
+    private var lastPlacedVoiceRank: Rank? = nil
+    private var lastPlacedVoiceWasHidden: Bool = false
     private var lastProcessedTokenIndex: Int = -1
     private var lastProcessedVoiceText: String = ""
     
@@ -199,6 +201,15 @@ public class GameViewModel: ObservableObject {
         }
         setupInitialPlayers()
         setupVoiceServiceObservation()
+        NotificationCenter.default.publisher(for: .appAuthSessionUpdated)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                if self.isLiveSyncEnabled || self.isOnlineRemoteMode {
+                    self.startRemoteSocketConnection()
+                }
+            }
+            .store(in: &cancellables)
         if self.isLiveSyncEnabled {
             startLiveSyncSession()
         }
@@ -274,6 +285,10 @@ public class GameViewModel: ObservableObject {
         pendingTenCard = nil
         processedVoiceCardsCount = 0
         currentVoiceSegmentID = 0
+        lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
+        lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
         
         if shouldAutoRecord {
@@ -281,7 +296,7 @@ public class GameViewModel: ObservableObject {
                 self?.autoStartVoiceForNewRound()
             }
         }
-        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
         }
     }
@@ -314,6 +329,8 @@ public class GameViewModel: ObservableObject {
         processedVoiceCardsCount = 0
         currentVoiceSegmentID = 0
         lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
         
@@ -322,7 +339,7 @@ public class GameViewModel: ObservableObject {
                 self?.autoStartVoiceForNewRound()
             }
         }
-        if (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
+        if isLiveSyncEnabled || isOnlineRemoteMode {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
         }
     }
@@ -346,6 +363,8 @@ public class GameViewModel: ObservableObject {
         processedVoiceCardsCount = 0
         currentVoiceSegmentID = 0
         lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
         if sherpaService.isModelLoaded {
@@ -945,8 +964,20 @@ public class GameViewModel: ObservableObject {
 
         guard !newCardsToPlace.isEmpty else { return }
 
-        // Chia bài tức thì 0ms cho mọi lá bài (kể cả lá 10)
+        // Chia bài tức thì 0ms cho mọi lá bài — đồng thời chống nhảy đúp khi đọc nhắc lại cùng 1 số
+        // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
+        // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá!)
+        let antiDupWindow: CFAbsoluteTime = 0.35
         for item in newCardsToPlace {
+            let now = CFAbsoluteTimeGetCurrent()
+            let isSameAsLast = (item.isHidden && lastPlacedVoiceWasHidden) ||
+                               (!item.isHidden && !lastPlacedVoiceWasHidden && item.rank == lastPlacedVoiceRank)
+            if !item.wasMultiplied && isSameAsLast && (now - lastVoiceCardPlacedTime) < antiDupWindow {
+                lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
+                voiceService.appendActionLog("  🛡️ [CHẶN NHẢY ĐÚP] Bỏ qua trùng tức thì: \(item.isHidden ? "Mù/Không" : item.rank.displaySymbol)")
+                continue
+            }
+
             executePlaceVoiceCard(item)
 
             if isReadyToCalculate {
@@ -974,14 +1005,17 @@ public class GameViewModel: ObservableObject {
             confirmedVoiceCards.append(lastAction.card)
             currentSegmentConfirmedCards.append(lastAction.card)
             lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
-            voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.rank.displaySymbol) vào \(lastAction.target)")
+            lastVoiceCardPlacedTime = CFAbsoluteTimeGetCurrent()
+            lastPlacedVoiceWasHidden = item.isHidden
+            lastPlacedVoiceRank = item.isHidden ? nil : item.rank
+            voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.isHidden ? "Ẩn" : lastAction.card.rank.displaySymbol) vào \(lastAction.target)")
             
             // Hiển thị trực tiếp luồng bài đã chốt trên banner để không bị giật lùi/nhảy chữ
-            let cardsFlow = currentSegmentConfirmedCards.map { $0.rank.displaySymbol }.joined(separator: " ➔ ")
+            let cardsFlow = currentSegmentConfirmedCards.map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: " ➔ ")
             self.voiceBannerText = "🎙️ Đã nhận: \(cardsFlow)"
             
-            // Đồng bộ tức thì sang Web Live nếu đang kết nối Online Remote hoặc bật Live Sync
-            if (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
+            // Đồng bộ tức thì sang Web Live (tự xếp hàng & kết nối lại nếu socket vừa rớt)
+            if isLiveSyncEnabled || isOnlineRemoteMode {
                 let cardValStr: String
                 if item.isHidden {
                     cardValStr = "__hidden__"
@@ -1048,7 +1082,10 @@ public class GameViewModel: ObservableObject {
     public func undoLastAction(isFromRemote: Bool = false) {
         guard let last = actionHistory.popLast() else { return }
         removeCard(last.card)
-        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
+        lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "DELETE")
         }
     }

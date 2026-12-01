@@ -1,6 +1,10 @@
 import Foundation
 import UIKit
 
+public extension Notification.Name {
+    static let appAuthSessionUpdated = Notification.Name("AppAuthSessionUpdated")
+}
+
 /// AppAuthManager quản lý xác thực tài khoản trên App Nhập (Voice Entry),
 /// định danh phần cứng máy (UUID & Fingerprint) gửi lên Server,
 /// và tự động ghi nhớ trạng thái đăng nhập (Auto-login) an toàn qua iOS Keychain.
@@ -95,6 +99,12 @@ public class AppAuthManager: ObservableObject {
                 guard http.statusCode == 200, let data = data,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let user = json["user"] as? [String: Any] else { return }
+                var didUpdateIdentity = false
+                if let uid = user["id"] as? String, !uid.isEmpty, uid != self.currentUserId {
+                    self.currentUserId = uid
+                    UserDefaults.standard.set(uid, forKey: self.userIdDefaultsKey)
+                    didUpdateIdentity = true
+                }
                 if let exp = user["expiresAt"] as? String {
                     self.userExpiresAt = exp
                     UserDefaults.standard.set(exp, forKey: self.expiresDefaultsKey)
@@ -104,6 +114,10 @@ public class AppAuthManager: ObservableObject {
                     LicenseService.shared.clearLicenseIfOwnerMismatch(currentUser: uname)
                     self.currentUsername = uname
                     UserDefaults.standard.set(uname, forKey: self.usernameDefaultsKey)
+                    didUpdateIdentity = true
+                }
+                if didUpdateIdentity {
+                    NotificationCenter.default.post(name: .appAuthSessionUpdated, object: nil)
                 }
             }
         }.resume()
@@ -221,6 +235,7 @@ public class AppAuthManager: ObservableObject {
                     LicenseService.shared.checkLicenseOffline()
                 }
 
+                NotificationCenter.default.post(name: .appAuthSessionUpdated, object: nil)
                 completion(true)
             }
         }.resume()

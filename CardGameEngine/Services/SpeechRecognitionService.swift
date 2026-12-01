@@ -80,7 +80,8 @@ public class SpeechRecognitionService: ObservableObject {
             "Ốp", "Ốp bài", "Lá ốp", "Cây ốp", "ốp", "ốp bài", "lá ốp", "cây ốp",
             "Úp", "Úp bài", "Lá úp", "Cây úp", "úp", "úp bài", "lá úp", "cây úp",
             "Ấp", "Ấp bài", "Lá ấp", "Cây ấp", "ấp", "ấp bài", "lá ấp", "cây ấp",
-            "Mù", "Mù bài", "Lá mù", "Cây mù", "mù", "mù bài", "lá mù", "cây mù"
+            "Mù", "Mù bài", "Lá mù", "Cây mù", "mù", "mù bài", "lá mù", "cây mù",
+            "Không", "Không thấy", "Lá không", "Con không", "không", "không thấy", "lá không", "con không"
         ]
         let customWords = VietnameseCardVoiceParser.getAllCustomKeywords()
         for word in customWords {
