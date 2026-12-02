@@ -1012,7 +1012,6 @@ public class GameViewModel: ObservableObject {
         // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
         // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá!)
         let antiDupWindow: CFAbsoluteTime = 0.35
-        var placedAnyCard = false
         for item in newCardsToPlace {
             let now = CFAbsoluteTimeGetCurrent()
             let isSameAsLast = (item.isHidden && lastPlacedVoiceWasHidden) ||
@@ -1023,26 +1022,11 @@ public class GameViewModel: ObservableObject {
                 continue
             }
 
-            let countBefore = actionHistory.count
             executePlaceVoiceCard(item)
-            if actionHistory.count > countBefore {
-                placedAnyCard = true
-            }
 
             if isReadyToCalculate {
                 break
             }
-        }
-
-        // Sau khi vừa chốt lá 10 trên Apple Speech -> tách ngữ cảnh sang phiên mới ngay (có staging buffer chống mất tiếng)
-        // để chữ "bồi / đầm / già / 7" đọc ngay sau lá 10 không bao giờ bị Apple gộp thành "11 / 14 / 57"!
-        if placedAnyCard &&
-           !isReadyToCalculate &&
-           !sherpaService.isRecording &&
-           voiceService.isRecording &&
-           !lastPlacedVoiceWasHidden &&
-           lastPlacedVoiceRank == .ten {
-            voiceService.startFreshPhraseAfterTen()
         }
     }
 

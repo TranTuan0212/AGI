@@ -122,56 +122,48 @@ public struct VietnameseCardVoiceParser {
         
         func flushDigits() {
             guard !currentDigits.isEmpty else { return }
+            let chars = currentDigits.map { String($0) }
             if currentDigits == "10" {
-                result.append(currentDigits)
-            } else if currentDigits.count == 2 {
-                let first = currentDigits.prefix(1)
-                let second = currentDigits.suffix(1)
-                result.append("\(first) \(second)")
-            } else if currentDigits.count == 3 {
-                let prefix2 = String(currentDigits.prefix(2))
-                if prefix2 == "10" {
-                    let third = currentDigits.suffix(1)
-                    result.append("\(prefix2) \(third)")
+                result.append("10")
+            } else if chars.count == 2 {
+                let first = chars[0]
+                let second = chars[1]
+                if let fVal = Int(first), fVal >= 2 && fVal <= 9 && second == "0" {
+                    result.append("\(first) 10")
                 } else {
-                    let suffix2 = String(currentDigits.suffix(2))
-                    if suffix2 == "10" {
-                        let first = currentDigits.prefix(1)
-                        result.append("\(first) \(suffix2)")
-                    } else {
-                        var res: [String] = []
-                        for ch in currentDigits { res.append(String(ch)) }
-                        result.append(res.joined(separator: " "))
-                    }
+                    result.append("\(first) \(second)")
                 }
-            } else if currentDigits.count == 4 {
-                let p2 = String(currentDigits.prefix(2))
-                let s2 = String(currentDigits.suffix(2))
-                if p2 == "10" && s2 == "10" {
-                    result.append("\(p2) \(s2)")
-                } else if p2 == "10" {
-                    let c3 = currentDigits[currentDigits.index(currentDigits.startIndex, offsetBy: 2)]
-                    let c4 = currentDigits[currentDigits.index(currentDigits.startIndex, offsetBy: 3)]
-                    result.append("\(p2) \(c3) \(c4)")
+            } else if chars.count == 3 {
+                let prefix2 = chars[0] + chars[1]
+                let suffix2 = chars[1] + chars[2]
+                if prefix2 == "10" {
+                    result.append("10 \(chars[2])")
+                } else if suffix2 == "10" {
+                    result.append("\(chars[0]) 10")
+                } else if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 && chars[1] == "0" {
+                    result.append("\(chars[0]) 10 \(chars[2])")
+                } else if let mVal = Int(chars[1]), mVal >= 2 && mVal <= 9 && chars[2] == "0" {
+                    result.append("\(chars[0]) \(chars[1]) 10")
                 } else {
-                    var res: [String] = []
-                    for ch in currentDigits { res.append(String(ch)) }
-                    result.append(res.joined(separator: " "))
+                    result.append(chars.joined(separator: " "))
                 }
             } else {
                 var res: [String] = []
-                var i = currentDigits.startIndex
-                while i < currentDigits.endIndex {
-                    if currentDigits[i] == "1" {
-                        let nextIndex = currentDigits.index(after: i)
-                        if nextIndex < currentDigits.endIndex && currentDigits[nextIndex] == "0" {
-                            res.append("10")
-                            i = currentDigits.index(after: nextIndex)
-                            continue
-                        }
+                var idx = 0
+                while idx < chars.count {
+                    if chars[idx] == "1" && idx + 1 < chars.count && chars[idx + 1] == "0" {
+                        res.append("10")
+                        idx += 2
+                        continue
                     }
-                    res.append(String(currentDigits[i]))
-                    i = currentDigits.index(after: i)
+                    if let v = Int(chars[idx]), v >= 2 && v <= 9 && idx + 1 < chars.count && chars[idx + 1] == "0" {
+                        res.append(chars[idx])
+                        res.append("10")
+                        idx += 2
+                        continue
+                    }
+                    res.append(chars[idx])
+                    idx += 1
                 }
                 result.append(res.joined(separator: " "))
             }
@@ -267,8 +259,9 @@ public struct VietnameseCardVoiceParser {
         return all
     }
 
-    /// Tách số chuyên dụng cho parser: gắn cờ `__tens__` vào chữ số hàng chục (2..9) khi Apple gộp số ghép 2+ chữ số
-    /// Ví dụ: "57" -> "5__tens__ 7", "50" -> "5__tens__ 0" (giúp GameViewModel nhận ra Apple vừa gộp [5, 10, 7] thành "57"!)
+    /// Tách số chuyên dụng cho parser:
+    /// - Số tròn chục 20..90 ("50", "70") tách thành "5 10", "7 10" (không tạo số "0" / Ẩn giả!)
+    /// - Số ghép 21..99 ("57", "38") gắn cờ `__tens__` vào chữ số hàng chục ("5__tens__ 7") để GameViewModel hấp thụ [5, 10] và ra 7 tức thì!
     private static func separateDigitsForParsing(_ text: String) -> String {
         guard !text.isEmpty else { return "" }
         
@@ -277,63 +270,59 @@ public struct VietnameseCardVoiceParser {
         
         func flushDigits() {
             guard !currentDigits.isEmpty else { return }
+            let chars = currentDigits.map { String($0) }
             if currentDigits == "10" {
-                result.append(currentDigits)
-            } else if currentDigits.count == 2 {
-                let first = String(currentDigits.prefix(1))
-                let second = String(currentDigits.suffix(1))
+                result.append("10")
+            } else if chars.count == 2 {
+                let first = chars[0]
+                let second = chars[1]
                 if let fVal = Int(first), fVal >= 2 && fVal <= 9 {
-                    result.append("\(first)__tens__ \(second)")
+                    if second == "0" {
+                        result.append("\(first) 10")
+                    } else {
+                        result.append("\(first)__tens__ \(second)")
+                    }
                 } else {
                     result.append("\(first) \(second)")
                 }
-            } else if currentDigits.count == 3 {
-                let prefix2 = String(currentDigits.prefix(2))
-                let suffix2 = String(currentDigits.suffix(2))
+            } else if chars.count == 3 {
+                let prefix2 = chars[0] + chars[1]
+                let suffix2 = chars[1] + chars[2]
                 if prefix2 == "10" {
-                    let third = currentDigits.suffix(1)
-                    result.append("\(prefix2) \(third)")
+                    result.append("10 \(chars[2])")
                 } else if suffix2 == "10" {
-                    let first = currentDigits.prefix(1)
-                    result.append("\(first) \(suffix2)")
+                    result.append("\(chars[0]) 10")
+                } else if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 && chars[1] == "0" {
+                    result.append("\(chars[0]) 10 \(chars[2])")
+                } else if let mVal = Int(chars[1]), mVal >= 2 && mVal <= 9 && chars[2] == "0" {
+                    result.append("\(chars[0]) \(chars[1]) 10")
+                } else if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 {
+                    result.append("\(chars[0])__tens__ \(chars[1]) \(chars[2])")
                 } else {
-                    let chars = currentDigits.map { String($0) }
-                    if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 {
-                        result.append("\(chars[0])__tens__ \(chars[1]) \(chars[2])")
-                    } else {
-                        result.append(chars.joined(separator: " "))
-                    }
-                }
-            } else if currentDigits.count == 4 {
-                let p2 = String(currentDigits.prefix(2))
-                let s2 = String(currentDigits.suffix(2))
-                if p2 == "10" && s2 == "10" {
-                    result.append("\(p2) \(s2)")
-                } else if p2 == "10" {
-                    let chars = currentDigits.map { String($0) }
-                    result.append("\(p2) \(chars[2]) \(chars[3])")
-                } else {
-                    let chars = currentDigits.map { String($0) }
-                    if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 {
-                        result.append("\(chars[0])__tens__ \(chars[1]) \(chars[2]) \(chars[3])")
-                    } else {
-                        result.append(chars.joined(separator: " "))
-                    }
+                    result.append(chars.joined(separator: " "))
                 }
             } else {
                 var res: [String] = []
-                var i = currentDigits.startIndex
-                while i < currentDigits.endIndex {
-                    if currentDigits[i] == "1" {
-                        let nextIndex = currentDigits.index(after: i)
-                        if nextIndex < currentDigits.endIndex && currentDigits[nextIndex] == "0" {
-                            res.append("10")
-                            i = currentDigits.index(after: nextIndex)
-                            continue
-                        }
+                var idx = 0
+                while idx < chars.count {
+                    if chars[idx] == "1" && idx + 1 < chars.count && chars[idx + 1] == "0" {
+                        res.append("10")
+                        idx += 2
+                        continue
                     }
-                    res.append(String(currentDigits[i]))
-                    i = currentDigits.index(after: i)
+                    if let v = Int(chars[idx]), v >= 2 && v <= 9 && idx + 1 < chars.count && chars[idx + 1] == "0" {
+                        res.append(chars[idx])
+                        res.append("10")
+                        idx += 2
+                        continue
+                    }
+                    if idx == 0, let v = Int(chars[idx]), v >= 2 && v <= 9 {
+                        res.append("\(chars[idx])__tens__")
+                        idx += 1
+                        continue
+                    }
+                    res.append(chars[idx])
+                    idx += 1
                 }
                 result.append(res.joined(separator: " "))
             }
