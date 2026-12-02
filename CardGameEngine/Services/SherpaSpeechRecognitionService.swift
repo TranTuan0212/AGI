@@ -5,9 +5,10 @@ import SherpaOnnx
 #endif
 
 /// SherpaSpeechRecognitionService: Nhận diện giọng nói tiếng Việt OFFLINE 100%
-/// Sử dụng mô hình Zipformer INT8 qua Sherpa-ONNX.
-/// Hoàn toàn KHÔNG phụ thuộc Apple Speech, KHÔNG bị iOS ép tự sửa từ trong quá khứ,
-/// hoạt động liên tục không giới hạn 60 giây và có độ trễ cực thấp (~20-40ms).
+/// Sử dụng mô hình Zipformer2-30M INT8 (non-streaming, 6.000 giờ tiếng Việt) qua SherpaOnnxOfflineRecognizer,
+/// kết hợp Energy VAD + giải mã cuốn chiếu theo thời gian thực (~0.22s/nhịp).
+/// Hoàn toàn KHÔNG phụ thuộc Apple Speech, KHÔNG bị iOS ép tự ghép số ("10 bồi" -> "14", "5-10-7" -> "57"),
+/// và hoạt động liên tục không giới hạn 60 giây.
 public class SherpaSpeechRecognitionService: ObservableObject {
     public static let shared = SherpaSpeechRecognitionService()
     
@@ -20,14 +21,14 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     @Published public var isModelLoaded: Bool = false
     @Published public var isModelLoading: Bool = true
     @Published public var modelLoadError: String? = nil
-    @Published public var engineName: String = "Sherpa-ONNX Zipformer (Offline AI)"
+    @Published public var engineName: String = "Sherpa-ONNX Zipformer2 (Offline AI)"
     
     private var audioEngine: AVAudioEngine?
     private var audioConverter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
     
     #if canImport(SherpaOnnx)
-    private var recognizer: SherpaOnnxRecognizer?
+    private var recognizer: SherpaOnnxOfflineRecognizer?
     #endif
     
     private let processingQueue = DispatchQueue(label: "com.trantuan.cardgame.sherpa.audio", qos: .userInteractive)
@@ -38,6 +39,23 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     
     // Khuếch đại mềm tự động (Software AGC) bù cho mode .measurement khi nói nhỏ hoặc để máy xa trên bàn
     private var softwareGain: Float = 1.0
+    
+    // Trạng thái Energy VAD + bộ đệm cuốn chiếu cho Offline Zipformer2 (16kHz mono)
+    private var noiseFloor: Float = 0.004
+    private var isInSpeech: Bool = false
+    private var preRollSamples: [Float] = []
+    private var phraseSamples: [Float] = []
+    private var trailingSilenceSamples: Int = 0
+    private var samplesSinceLastDecode: Int = 0
+    private var lastDecodeEndTime: CFTimeInterval = 0
+    
+    private let sampleRateHz: Int = 16000
+    private let preRollMaxSamples: Int = 3200          // 0.20s đệm trước để không mất phụ âm đầu
+    private let minDecodeSamples: Int = 3200           // 0.20s tối thiểu để giải mã
+    private let incrementalStepSamples: Int = 3520     // ~0.22s âm thanh mới giữa 2 lần giải mã cuốn chiếu
+    private let incrementalCooldownSec: Double = 0.20  // chống dồn hàng đợi trên máy yếu
+    private let endpointSilenceSamples: Int = 7200     // 0.45s im lặng để chốt câu & chuyển segment mới
+    private let maxPhraseSamples: Int = 128000         // 8.0s tối đa cho 1 câu liên tục trước khi cắt segment
     
     public init() {
         targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
@@ -73,7 +91,30 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         return nil
     }
     
-    /// Nạp mô hình Zipformer INT8 tiếng Việt trong nền
+    /// Ghi file hotwords tạm cho SherpaOnnxOfflineRecognizer (modified_beam_search)
+    private func prepareHotwordsFile() -> String? {
+        // Danh sách từ khóa ưu tiên viết IN HOA, đã kiểm chứng tách BPE 100% khớp bpe.vocab & tokens.txt
+        let hotwordsList = [
+            "ÁT", "XÌ", "BỒI", "BỒ", "ĐẦM", "GIÀ", "QUY", "KA",
+            "CƠ", "RÔ", "TÉP", "CHUỒN", "BÍCH",
+            "MƯỜI", "CHÍN", "TÁM", "BẢY", "BẨY", "SÁU", "NĂM", "LĂM", "BỐN", "TƯ", "BA", "HAI", "HEO", "MỘT",
+            "ĐÔI", "SÁM", "TỨ QUÝ",
+            "KHÔNG", "ÚP", "ỐP", "BỎ"
+        ].joined(separator: "\n") + "\n"
+        
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("sherpa_card_hotwords.txt")
+        do {
+            try hotwordsList.write(to: fileURL, atomically: true, encoding: .utf8)
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                return fileURL.path
+            }
+        } catch {
+            print("[SherpaASR] ⚠️ Không ghi được file hotwords tạm: \(error.localizedDescription)")
+        }
+        return nil
+    }
+    
+    /// Nạp mô hình Zipformer2 INT8 Offline tiếng Việt trong nền
     public func initModelAsync() {
         DispatchQueue.main.async {
             self.isModelLoading = true
@@ -98,51 +139,40 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             }
             
             let bpeVocab = self.findModelFile(name: "bpe", ext: "vocab") ?? ""
-            let hasBpeVocab = !bpeVocab.isEmpty
+            let hasBpeVocab = !bpeVocab.isEmpty && FileManager.default.fileExists(atPath: bpeVocab)
+            let hotwordsPath = hasBpeVocab ? (self.prepareHotwordsFile() ?? "") : ""
+            let useHotwords = hasBpeVocab && !hotwordsPath.isEmpty
             
-            // Danh sách từ khóa ưu tiên (Hotwords) viết IN HOA, đã kiểm chứng tách BPE 100% khớp bpe.vocab & tokens.txt
-            // Chỉ kích hoạt với modified_beam_search khi có file bpe.vocab
-            let hotwordsList = [
-                "ÁT", "XÌ", "BỒI", "BỒ", "ĐẦM", "GIÀ", "QUY", "KA",
-                "CƠ", "RÔ", "TÉP", "CHUỒN", "BÍCH",
-                "MƯỜI", "CHÍN", "TÁM", "BẢY", "BẨY", "SÁU", "NĂM", "LĂM", "BỐN", "TƯ", "BA", "HAI", "HEO", "MỘT",
-                "ĐÔI", "SÁM", "TỨ QUÝ",
-                "KHÔNG", "ÚP", "ỐP", "BỎ"
-            ].joined(separator: "\n")
-            
-            let createdRecognizer: SherpaOnnxRecognizer = autoreleasepool {
-                let transducerConfig = sherpaOnnxOnlineTransducerModelConfig(
+            let createdRecognizer: SherpaOnnxOfflineRecognizer = autoreleasepool {
+                let transducerConfig = sherpaOnnxOfflineTransducerModelConfig(
                     encoder: encoder,
                     decoder: decoder,
                     joiner: joiner
                 )
                 
-                let modelConfig = sherpaOnnxOnlineModelConfig(
+                // Truyền modelType: "transducer" để đi thẳng vào OfflineRecognizerTransducerImpl (không nạp encoder 2 lần)
+                let modelConfig = sherpaOnnxOfflineModelConfig(
                     tokens: tokens,
                     transducer: transducerConfig,
                     numThreads: 3,
                     provider: "cpu",
-                    modelingUnit: hasBpeVocab ? "bpe" : "cjkchar",
-                    bpeVocab: bpeVocab
+                    modelType: "transducer",
+                    modelingUnit: useHotwords ? "bpe" : "cjkchar",
+                    bpeVocab: useHotwords ? bpeVocab : ""
                 )
                 
                 let featConfig = sherpaOnnxFeatureConfig(sampleRate: 16000, featureDim: 80)
                 
-                var recognizerConfig = sherpaOnnxOnlineRecognizerConfig(
+                var recognizerConfig = sherpaOnnxOfflineRecognizerConfig(
                     featConfig: featConfig,
                     modelConfig: modelConfig,
-                    enableEndpoint: true,
-                    rule1MinTrailingSilence: 1.2,
-                    rule2MinTrailingSilence: 0.55,
-                    rule3MinUtteranceLength: 20.0,
-                    decodingMethod: hasBpeVocab ? "modified_beam_search" : "greedy_search",
+                    decodingMethod: useHotwords ? "modified_beam_search" : "greedy_search",
                     maxActivePaths: 4,
-                    hotwordsScore: hasBpeVocab ? 2.0 : 0.0,
-                    hotwordsBuf: hasBpeVocab ? hotwordsList : "",
-                    hotwordsBufSize: hasBpeVocab ? hotwordsList.utf8.count : 0
+                    hotwordsFile: hotwordsPath,
+                    hotwordsScore: useHotwords ? 2.0 : 0.0
                 )
                 
-                return SherpaOnnxRecognizer(config: &recognizerConfig)
+                return SherpaOnnxOfflineRecognizer(config: &recognizerConfig)
             }
             
             self.recognizer = createdRecognizer
@@ -150,8 +180,8 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                 self.isModelLoaded = true
                 self.isModelLoading = false
                 self.modelLoadError = nil
-                self.clarityStatus = hasBpeVocab ? "🟢 AI Offline + Hotwords sẵn sàng" : "🟢 AI Offline sẵn sàng"
-                print("[SherpaASR] ✅ Đã khởi tạo thành công Sherpa-ONNX Zipformer (bpeVocab=\(hasBpeVocab))!")
+                self.clarityStatus = useHotwords ? "🟢 AI Offline + Hotwords sẵn sàng" : "🟢 AI Offline sẵn sàng"
+                print("[SherpaASR] ✅ Đã khởi tạo thành công SherpaOnnxOfflineRecognizer Zipformer2 (useHotwords=\(useHotwords))!")
             }
             #else
             DispatchQueue.main.async {
@@ -246,9 +276,13 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             self.segmentCounter += 1
             self.lastResultText = ""
             self.softwareGain = 1.0
-            #if canImport(SherpaOnnx)
-            self.recognizer?.reset()
-            #endif
+            self.noiseFloor = 0.004
+            self.isInSpeech = false
+            self.preRollSamples.removeAll(keepingCapacity: true)
+            self.phraseSamples.removeAll(keepingCapacity: true)
+            self.trailingSilenceSamples = 0
+            self.samplesSinceLastDecode = 0
+            self.lastDecodeEndTime = 0
         }
         
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
@@ -314,7 +348,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
     }
     
-    /// Xử lý chunk âm thanh (kèm Software AGC mềm) và truyền vào Sherpa-ONNX
+    /// Xử lý chunk âm thanh: Energy VAD + Software AGC mềm + giải mã cuốn chiếu bằng SherpaOnnxOfflineRecognizer
     private func processAudioBuffer(
         _ inputBuffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
@@ -349,19 +383,28 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         let frameLength = Int(outputBuffer.frameLength)
         var samples = Array(UnsafeBufferPointer(start: floatData, count: frameLength))
         
-        // Software AGC mềm: nâng độ nhạy cho giọng nói nhỏ/xa mà không khuếch đại nền im lặng
+        // Đo năng lượng RMS GỐC (trước AGC) để tách tiếng nói / im lặng chuẩn xác
         var sumSq: Float = 0.0
         for s in samples {
             sumSq += s * s
         }
-        let rms = sqrt(sumSq / Float(max(1, frameLength)))
-        if rms > 0.004 {
+        let rawRms = sqrt(sumSq / Float(max(1, frameLength)))
+        
+        let speechThreshold = max(0.010, noiseFloor * 2.5)
+        let isSpeechChunk = rawRms >= speechThreshold
+        
+        if !isSpeechChunk {
+            // Cập nhật chậm nền nhiễu phòng khi yên lặng
+            noiseFloor = min(0.022, max(0.002, noiseFloor * 0.96 + rawRms * 0.04))
+        }
+        
+        // Software AGC mềm: nâng độ nhạy cho giọng nói nhỏ/xa mà không khuếch đại nền im lặng
+        if rawRms > 0.004 {
             let targetRms: Float = 0.12
-            let desiredGain = min(4.5, max(1.0, targetRms / rms))
+            let desiredGain = min(4.5, max(1.0, targetRms / rawRms))
             let alpha: Float = desiredGain < softwareGain ? 0.35 : 0.22
             softwareGain = softwareGain + (desiredGain - softwareGain) * alpha
         } else {
-            // Hạ dần hệ số về 1.0 khi yên lặng để không khuếch đại tạp âm nền
             softwareGain = softwareGain * 0.90 + 1.0 * 0.10
         }
         
@@ -369,36 +412,86 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             let gain = softwareGain
             for i in 0..<frameLength {
                 let boosted = samples[i] * gain
-                // Soft limiter tanh chống vỡ tiếng
                 samples[i] = boosted > 0.85 || boosted < -0.85 ? tanh(boosted) : boosted
             }
         }
         
-        recognizer.acceptWaveform(samples: samples, sampleRate: 16000)
-        while recognizer.isReady() {
-            recognizer.decode()
-        }
-        
-        let isEndpoint = recognizer.isEndpoint()
-        let result = recognizer.getResult()
-        let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let currentSegment = self.segmentCounter
-        
-        if !text.isEmpty && text != self.lastResultText {
-            self.lastResultText = text
-            DispatchQueue.main.async {
-                guard self.activeSessionToken == sessionToken, self.isRecording else { return }
-                self.recognizedText = text
-                onResult(text, currentSegment)
+        if !isInSpeech {
+            if isSpeechChunk {
+                isInSpeech = true
+                phraseSamples = preRollSamples
+                phraseSamples.append(contentsOf: samples)
+                preRollSamples.removeAll(keepingCapacity: true)
+                trailingSilenceSamples = 0
+                samplesSinceLastDecode = phraseSamples.count
+            } else {
+                preRollSamples.append(contentsOf: samples)
+                if preRollSamples.count > preRollMaxSamples {
+                    preRollSamples.removeFirst(preRollSamples.count - preRollMaxSamples)
+                }
+                return
+            }
+        } else {
+            phraseSamples.append(contentsOf: samples)
+            samplesSinceLastDecode += frameLength
+            if isSpeechChunk {
+                trailingSilenceSamples = 0
+            } else {
+                trailingSilenceSamples += frameLength
             }
         }
         
-        // Khi người dùng ngắt câu (Endpoint), reset stream VÀ TĂNG segmentCounter
-        // để GameViewModel làm mới bộ đếm câu mới, không bao giờ nuốt lá đầu của câu tiếp theo!
-        if isEndpoint {
-            recognizer.reset()
-            self.lastResultText = ""
-            self.segmentCounter += 1
+        let now = CACurrentMediaTime()
+        let hitEndpoint = (trailingSilenceSamples >= endpointSilenceSamples) || (phraseSamples.count >= maxPhraseSamples)
+        let shouldIncrementalDecode = !hitEndpoint &&
+            phraseSamples.count >= minDecodeSamples &&
+            samplesSinceLastDecode >= incrementalStepSamples &&
+            (now - lastDecodeEndTime) >= incrementalCooldownSec
+        
+        if hitEndpoint {
+            if phraseSamples.count >= minDecodeSamples {
+                // Thêm 0.12s đệm im lặng ở đuôi để Zipformer2 xả trọn âm tiết cuối cùng
+                var padded = phraseSamples
+                padded.append(contentsOf: repeatElement(Float(0.0), count: 1920))
+                let result = recognizer.decode(samples: padded, sampleRate: sampleRateHz)
+                lastDecodeEndTime = CACurrentMediaTime()
+                let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let currentSegment = self.segmentCounter
+                if !text.isEmpty && text != self.lastResultText {
+                    self.lastResultText = text
+                    DispatchQueue.main.async {
+                        guard self.activeSessionToken == sessionToken, self.isRecording else { return }
+                        self.recognizedText = text
+                        onResult(text, currentSegment)
+                    }
+                }
+            }
+            
+            // Chốt câu xong: xả bộ đệm & tăng segmentCounter cho câu tiếp theo
+            phraseSamples.removeAll(keepingCapacity: true)
+            preRollSamples.removeAll(keepingCapacity: true)
+            isInSpeech = false
+            trailingSilenceSamples = 0
+            samplesSinceLastDecode = 0
+            lastResultText = ""
+            segmentCounter += 1
+        } else if shouldIncrementalDecode {
+            // Giải mã cuốn chiếu tức thì trong lúc đang đọc bài
+            var padded = phraseSamples
+            padded.append(contentsOf: repeatElement(Float(0.0), count: 1280))
+            let result = recognizer.decode(samples: padded, sampleRate: sampleRateHz)
+            lastDecodeEndTime = CACurrentMediaTime()
+            samplesSinceLastDecode = 0
+            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let currentSegment = self.segmentCounter
+            if !text.isEmpty && text != self.lastResultText {
+                self.lastResultText = text
+                DispatchQueue.main.async {
+                    guard self.activeSessionToken == sessionToken, self.isRecording else { return }
+                    self.recognizedText = text
+                    onResult(text, currentSegment)
+                }
+            }
         }
         #endif
     }
@@ -424,9 +517,11 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             guard let self = self else { return }
             self.lastResultText = ""
             self.softwareGain = 1.0
-            #if canImport(SherpaOnnx)
-            self.recognizer?.reset()
-            #endif
+            self.isInSpeech = false
+            self.preRollSamples.removeAll(keepingCapacity: true)
+            self.phraseSamples.removeAll(keepingCapacity: true)
+            self.trailingSilenceSamples = 0
+            self.samplesSinceLastDecode = 0
             if self.activeSessionToken == deadSession {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
