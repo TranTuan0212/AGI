@@ -6,7 +6,7 @@ options:
 packages:
   sherpa-onnx:
     url: https://github.com/k2-fsa/sherpa-onnx
-    exact: 1.13.8
+    exactVersion: 1.13.8
 targets:
   CardGameApp:
     type: application
@@ -14,6 +14,13 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: CardGameEngine
+        excludes:
+          - Info.plist
+          - Resources/SherpaModel
+          - "Resources/SherpaModel/**"
+      - path: CardGameEngine/Resources/SherpaModel
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: sherpa-onnx
         product: sherpa-onnx
@@ -23,6 +30,7 @@ targets:
         PRODUCT_NAME: CardGameApp
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: CardGameEngine/Info.plist
         SWIFT_OBJC_BRIDGING_HEADER: CardGameEngine/CardGameApp-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

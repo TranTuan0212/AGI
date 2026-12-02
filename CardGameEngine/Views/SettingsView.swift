@@ -98,6 +98,47 @@ public struct SettingsView: View {
                 if licenseService.isVoiceUnlocked {
                     Section(header: Text("Chế Độ Giọng Nói (Voice Mode)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Bộ nhận diện giọng nói")
+                            .font(.subheadline)
+                        Picker("Bộ nhận diện giọng nói", selection: $viewModel.useOfflineAIVoice) {
+                            Text("AI Offline (Không ghép số)").tag(true)
+                            Text("Apple Speech (iOS)").tag(false)
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                    }
+                    .padding(.vertical, 2)
+
+                    HStack {
+                        Text("Trạng thái bộ đọc")
+                        Spacer()
+                        if viewModel.useOfflineAIVoice {
+                            if viewModel.sherpaService.isModelLoaded {
+                                Text("🟢 AI Offline đã sẵn sàng")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.green)
+                            } else if viewModel.sherpaService.isModelLoading {
+                                Text("⏳ Đang nạp AI Offline...")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.orange)
+                            } else {
+                                Text("⚠️ Dự phòng Apple Speech")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.red)
+                            }
+                        } else {
+                            Text("🍎 Đang dùng Apple Speech")
+                                .font(.caption.bold())
+                                .foregroundColor(.blue)
+                        }
+                    }
+
+                    if viewModel.useOfflineAIVoice, !viewModel.sherpaService.isModelLoaded, let err = viewModel.sherpaService.modelLoadError {
+                        Text("Chi tiết: \(err)")
+                            .font(.caption2)
+                            .foregroundColor(.red)
+                    }
                     
                     HStack {
                         Text("Thiết bị thu âm")
@@ -108,7 +149,7 @@ public struct SettingsView: View {
                             .foregroundColor(.blue)
                     }
                     
-                    Text("Khi bật, toàn bộ bàn phím chọn lá bài sẽ được ẩn đi. Ứng dụng chỉ hiển thị icon micro to bản cùng các thao tác liên quan, giúp nhập bài bằng giọng nói nhanh chóng và rộng rãi.")
+                    Text("AI Offline (Zipformer) tách từng chữ rời và không bao giờ tự ghép chữ thành số như Apple (tránh lỗi 10+bồi ➔ 14 hay 5-10-7 ➔ 57). Bạn có thể chuyển qua lại với Apple Speech bất cứ lúc nào.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -376,6 +417,7 @@ public struct SettingsView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
                         if isTrainingRecording {
+                            viewModel.sherpaService.stopRecording()
                             viewModel.voiceService.stopRecording(callEndAudio: false)
                             isTrainingRecording = false
                         }
@@ -388,6 +430,7 @@ public struct SettingsView: View {
             }
             .onDisappear {
                 if isTrainingRecording {
+                    viewModel.sherpaService.stopRecording()
                     viewModel.voiceService.stopRecording(callEndAudio: false)
                     isTrainingRecording = false
                 }
@@ -409,29 +452,33 @@ public struct SettingsView: View {
     
     private func toggleTrainingRecording() {
         if isTrainingRecording {
+            viewModel.sherpaService.stopRecording()
             viewModel.voiceService.stopRecording(callEndAudio: false)
             isTrainingRecording = false
         } else {
             trainedSpokenText = ""
             recordedTokens.removeAll()
-            viewModel.voiceService.startRecording(
-                onResult: { text, _ in
-                    DispatchQueue.main.async {
-                        self.trainedSpokenText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let words = VietnameseCardVoiceParser.extractTrainingWords(text)
-                        for w in words {
-                            if !self.recordedTokens.contains(w) {
-                                self.recordedTokens.append(w)
-                            }
+            let handleResult: (String, Int) -> Void = { text, _ in
+                DispatchQueue.main.async {
+                    self.trainedSpokenText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let words = VietnameseCardVoiceParser.extractTrainingWords(text)
+                    for w in words {
+                        if !self.recordedTokens.contains(w) {
+                            self.recordedTokens.append(w)
                         }
                     }
-                },
-                onError: { _ in
-                    DispatchQueue.main.async {
-                        self.isTrainingRecording = false
-                    }
                 }
-            )
+            }
+            let handleError: (String) -> Void = { _ in
+                DispatchQueue.main.async {
+                    self.isTrainingRecording = false
+                }
+            }
+            if viewModel.shouldUseSherpaVoice {
+                viewModel.sherpaService.startRecording(onResult: handleResult, onError: handleError)
+            } else {
+                viewModel.voiceService.startRecording(onResult: handleResult, onError: handleError)
+            }
             isTrainingRecording = true
         }
     }

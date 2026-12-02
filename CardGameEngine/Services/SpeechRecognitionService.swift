@@ -31,12 +31,51 @@ public class SpeechRecognitionService: ObservableObject {
     }
     
     public func appendActionLog(_ note: String) {
-        DispatchQueue.main.async {
+        let work = {
             if let last = self.voiceLogs.last {
                 self.voiceLogs[self.voiceLogs.count - 1] = last + "\n" + note
             } else {
                 self.voiceLogs.append(note)
             }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    public func appendExternalPacketLog(engineTag: String, text: String, segmentID: Int) {
+        let work = {
+            self.packetIndex += 1
+            let pIdx = self.packetIndex
+            let previousText = self.lastSpokenText
+            self.lastSpokenText = text
+
+            let formatter = DateFormatter()
+            formatter.dateFormat = "HH:mm:ss.SSS"
+            let timeStr = formatter.string(from: Date())
+
+            var logItem = "[\(timeStr)] \(engineTag) Gói #\(pIdx) [Seg #\(segmentID)]: \"\(text)\""
+            if !previousText.isEmpty && previousText != text {
+                if text.hasPrefix(previousText) {
+                    let added = String(text.dropFirst(previousText.count)).trimmingCharacters(in: .whitespaces)
+                    if !added.isEmpty {
+                        logItem += "\n  ➕ [TỪ NỐI THÊM]: \"+\(added)\""
+                    }
+                } else {
+                    logItem += "\n  🔄 [CÂU MỚI]: Trước: \"\(previousText)\" ➔ Sau: \"\(text)\""
+                }
+            }
+            self.voiceLogs.append(logItem)
+            if self.voiceLogs.count > 200 {
+                self.voiceLogs.removeFirst(self.voiceLogs.count - 200)
+            }
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
     

@@ -18,6 +18,8 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     @Published public var clarityColor: String = "gray"
     @Published public var errorMessage: String? = nil
     @Published public var isModelLoaded: Bool = false
+    @Published public var isModelLoading: Bool = true
+    @Published public var modelLoadError: String? = nil
     @Published public var engineName: String = "Sherpa-ONNX Zipformer (Offline AI)"
     
     private var audioEngine: AVAudioEngine?
@@ -73,6 +75,10 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     
     /// Nạp mô hình Zipformer INT8 tiếng Việt trong nền
     public func initModelAsync() {
+        DispatchQueue.main.async {
+            self.isModelLoading = true
+            self.modelLoadError = nil
+        }
         processingQueue.async { [weak self] in
             guard let self = self else { return }
             
@@ -84,6 +90,8 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                 print("[SherpaASR] ⚠️ Chưa tìm thấy file mô hình SherpaModel trong Bundle.")
                 DispatchQueue.main.async {
                     self.isModelLoaded = false
+                    self.isModelLoading = false
+                    self.modelLoadError = "Không tìm thấy file model SherpaModel trong app"
                     self.clarityStatus = "Chưa có file model AI"
                 }
                 return
@@ -92,56 +100,64 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             let bpeVocab = self.findModelFile(name: "bpe", ext: "vocab") ?? ""
             let hasBpeVocab = !bpeVocab.isEmpty
             
-            let transducerConfig = sherpaOnnxOnlineTransducerModelConfig(
-                encoder: encoder,
-                decoder: decoder,
-                joiner: joiner
-            )
-            
-            let modelConfig = sherpaOnnxOnlineModelConfig(
-                tokens: tokens,
-                transducer: transducerConfig,
-                numThreads: 3,
-                provider: "cpu",
-                modelingUnit: hasBpeVocab ? "bpe" : "cjkchar",
-                bpeVocab: bpeVocab
-            )
-            
-            let featConfig = sherpaOnnxFeatureConfig(sampleRate: 16000, featureDim: 80)
-            
-            // Danh sách từ khóa ưu tiên (Hotwords) viết IN HOA khớp 100% bảng từ vựng BPE trong tokens.txt
+            // Danh sách từ khóa ưu tiên (Hotwords) viết IN HOA, đã kiểm chứng tách BPE 100% khớp bpe.vocab & tokens.txt
             // Chỉ kích hoạt với modified_beam_search khi có file bpe.vocab
             let hotwordsList = [
-                "ÁT", "XÌ", "BỒI", "ĐẦM", "GIÀ", "QUY", "KA",
+                "ÁT", "XÌ", "BỒI", "BỒ", "ĐẦM", "GIÀ", "QUY", "KA",
                 "CƠ", "RÔ", "TÉP", "CHUỒN", "BÍCH",
-                "MƯỜI", "CHÍN", "TÁM", "BẢY", "BẨY", "SÁU", "NĂM", "LĂM", "BỐN", "TƯ", "BA", "HAI", "MỘT",
+                "MƯỜI", "CHÍN", "TÁM", "BẢY", "BẨY", "SÁU", "NĂM", "LĂM", "BỐN", "TƯ", "BA", "HAI", "HEO", "MỘT",
                 "ĐÔI", "SÁM", "TỨ QUÝ",
                 "KHÔNG", "ÚP", "ỐP", "BỎ"
             ].joined(separator: "\n")
             
-            var recognizerConfig = sherpaOnnxOnlineRecognizerConfig(
-                featConfig: featConfig,
-                modelConfig: modelConfig,
-                enableEndpoint: true,
-                rule1MinTrailingSilence: 1.2,
-                rule2MinTrailingSilence: 0.55,
-                rule3MinUtteranceLength: 20.0,
-                decodingMethod: hasBpeVocab ? "modified_beam_search" : "greedy_search",
-                maxActivePaths: 4,
-                hotwordsScore: hasBpeVocab ? 2.0 : 0.0,
-                hotwordsBuf: hasBpeVocab ? hotwordsList : "",
-                hotwordsBufSize: hasBpeVocab ? hotwordsList.utf8.count : 0
-            )
+            let createdRecognizer: SherpaOnnxRecognizer = autoreleasepool {
+                let transducerConfig = sherpaOnnxOnlineTransducerModelConfig(
+                    encoder: encoder,
+                    decoder: decoder,
+                    joiner: joiner
+                )
+                
+                let modelConfig = sherpaOnnxOnlineModelConfig(
+                    tokens: tokens,
+                    transducer: transducerConfig,
+                    numThreads: 3,
+                    provider: "cpu",
+                    modelingUnit: hasBpeVocab ? "bpe" : "cjkchar",
+                    bpeVocab: bpeVocab
+                )
+                
+                let featConfig = sherpaOnnxFeatureConfig(sampleRate: 16000, featureDim: 80)
+                
+                var recognizerConfig = sherpaOnnxOnlineRecognizerConfig(
+                    featConfig: featConfig,
+                    modelConfig: modelConfig,
+                    enableEndpoint: true,
+                    rule1MinTrailingSilence: 1.2,
+                    rule2MinTrailingSilence: 0.55,
+                    rule3MinUtteranceLength: 20.0,
+                    decodingMethod: hasBpeVocab ? "modified_beam_search" : "greedy_search",
+                    maxActivePaths: 4,
+                    hotwordsScore: hasBpeVocab ? 2.0 : 0.0,
+                    hotwordsBuf: hasBpeVocab ? hotwordsList : "",
+                    hotwordsBufSize: hasBpeVocab ? hotwordsList.utf8.count : 0
+                )
+                
+                return SherpaOnnxRecognizer(config: &recognizerConfig)
+            }
             
-            self.recognizer = SherpaOnnxRecognizer(config: &recognizerConfig)
+            self.recognizer = createdRecognizer
             DispatchQueue.main.async {
                 self.isModelLoaded = true
-                self.clarityStatus = hasBpeVocab ? "🟢 AI Zipformer + Hotwords sẵn sàng" : "🟢 Mô hình AI Zipformer sẵn sàng"
+                self.isModelLoading = false
+                self.modelLoadError = nil
+                self.clarityStatus = hasBpeVocab ? "🟢 AI Offline + Hotwords sẵn sàng" : "🟢 AI Offline sẵn sàng"
                 print("[SherpaASR] ✅ Đã khởi tạo thành công Sherpa-ONNX Zipformer (bpeVocab=\(hasBpeVocab))!")
             }
             #else
             DispatchQueue.main.async {
                 self.isModelLoaded = false
+                self.isModelLoading = false
+                self.modelLoadError = "Thư viện SherpaOnnx chưa được liên kết trong bản build"
                 print("[SherpaASR] SherpaOnnx module chưa được link trong target hiện tại.")
             }
             #endif
@@ -183,9 +199,19 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
         
         do {
-            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.duckOthers, .allowBluetooth, .defaultToSpeaker])
+            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
-            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            try? audioSession.setPreferredIOBufferDuration(0.01)
+            if let availableInputs = audioSession.availableInputs,
+               let bluetoothInput = availableInputs.first(where: { $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE }) {
+                try? audioSession.setPreferredInput(bluetoothInput)
+            }
+            do {
+                try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            } catch {
+                usleep(50000)
+                try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            }
         } catch {
             let msg = "Lỗi kích hoạt AudioSession: \(error.localizedDescription)"
             self.errorMessage = msg
@@ -225,7 +251,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             #endif
         }
         
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self = self, self.isRecording else { return }
             
             // Tính toán mức âm thanh RMS trực tiếp
@@ -256,18 +282,31 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                 }
             }
             
+            // Bản sao sâu buffer âm thanh để CoreAudio không ghi đè trước khi processingQueue giải mã
+            guard let copiedBuffer = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return }
+            copiedBuffer.frameLength = buffer.frameLength
+            if let src = buffer.floatChannelData, let dst = copiedBuffer.floatChannelData {
+                let chCount = Int(buffer.format.channelCount)
+                let frames = Int(buffer.frameLength)
+                for ch in 0..<chCount {
+                    memcpy(dst[ch], src[ch], frames * MemoryLayout<Float>.size)
+                }
+            }
+            
             // Chuyển đổi âm thanh sang chuẩn 16kHz Float32 mono cho AI model
             self.processingQueue.async {
-                self.processAudioBuffer(buffer, converter: converter, sessionToken: sessionToken, onResult: onResult)
+                self.processAudioBuffer(copiedBuffer, converter: converter, sessionToken: sessionToken, onResult: onResult)
             }
         }
         
         do {
-            try engine.start()
+            engine.prepare()
             isRecording = true
+            try engine.start()
             clarityStatus = "🎙️ Đang nghe (AI Offline)..."
             errorMessage = nil
         } catch {
+            isRecording = false
             let msg = "Không thể bật micro thu âm: \(error.localizedDescription)"
             errorMessage = msg
             onError?(msg)
@@ -366,13 +405,20 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     
     /// Dừng thu âm
     public func stopRecording() {
-        activeSessionToken = UUID()
-        audioEngine?.stop()
-        if let inputNode = audioEngine?.inputNode {
-            inputNode.removeTap(onBus: 0)
-        }
+        let deadSession = UUID()
+        activeSessionToken = deadSession
+        let engineToStop = audioEngine
         audioEngine = nil
         audioConverter = nil
+        
+        if let engine = engineToStop {
+            _ = ObjcTryCatch({
+                engine.inputNode.removeTap(onBus: 0)
+            }, nil)
+            if engine.isRunning {
+                engine.stop()
+            }
+        }
         
         processingQueue.async { [weak self] in
             guard let self = self else { return }
@@ -381,11 +427,21 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             #if canImport(SherpaOnnx)
             self.recognizer?.reset()
             #endif
+            if self.activeSessionToken == deadSession {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
         
-        isRecording = false
-        audioLevel = 0.0
-        clarityStatus = "Đã dừng"
-        clarityColor = "gray"
+        let updateUI = {
+            self.isRecording = false
+            self.audioLevel = 0.0
+            self.clarityStatus = "Đã dừng"
+            self.clarityColor = "gray"
+        }
+        if Thread.isMainThread {
+            updateUI()
+        } else {
+            DispatchQueue.main.async(execute: updateUI)
+        }
     }
 }

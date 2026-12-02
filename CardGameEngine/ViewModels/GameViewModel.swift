@@ -101,6 +101,21 @@ public class GameViewModel: ObservableObject {
         }
     }
 
+    // Lựa chọn bộ nhận diện giọng nói: true = AI Offline Sherpa-ONNX (không bị Apple sửa ghép số), false = Apple Speech
+    @Published public var useOfflineAIVoice: Bool {
+        didSet {
+            UserDefaults.standard.set(useOfflineAIVoice, forKey: "useOfflineAIVoice")
+            if sherpaService.isRecording || voiceService.isRecording {
+                sherpaService.stopRecording()
+                voiceService.stopRecording(callEndAudio: false)
+            }
+        }
+    }
+
+    public var shouldUseSherpaVoice: Bool {
+        return useOfflineAIVoice && sherpaService.isModelLoaded
+    }
+
     // Online Remote Live Keypad Session (Nhập từ màn hình Live Web truyền về App)
     @Published public var isOnlineRemoteMode: Bool = false {
         didSet {
@@ -183,6 +198,11 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         let savedVoice = UserDefaults.standard.bool(forKey: "isVoiceMode")
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
+        if UserDefaults.standard.object(forKey: "useOfflineAIVoice") != nil {
+            self.useOfflineAIVoice = UserDefaults.standard.bool(forKey: "useOfflineAIVoice")
+        } else {
+            self.useOfflineAIVoice = true
+        }
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
         } else {
@@ -381,12 +401,13 @@ public class GameViewModel: ObservableObject {
         lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
-        if sherpaService.isModelLoaded {
+        if shouldUseSherpaVoice {
             self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
             self.sherpaService.startRecording(
                 onResult: { [weak self] spokenText, segmentID in
                     DispatchQueue.main.async {
                         guard let self = self else { return }
+                        self.voiceService.appendExternalPacketLog(engineTag: "🤖 [AI Offline]", text: spokenText, segmentID: segmentID)
                         self.processSpokenVoice(spokenText, segmentID: segmentID)
                     }
                 },
@@ -841,12 +862,13 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startVoiceRecordingNow() {
-        if sherpaService.isModelLoaded {
+        if shouldUseSherpaVoice {
             self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
             self.sherpaService.startRecording(
                 onResult: { [weak self] spokenText, segmentID in
                     DispatchQueue.main.async {
                         guard let self = self else { return }
+                        self.voiceService.appendExternalPacketLog(engineTag: "🤖 [AI Offline]", text: spokenText, segmentID: segmentID)
                         self.processSpokenVoice(spokenText, segmentID: segmentID)
                     }
                 },
