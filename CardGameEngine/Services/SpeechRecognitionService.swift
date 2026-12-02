@@ -92,7 +92,16 @@ public class SpeechRecognitionService: ObservableObject {
     private var stagingBuffers: [AVAudioPCMBuffer] = []
     private var lastPhraseBreakTime: CFTimeInterval = 0
     
-    // Chỉ tách ngữ cảnh sau lá 10 KHI có khoảng lặng thật (>= 0.16s) — tuyệt đối không cắt giữa lúc đang nói liền hơi!
+    // Ring Buffer 0.45s kèm mức RMS từng khung để tìm đáy thung lũng âm tiết (Syllable Valley) khi khóa ngữ cảnh sau lá 10
+    private struct AudioFrameRecord {
+        let buffer: AVAudioPCMBuffer
+        let rms: Float
+        let timestamp: CFTimeInterval
+        let durationSec: Double
+    }
+    private var recentAudioRing: [AudioFrameRecord] = []
+    private var recentAudioRingDuration: Double = 0.0
+    private let maxRingDurationSec: Double = 0.45
     private var pendingBreakAfterTen: Bool = false
     private var lastSpeechAudioTime: CFTimeInterval = 0
     
@@ -343,6 +352,8 @@ public class SpeechRecognitionService: ObservableObject {
         isSwitchingRequest = false
         pendingBreakAfterTen = false
         stagingBuffers.removeAll()
+        recentAudioRing.removeAll()
+        recentAudioRingDuration = 0.0
         activeRequest = nil
         lock.unlock()
         
@@ -556,6 +567,8 @@ public class SpeechRecognitionService: ObservableObject {
                     }
                 }
                 
+                let frameDuration = Double(buffer.frameLength) / max(1.0, buffer.format.sampleRate)
+                
                 self.lock.lock()
                 if currentRms > 0.015 {
                     self.lastSpeechAudioTime = now
@@ -567,6 +580,16 @@ public class SpeechRecognitionService: ObservableObject {
                             self.stagingBuffers.append(copied)
                         }
                     } else if let request = self.activeRequest {
+                        if let copied = self.copyAudioBuffer(buffer) {
+                            self.recentAudioRing.append(
+                                AudioFrameRecord(buffer: copied, rms: currentRms, timestamp: now, durationSec: frameDuration)
+                            )
+                            self.recentAudioRingDuration += frameDuration
+                            while self.recentAudioRingDuration > self.maxRingDurationSec && self.recentAudioRing.count > 1 {
+                                let dropped = self.recentAudioRing.removeFirst()
+                                self.recentAudioRingDuration -= dropped.durationSec
+                            }
+                        }
                         _ = ObjcTryCatch({
                             request.append(buffer)
                         }, nil)
@@ -583,6 +606,8 @@ public class SpeechRecognitionService: ObservableObject {
             self.lock.lock()
             self.isAcceptingAudio = true
             self.pendingBreakAfterTen = false
+            self.recentAudioRing.removeAll()
+            self.recentAudioRingDuration = 0.0
             self.lastSpeechAudioTime = CACurrentMediaTime()
             self.activeRequest = recognitionRequest
             self.lock.unlock()
@@ -684,8 +709,66 @@ public class SpeechRecognitionService: ObservableObject {
         return copy
     }
 
-    /// Tách nhanh ngữ cảnh Apple Speech ngay sau khi chốt lá 10 ("mười") kèm staging buffer không rơi khung âm:
-    /// Ngăn Apple ghép "10 + bồi" thành "11" (A) hoặc "14" (4), và ngăn ghép "5 + 10 + 7" thành "57".
+    /// Tìm đáy thung lũng năng lượng (Syllable Valley) trong 0.32s vừa qua khi người dùng đang đọc liền hơi sau số 10:
+    /// - Nếu 0.10s cuối đang yên lặng (chưa đọc từ mới): trả về 0ms replay để mở sạch hoàn toàn.
+    /// - Nếu 0.10s cuối đang có tiếng nói mới (đã bắt đầu đọc "bảy" / "bồi" trước khi Apple trả "10"):
+    ///   tìm điểm đáy năng lượng thấp nhất (khoảnh khắc đóng môi giữa "mười" và từ tiếp theo) trong [now-0.30s, now-0.04s]
+    ///   và chỉ phát lại phần từ mới sau đáy thung lũng (tối đa 240ms) — KHÔNG phát lại chữ "mười" trước đó!
+    /// Lưu ý: PHẢI được gọi khi đang giữ `self.lock`.
+    private func selectPostValleyReplayBuffersLocked(now: CFTimeInterval) -> (buffers: [AVAudioPCMBuffer], replayMs: Int) {
+        guard !recentAudioRing.isEmpty else { return ([], 0) }
+        
+        // Kiểm tra đuôi 0.10s gần nhất có đang phát âm từ mới không
+        let tailWindowStart = now - 0.10
+        var tailPeakRms: Float = 0.0
+        for rec in recentAudioRing where rec.timestamp >= tailWindowStart {
+            if rec.rms > tailPeakRms {
+                tailPeakRms = rec.rms
+            }
+        }
+        guard tailPeakRms >= 0.014 else {
+            return ([], 0)
+        }
+        
+        // Tìm đáy thung lũng (RMS thấp nhất) trong khoảng [now - 0.24s, now - 0.04s]
+        // Chỉ phát lại khi thực sự có 1 vùng lõm rõ rệt trước đỉnh âm tiết mới (minValleyRms < tailPeakRms * 0.55)
+        // để tránh phát lại chính đuôi chữ "mười" nếu người dùng đang kéo dài nguyên âm mà chưa sang từ mới!
+        let searchMinTime = now - 0.24
+        let searchMaxTime = now - 0.04
+        var valleyIdx: Int? = nil
+        var minValleyRms: Float = .greatestFiniteMagnitude
+        
+        for (idx, rec) in recentAudioRing.enumerated() {
+            if rec.timestamp >= searchMinTime && rec.timestamp <= searchMaxTime {
+                if rec.rms <= minValleyRms {
+                    minValleyRms = rec.rms
+                    valleyIdx = idx
+                }
+            }
+        }
+        
+        guard let startIdx = valleyIdx, minValleyRms < tailPeakRms * 0.55 else {
+            return ([], 0)
+        }
+        
+        // Lấy từ đáy thung lũng -> hết ring buffer, giới hạn tối đa 0.24s để không bao giờ kéo ngược vào chữ "mười"
+        let slice = Array(recentAudioRing[startIdx...])
+        var chosen: [AVAudioPCMBuffer] = []
+        var totalSec: Double = 0.0
+        for rec in slice.reversed() {
+            if totalSec + rec.durationSec > 0.24 && !chosen.isEmpty {
+                break
+            }
+            chosen.append(rec.buffer)
+            totalSec += rec.durationSec
+        }
+        chosen.reverse()
+        return (chosen, Int(round(totalSec * 1000.0)))
+    }
+
+    /// Khóa ngữ cảnh Apple Speech ngay sau khi chốt lá 10 ("mười") kèm Syllable-Valley Replay & staging buffer:
+    /// Xóa sạch chữ "10" khỏi bộ nhớ Apple để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ mới độc lập,
+    /// ngăn tuyệt đối việc gộp thành "14"/"11"/"57"/"77", đồng thời không làm nuốt chữ tiếp theo khi đọc liền hơi.
     public func startFreshPhraseAfterTen() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self,
@@ -695,7 +778,7 @@ public class SpeechRecognitionService: ObservableObject {
                   speechRecognizer.isAvailable else { return }
 
             let now = CACurrentMediaTime()
-            guard now - self.lastPhraseBreakTime >= 0.35 else { return }
+            guard now - self.lastPhraseBreakTime >= 0.25 else { return }
             self.lastPhraseBreakTime = now
 
             let activeSessionID = self.sessionID
@@ -705,8 +788,11 @@ public class SpeechRecognitionService: ObservableObject {
             let currentSegmentID = self.segmentID
             self.lastSpokenText = ""
 
-            // Đưa luồng audio tap sang chế độ staging buffer trong ~1-2ms chuyển đổi để không mất âm đầu từ tiếp theo
+            // Đưa audio tap sang staging buffer và trích xuất đoạn từ mới sau đáy thung lũng (nếu đang đọc liền hơi)
             self.lock.lock()
+            let (replayBuffers, replayMs) = self.selectPostValleyReplayBuffersLocked(now: now)
+            self.recentAudioRing.removeAll(keepingCapacity: true)
+            self.recentAudioRingDuration = 0.0
             let oldRequest = self.activeRequest
             self.activeRequest = nil
             self.isSwitchingRequest = true
@@ -715,7 +801,7 @@ public class SpeechRecognitionService: ObservableObject {
 
             let oldTask = self.recognitionTask
 
-            // Đóng gọn request cũ TRƯỚC khi mở request mới (trong khi stagingBuffers đang hứng toàn bộ khung âm)
+            // Đóng gọn request cũ TRƯỚC khi mở request mới (iOS chỉ cho phép 1 task chạy tại một thời điểm)
             _ = ObjcTryCatch({
                 oldRequest?.endAudio()
             }, nil)
@@ -726,6 +812,7 @@ public class SpeechRecognitionService: ObservableObject {
             let newRequest = SFSpeechAudioBufferRecognitionRequest()
             self.configureRecognitionRequest(newRequest)
 
+            let tagLabel = " [Khóa sau 10 | replay=\(replayMs)ms]"
             var createdTask: SFSpeechRecognitionTask? = nil
             _ = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
@@ -737,7 +824,7 @@ public class SpeechRecognitionService: ObservableObject {
                     if let result = result {
                         self.handleRecognitionResult(
                             result,
-                            tag: " [Tách lặng sau 10]",
+                            tag: tagLabel,
                             targetSessionID: activeSessionID,
                             targetTaskID: newTaskID,
                             targetSegmentID: currentSegmentID,
@@ -764,12 +851,17 @@ public class SpeechRecognitionService: ObservableObject {
             self.recognitionRequest = newRequest
             self.recognitionTask = createdTask
 
-            // Gắn request mới & xả toàn bộ buffer âm thanh vừa đệm trong lúc chuyển đổi theo đúng thứ tự
+            // Gắn request mới & xả lần lượt: (1) đoạn từ mới sau đáy thung lũng -> (2) stagingBuffers trong lúc chuyển đổi
             self.lock.lock()
             let buffered = self.stagingBuffers
             self.stagingBuffers.removeAll()
             self.isSwitchingRequest = false
             self.activeRequest = newRequest
+            for buf in replayBuffers {
+                _ = ObjcTryCatch({
+                    newRequest.append(buf)
+                }, nil)
+            }
             for buf in buffered {
                 _ = ObjcTryCatch({
                     newRequest.append(buf)
@@ -795,6 +887,8 @@ public class SpeechRecognitionService: ObservableObject {
         isSwitchingRequest = false
         pendingBreakAfterTen = false
         stagingBuffers.removeAll()
+        recentAudioRing.removeAll()
+        recentAudioRingDuration = 0.0
         let requestToClean = activeRequest
         activeRequest = nil
         lock.unlock()

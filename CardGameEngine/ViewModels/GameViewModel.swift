@@ -61,7 +61,6 @@ public class GameViewModel: ObservableObject {
     
     // Voice Recognition - Realtime Confirmed Cards Snapshot
     @Published public var voiceService = SpeechRecognitionService()
-    @Published public var sherpaService = SherpaSpeechRecognitionService.shared
     @Published public var voiceBannerText: String? = nil
     public private(set) var confirmedVoiceCards: [Card] = []
     public private(set) var currentSegmentConfirmedCards: [Card] = []
@@ -99,21 +98,6 @@ public class GameViewModel: ObservableObject {
             }
             UserDefaults.standard.set(isVoiceMode, forKey: "isVoiceMode")
         }
-    }
-
-    // Lựa chọn bộ nhận diện giọng nói: true = AI Offline Sherpa-ONNX (không bị Apple sửa ghép số), false = Apple Speech
-    @Published public var useOfflineAIVoice: Bool {
-        didSet {
-            UserDefaults.standard.set(useOfflineAIVoice, forKey: "useOfflineAIVoice")
-            if sherpaService.isRecording || voiceService.isRecording {
-                sherpaService.stopRecording()
-                voiceService.stopRecording(callEndAudio: false)
-            }
-        }
-    }
-
-    public var shouldUseSherpaVoice: Bool {
-        return useOfflineAIVoice && sherpaService.isModelLoaded
     }
 
     // Online Remote Live Keypad Session (Nhập từ màn hình Live Web truyền về App)
@@ -198,11 +182,6 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         let savedVoice = UserDefaults.standard.bool(forKey: "isVoiceMode")
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
-        if UserDefaults.standard.object(forKey: "useOfflineAIVoice") != nil {
-            self.useOfflineAIVoice = UserDefaults.standard.bool(forKey: "useOfflineAIVoice")
-        } else {
-            self.useOfflineAIVoice = true
-        }
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
         } else {
@@ -234,8 +213,7 @@ public class GameViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                if self.sherpaService.isRecording || self.voiceService.isRecording {
-                    self.sherpaService.stopRecording()
+                if self.voiceService.isRecording {
                     self.voiceService.stopRecording(callEndAudio: false)
                 }
                 if self.isVoiceMode {
@@ -254,23 +232,6 @@ public class GameViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
-            
-        sherpaService.objectWillChange
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                guard let self = self else { return }
-                if self.sherpaService.isRecording {
-                    self.voiceService.isRecording = true
-                    self.voiceService.audioLevel = self.sherpaService.audioLevel
-                    self.voiceService.clarityStatus = self.sherpaService.clarityStatus
-                    self.voiceService.clarityColor = self.sherpaService.clarityColor
-                    self.voiceService.recognizedText = self.sherpaService.recognizedText
-                } else if !self.voiceService.isAcceptingAudio {
-                    self.voiceService.isRecording = false
-                }
-                self.objectWillChange.send()
             }
             .store(in: &cancellables)
     }
@@ -294,9 +255,8 @@ public class GameViewModel: ObservableObject {
     
     public func resetTable(isFromRemote: Bool = false) {
         LicenseService.shared.checkLicenseOffline()
-        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording || sherpaService.isRecording)
-        if voiceService.isRecording || sherpaService.isRecording {
-            sherpaService.stopRecording()
+        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording)
+        if voiceService.isRecording {
             voiceService.stopRecording(callEndAudio: false)
             voiceBannerText = nil
         }
@@ -337,9 +297,8 @@ public class GameViewModel: ObservableObject {
     
     public func startNewRound() {
         LicenseService.shared.checkLicenseOffline()
-        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording || sherpaService.isRecording)
-        if voiceService.isRecording || sherpaService.isRecording {
-            sherpaService.stopRecording()
+        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording)
+        if voiceService.isRecording {
             voiceService.stopRecording(callEndAudio: false)
             voiceBannerText = nil
         }
@@ -382,7 +341,6 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         guard LicenseService.shared.isVoiceUnlocked else {
             self.isVoiceMode = false
-            self.sherpaService.stopRecording()
             self.voiceService.stopRecording(callEndAudio: false)
             self.voiceBannerText = nil
             self.showVoiceLicenseModal = true
@@ -401,30 +359,6 @@ public class GameViewModel: ObservableObject {
         lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
-        if shouldUseSherpaVoice {
-            self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
-            self.sherpaService.startRecording(
-                onResult: { [weak self] spokenText, segmentID in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceService.appendExternalPacketLog(engineTag: "🤖 [AI Offline]", text: spokenText, segmentID: segmentID)
-                        self.processSpokenVoice(spokenText, segmentID: segmentID)
-                    }
-                },
-                onError: { [weak self] errorMsg in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceBannerText = errorMsg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                            if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                self?.voiceBannerText = nil
-                            }
-                        }
-                    }
-                }
-            )
-            return
-        }
 
         voiceService.requestAuthorization { [weak self] authorized in
             guard let self = self, authorized else { return }
@@ -441,7 +375,7 @@ public class GameViewModel: ObservableObject {
                         guard let self = self else { return }
                         self.voiceBannerText = errorMsg
                         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                            if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                            if self?.voiceService.isRecording == false {
                                 self?.voiceBannerText = nil
                             }
                         }
@@ -829,12 +763,11 @@ public class GameViewModel: ObservableObject {
 
     // MARK: - Voice Recognition Handling
     public func toggleVoiceRecognition() {
-        if voiceService.isRecording || sherpaService.isRecording {
-            sherpaService.stopRecording()
+        if voiceService.isRecording {
             voiceService.stopRecording(callEndAudio: false)
             voiceBannerText = "⏹️ Đã dừng ghi âm"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                if self?.voiceService.isRecording == false {
                     self?.voiceBannerText = nil
                 }
             }
@@ -862,31 +795,6 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startVoiceRecordingNow() {
-        if shouldUseSherpaVoice {
-            self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
-            self.sherpaService.startRecording(
-                onResult: { [weak self] spokenText, segmentID in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceService.appendExternalPacketLog(engineTag: "🤖 [AI Offline]", text: spokenText, segmentID: segmentID)
-                        self.processSpokenVoice(spokenText, segmentID: segmentID)
-                    }
-                },
-                onError: { [weak self] errorMsg in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceBannerText = errorMsg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                            if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                self?.voiceBannerText = nil
-                            }
-                        }
-                    }
-                }
-            )
-            return
-        }
-
         voiceService.requestAuthorization { [weak self] authorized in
             guard let self = self else { return }
             if authorized {
@@ -903,7 +811,7 @@ public class GameViewModel: ObservableObject {
                             guard let self = self else { return }
                             self.voiceBannerText = errorMsg
                             DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                                if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                                if self?.voiceService.isRecording == false {
                                     self?.voiceBannerText = nil
                                 }
                             }
@@ -946,12 +854,11 @@ public class GameViewModel: ObservableObject {
         }
         
         if isReadyToCalculate {
-            if voiceService.isRecording || sherpaService.isRecording {
-                sherpaService.stopRecording()
+            if voiceService.isRecording {
                 voiceService.stopRecording(callEndAudio: false)
                 self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                    if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                    if self?.voiceService.isRecording == false {
                         self?.voiceBannerText = nil
                     }
                 }
@@ -1034,6 +941,7 @@ public class GameViewModel: ObservableObject {
         // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
         // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá!)
         let antiDupWindow: CFAbsoluteTime = 0.35
+        var placedTenAsLastCard = false
         for item in newCardsToPlace {
             let now = CFAbsoluteTimeGetCurrent()
             let isSameAsLast = (item.isHidden && lastPlacedVoiceWasHidden) ||
@@ -1044,11 +952,21 @@ public class GameViewModel: ObservableObject {
                 continue
             }
 
+            let countBefore = actionHistory.count
             executePlaceVoiceCard(item)
+            if actionHistory.count > countBefore {
+                placedTenAsLastCard = (!item.isHidden && item.rank == .ten)
+            }
 
             if isReadyToCalculate {
                 break
             }
+        }
+        
+        // Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
+        // để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
+        if placedTenAsLastCard && !isReadyToCalculate && voiceService.isRecording {
+            voiceService.startFreshPhraseAfterTen()
         }
     }
 

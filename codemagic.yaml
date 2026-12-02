@@ -30,10 +30,6 @@ workflows:
           fi
           echo "Running xcodegen generate..."
           xcodegen generate
-          echo "Verifying sherpa-onnx SPM package in generated project..."
-          grep -q "sherpa-onnx" "$XCODE_PROJECT/project.pbxproj"
-          echo "Resolving Swift Package Manager dependencies..."
-          xcodebuild -resolvePackageDependencies -project "$XCODE_PROJECT" -scheme "$XCODE_SCHEME"
       - name: Build Xcode Archive
         script: |
           set -e
@@ -97,8 +93,6 @@ workflows:
             brew install xcodegen
           fi
           xcodegen generate
-          grep -q "sherpa-onnx" "$XCODE_PROJECT/project.pbxproj"
-          xcodebuild -resolvePackageDependencies -project "$XCODE_PROJECT" -scheme "$XCODE_SCHEME"
           xcode-project use-profiles
       - name: Build IPA with signing
         script: |
