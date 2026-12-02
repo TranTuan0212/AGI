@@ -158,10 +158,10 @@ public class SpeechRecognitionService: ObservableObject {
         }
     }
     
-    /// Cấu hình chung cho mọi Apple Speech request: .search + tắt dấu câu + contextualStrings
+    /// Cấu hình chung cho mọi Apple Speech request: .dictation ổn định chuỗi số + tắt dấu câu + contextualStrings
     private func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
         request.shouldReportPartialResults = true
-        request.taskHint = .search
+        request.taskHint = .dictation
         if #available(iOS 16, *) {
             request.addsPunctuation = false
         }
@@ -556,13 +556,9 @@ public class SpeechRecognitionService: ObservableObject {
                     }
                 }
                 
-                var shouldTriggerSilenceBreak = false
                 self.lock.lock()
                 if currentRms > 0.015 {
                     self.lastSpeechAudioTime = now
-                } else if self.pendingBreakAfterTen && !self.isSwitchingRequest && (now - self.lastSpeechAudioTime) >= 0.16 {
-                    self.pendingBreakAfterTen = false
-                    shouldTriggerSilenceBreak = true
                 }
                 
                 if self.isAcceptingAudio {
@@ -577,10 +573,6 @@ public class SpeechRecognitionService: ObservableObject {
                     }
                 }
                 self.lock.unlock()
-                
-                if shouldTriggerSilenceBreak {
-                    self.startFreshPhraseAfterTen()
-                }
             }
             self.isTapInstalled = true
             

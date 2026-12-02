@@ -1080,15 +1080,6 @@ public class GameViewModel: ObservableObject {
             let cardsFlow = confirmedVoiceCards.suffix(8).map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: " ➔ ")
             self.voiceBannerText = "🎙️ Đã nhận: \(cardsFlow)"
             
-            // Chỉ hẹn tách ngữ cảnh Apple Speech khi micro im lặng thật (>= 0.16s) sau lá 10 — không cắt giữa lúc đang đọc liền hơi!
-            if !sherpaService.isRecording {
-                if !item.isHidden && lastAction.card.rank == .ten {
-                    voiceService.armSilenceBreakAfterTen()
-                } else {
-                    voiceService.cancelSilenceBreakAfterTen()
-                }
-            }
-            
             // Đồng bộ tức thì sang Web Live (tự xếp hàng & kết nối lại nếu socket vừa rớt)
             if isLiveSyncEnabled || isOnlineRemoteMode {
                 let cardValStr: String

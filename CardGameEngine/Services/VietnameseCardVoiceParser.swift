@@ -377,6 +377,7 @@ public struct VietnameseCardVoiceParser {
             .replacingOccurrences(of: "\\b(mười|muoi)\\s+(một|mot|mốt|1)\\b", with: "10 1", options: .regularExpression)
             .replacingOccurrences(of: "\\b(mười|muoi)\\s+(hai|2)\\b", with: "10 2", options: .regularExpression)
             .replacingOccurrences(of: "\\b(mười|muoi)\\s+(ba|3)\\b", with: "10 3", options: .regularExpression)
+            .replacingOccurrences(of: "\\b10\\s+mươi\\b", with: "10", options: .regularExpression)
         
         normalized = normalized
             .replacingOccurrences(of: "bỏ bài", with: "__hidden__")

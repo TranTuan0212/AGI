@@ -5,10 +5,10 @@ import SherpaOnnx
 #endif
 
 /// SherpaSpeechRecognitionService: Nhận diện giọng nói tiếng Việt OFFLINE 100%
-/// Sử dụng mô hình Zipformer2-30M INT8 (non-streaming, 6.000 giờ tiếng Việt) qua SherpaOnnxOfflineRecognizer,
-/// kết hợp Energy VAD + giải mã cuốn chiếu theo thời gian thực (~0.22s/nhịp).
-/// Hoàn toàn KHÔNG phụ thuộc Apple Speech, KHÔNG bị iOS ép tự ghép số ("10 bồi" -> "14", "5-10-7" -> "57"),
-/// và hoạt động liên tục không giới hạn 60 giây.
+/// Kết hợp 2 tầng AI trên thiết bị:
+/// 1) Silero VAD Neural (`silero_vad.onnx`, 629 KB): chỉ mở cổng khi có giọng nói người thật, chặn triệt để tạp âm/quạt/thở/chạm tay.
+/// 2) Zipformer2-30M INT8 (`hynt/Zipformer-30M-RNNT-6000h`, 6.000 giờ tiếng Việt) qua `SherpaOnnxOfflineRecognizer`:
+///    xuất chữ rời tự nhiên, KHÔNG BAO GIỜ tự ghép số trước/sau 10 như Apple ("5-10-7" -> "NĂM MƯỜI BẢY", "10 bồi" -> "MƯỜI BỒI").
 public class SherpaSpeechRecognitionService: ObservableObject {
     public static let shared = SherpaSpeechRecognitionService()
     
@@ -21,7 +21,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     @Published public var isModelLoaded: Bool = false
     @Published public var isModelLoading: Bool = true
     @Published public var modelLoadError: String? = nil
-    @Published public var engineName: String = "Sherpa-ONNX Zipformer2 (Offline AI)"
+    @Published public var engineName: String = "Sherpa-ONNX Zipformer2 + Silero VAD"
     
     private var audioEngine: AVAudioEngine?
     private var audioConverter: AVAudioConverter?
@@ -29,6 +29,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     
     #if canImport(SherpaOnnx)
     private var recognizer: SherpaOnnxOfflineRecognizer?
+    private var vad: SherpaOnnxVoiceActivityDetectorWrapper?
     #endif
     
     private let processingQueue = DispatchQueue(label: "com.trantuan.cardgame.sherpa.audio", qos: .userInteractive)
@@ -37,11 +38,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     private var lastRmsUpdateTime: Double = 0
     private var activeSessionToken: UUID = UUID()
     
-    // Khuếch đại mềm tự động (Software AGC) bù cho mode .measurement khi nói nhỏ hoặc để máy xa trên bàn
-    private var softwareGain: Float = 1.0
-    
-    // Trạng thái Energy VAD + bộ đệm cuốn chiếu cho Offline Zipformer2 (16kHz mono)
-    private var noiseFloor: Float = 0.0015
+    // Bộ đệm cuốn chiếu phục vụ giải mã live trong lúc Silero VAD đang xác nhận có tiếng nói người thật
     private var isInSpeech: Bool = false
     private var preRollSamples: [Float] = []
     private var phraseSamples: [Float] = []
@@ -49,13 +46,19 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     private var samplesSinceLastDecode: Int = 0
     private var lastDecodeEndTime: CFTimeInterval = 0
     
+    // Dự phòng Energy VAD (chỉ dùng nếu thiếu file silero_vad.onnx)
+    private var fallbackNoiseFloor: Float = 0.004
+    private var fallbackSpeechStreak: Int = 0
+    private var fallbackPeakRms: Float = 0.0
+    
     private let sampleRateHz: Int = 16000
-    private let preRollMaxSamples: Int = 3200          // 0.20s đệm trước để không mất phụ âm đầu
-    private let minDecodeSamples: Int = 2400           // 0.15s tối thiểu để bắt nhạy từng tiếng đơn
-    private let incrementalStepSamples: Int = 2560     // ~0.16s âm thanh mới giữa 2 lần giải mã cuốn chiếu
-    private let incrementalCooldownSec: Double = 0.15  // nhịp giải mã nhanh, vẫn chống dồn hàng đợi
-    private let endpointSilenceSamples: Int = 6400     // 0.40s im lặng để chốt câu & chuyển segment mới
-    private let maxPhraseSamples: Int = 128000         // 8.0s tối đa cho 1 câu liên tục trước khi cắt segment
+    private let preRollMaxSamples: Int = 2880          // 0.18s đệm trước giữ trọn phụ âm đầu
+    private let minIncrementalSamples: Int = 4000      // 0.25s tối thiểu mới chạy giải mã cuốn chiếu
+    private let incrementalStepSamples: Int = 3520     // ~0.22s âm thanh mới giữa 2 lần giải mã live
+    private let incrementalCooldownSec: Double = 0.22  // chống dồn hàng đợi CPU
+    private let minFinalSegmentSamples: Int = 2240     // 0.14s tối thiểu cho 1 tiếng đơn ("ba", "bồi")
+    private let staleSilenceCleanupSamples: Int = 8000 // 0.50s dọn bộ đệm nếu câu quá ngắn không ra segment
+    private let maxPhraseSamples: Int = 112000         // 7.0s tối đa cho 1 đoạn cuốn chiếu
     
     public init() {
         targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
@@ -114,7 +117,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         return nil
     }
     
-    /// Nạp mô hình Zipformer2 INT8 Offline tiếng Việt trong nền
+    /// Nạp mô hình Zipformer2 INT8 Offline tiếng Việt + Silero VAD Neural trong nền
     public func initModelAsync() {
         DispatchQueue.main.async {
             self.isModelLoading = true
@@ -163,25 +166,52 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                 
                 let featConfig = sherpaOnnxFeatureConfig(sampleRate: 16000, featureDim: 80)
                 
+                // hotwordsScore = 1.0: ưu tiên vừa đủ cho "BỒI/MƯỜI/ĐẦM/GIÀ" khi nói thật, không ép tạp âm thành số
                 var recognizerConfig = sherpaOnnxOfflineRecognizerConfig(
                     featConfig: featConfig,
                     modelConfig: modelConfig,
                     decodingMethod: useHotwords ? "modified_beam_search" : "greedy_search",
                     maxActivePaths: 4,
                     hotwordsFile: hotwordsPath,
-                    hotwordsScore: useHotwords ? 2.0 : 0.0
+                    hotwordsScore: useHotwords ? 1.0 : 0.0
                 )
                 
                 return SherpaOnnxOfflineRecognizer(config: &recognizerConfig)
             }
             
+            // Nạp Silero VAD Neural (629 KB) để tách chính xác giọng nói người thật khỏi nhiễu nền
+            var createdVad: SherpaOnnxVoiceActivityDetectorWrapper? = nil
+            if let vadPath = self.findModelFile(name: "silero_vad", ext: "onnx"),
+               FileManager.default.fileExists(atPath: vadPath) {
+                createdVad = autoreleasepool {
+                    let sileroConfig = sherpaOnnxSileroVadModelConfig(
+                        model: vadPath,
+                        threshold: 0.45,
+                        minSilenceDuration: 0.35,
+                        minSpeechDuration: 0.12,
+                        windowSize: 512,
+                        maxSpeechDuration: 7.0
+                    )
+                    var vadConfig = sherpaOnnxVadModelConfig(
+                        sileroVad: sileroConfig,
+                        sampleRate: 16000,
+                        numThreads: 1,
+                        provider: "cpu",
+                        debug: 0
+                    )
+                    return SherpaOnnxVoiceActivityDetectorWrapper(config: &vadConfig, buffer_size_in_seconds: 30.0)
+                }
+            }
+            
             self.recognizer = createdRecognizer
+            self.vad = createdVad
+            let hasSileroVad = (createdVad != nil)
             DispatchQueue.main.async {
                 self.isModelLoaded = true
                 self.isModelLoading = false
                 self.modelLoadError = nil
-                self.clarityStatus = useHotwords ? "🟢 AI Offline + Hotwords sẵn sàng" : "🟢 AI Offline sẵn sàng"
-                print("[SherpaASR] ✅ Đã khởi tạo thành công SherpaOnnxOfflineRecognizer Zipformer2 (useHotwords=\(useHotwords))!")
+                self.clarityStatus = hasSileroVad ? "🟢 AI Offline + Silero VAD sẵn sàng" : "🟢 AI Offline sẵn sàng"
+                print("[SherpaASR] ✅ Khởi tạo thành công Zipformer2 (useHotwords=\(useHotwords), sileroVAD=\(hasSileroVad))!")
             }
             #else
             DispatchQueue.main.async {
@@ -192,6 +222,25 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             }
             #endif
         }
+    }
+    
+    /// Chuẩn hóa biên độ nhẹ nhàng CHỈ cho đoạn giọng nói đã được Silero VAD xác nhận (không bao giờ khuếch đại nền im lặng!)
+    private func gentlyNormalizeConfirmedSpeech(_ rawSamples: [Float]) -> [Float] {
+        guard !rawSamples.isEmpty else { return rawSamples }
+        var sumSq: Float = 0.0
+        for s in rawSamples {
+            sumSq += s * s
+        }
+        let rms = sqrt(sumSq / Float(rawSamples.count))
+        // Chỉ bù nhẹ (tối đa 2.0x) khi người dùng nói nhỏ/xa; nếu đã rõ (>= 0.06) giữ nguyên 100% âm gốc
+        guard rms > 0.005 && rms < 0.06 else { return rawSamples }
+        let gain = min(2.0, 0.08 / rms)
+        var out = rawSamples
+        for i in 0..<out.count {
+            let v = out[i] * gain
+            out[i] = (v > 0.90 || v < -0.90) ? tanh(v) : v
+        }
+        return out
     }
     
     /// Bắt đầu lắng nghe liên tục không bị ngắt quãng
@@ -229,8 +278,8 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
         
         do {
-            // Dùng mode: .default thay vì .measurement để iOS bật pre-amp phần cứng micro -> nhạy hơn 4-8 lần!
-            try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
+            // Dùng mode: .voiceChat để iOS bật lọc ồn nền + lọc ù phần cứng giúp Silero VAD tách giọng nói cực sạch
+            try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
             try? audioSession.setPreferredIOBufferDuration(0.01)
             if let availableInputs = audioSession.availableInputs,
@@ -276,20 +325,25 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         processingQueue.sync {
             self.segmentCounter += 1
             self.lastResultText = ""
-            self.softwareGain = 1.0
-            self.noiseFloor = 0.0015
             self.isInSpeech = false
             self.preRollSamples.removeAll(keepingCapacity: true)
             self.phraseSamples.removeAll(keepingCapacity: true)
             self.trailingSilenceSamples = 0
             self.samplesSinceLastDecode = 0
             self.lastDecodeEndTime = 0
+            self.fallbackNoiseFloor = 0.004
+            self.fallbackSpeechStreak = 0
+            self.fallbackPeakRms = 0.0
+            #if canImport(SherpaOnnx)
+            self.vad?.reset()
+            self.vad?.clear()
+            #endif
         }
         
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self = self, self.isRecording else { return }
             
-            // Tính toán mức âm thanh RMS trực tiếp
+            // Tính toán mức âm thanh RMS trực tiếp cho hiển thị UI
             let now = CACurrentMediaTime()
             if now - self.lastRmsUpdateTime > 0.08, let channelData = buffer.floatChannelData?[0] {
                 self.lastRmsUpdateTime = now
@@ -303,11 +357,11 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                     let rms = sqrt(sum / Float(frameCount))
                     DispatchQueue.main.async {
                         self.audioLevel = rms
-                        if rms > 0.03 {
+                        if rms > 0.035 {
                             self.clarityStatus = "🟢 Nghe rất rõ ▂▃▅"
                             self.clarityColor = "green"
-                        } else if rms > 0.004 {
-                            self.clarityStatus = "🟡 Hơi nhỏ (đã bù âm) ▂▃_"
+                        } else if rms > 0.012 {
+                            self.clarityStatus = "🟡 Hơi nhỏ ▂▃_"
                             self.clarityColor = "yellow"
                         } else {
                             self.clarityStatus = "⚪ Đang chờ tiếng..."
@@ -328,7 +382,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                 }
             }
             
-            // Chuyển đổi âm thanh sang chuẩn 16kHz Float32 mono cho AI model
+            // Chuyển đổi âm thanh sang chuẩn 16kHz Float32 mono cho Silero VAD + Zipformer2
             self.processingQueue.async {
                 self.processAudioBuffer(copiedBuffer, converter: converter, sessionToken: sessionToken, onResult: onResult)
             }
@@ -338,7 +392,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             engine.prepare()
             isRecording = true
             try engine.start()
-            clarityStatus = "🎙️ Đang nghe (AI Offline)..."
+            clarityStatus = "🎙️ Đang nghe (AI Offline + Silero VAD)..."
             errorMessage = nil
         } catch {
             isRecording = false
@@ -349,7 +403,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
     }
     
-    /// Xử lý chunk âm thanh: Energy VAD + Software AGC mềm + giải mã cuốn chiếu bằng SherpaOnnxOfflineRecognizer
+    /// Xử lý chunk âm thanh: Silero VAD Neural lọc tạp âm tuyệt đối + giải mã Zipformer2 6.000 giờ
     private func processAudioBuffer(
         _ inputBuffer: AVAudioPCMBuffer,
         converter: AVAudioConverter,
@@ -382,77 +436,146 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
         
         let frameLength = Int(outputBuffer.frameLength)
-        var samples = Array(UnsafeBufferPointer(start: floatData, count: frameLength))
+        let samples = Array(UnsafeBufferPointer(start: floatData, count: frameLength))
         
-        // Đo năng lượng RMS GỐC (trước AGC) để tách tiếng nói / im lặng chuẩn xác
-        var sumSq: Float = 0.0
-        for s in samples {
-            sumSq += s * s
-        }
-        let rawRms = sqrt(sumSq / Float(max(1, frameLength)))
-        
-        let speechThreshold = max(0.0025, noiseFloor * 2.0)
-        let isSpeechChunk = rawRms >= speechThreshold
-        
-        if !isSpeechChunk {
-            // Cập nhật chậm nền nhiễu phòng khi yên lặng (giới hạn thấp để không bị chai ngưỡng)
-            noiseFloor = min(0.012, max(0.0008, noiseFloor * 0.96 + rawRms * 0.04))
-        }
-        
-        // Software AGC mềm: nâng độ nhạy cao cho giọng nói nhỏ/xa mà không khuếch đại nền im lặng
-        if rawRms > 0.002 {
-            let targetRms: Float = 0.16
-            let desiredGain = min(6.0, max(1.0, targetRms / rawRms))
-            let alpha: Float = desiredGain < softwareGain ? 0.35 : 0.25
-            softwareGain = softwareGain + (desiredGain - softwareGain) * alpha
-        } else {
-            softwareGain = softwareGain * 0.90 + 1.0 * 0.10
-        }
-        
-        if softwareGain > 1.02 {
-            let gain = softwareGain
-            for i in 0..<frameLength {
-                let boosted = samples[i] * gain
-                samples[i] = boosted > 0.88 || boosted < -0.88 ? tanh(boosted) : boosted
-            }
-        }
-        
-        if !isInSpeech {
-            if isSpeechChunk {
-                isInSpeech = true
-                phraseSamples = preRollSamples
-                phraseSamples.append(contentsOf: samples)
-                preRollSamples.removeAll(keepingCapacity: true)
-                trailingSilenceSamples = 0
-                samplesSinceLastDecode = phraseSamples.count
+        // NHÁNH CHÍNH: Dùng Silero VAD Neural (không bịa số khi im lặng / ồn nền)
+        if let vad = self.vad {
+            vad.acceptWaveform(samples: samples)
+            let speechActive = vad.isSpeechDetected()
+            
+            if speechActive {
+                if !isInSpeech {
+                    isInSpeech = true
+                    phraseSamples = preRollSamples
+                    phraseSamples.append(contentsOf: samples)
+                    preRollSamples.removeAll(keepingCapacity: true)
+                    trailingSilenceSamples = 0
+                    samplesSinceLastDecode = phraseSamples.count
+                } else {
+                    phraseSamples.append(contentsOf: samples)
+                    trailingSilenceSamples = 0
+                    samplesSinceLastDecode += frameLength
+                }
+                if phraseSamples.count > maxPhraseSamples {
+                    phraseSamples.removeFirst(phraseSamples.count - maxPhraseSamples)
+                }
+                
+                // Giải mã cuốn chiếu tức thì CHỈ KHI Silero VAD đang xác nhận có giọng nói người thật
+                let now = CACurrentMediaTime()
+                if vad.isEmpty(),
+                   phraseSamples.count >= minIncrementalSamples,
+                   samplesSinceLastDecode >= incrementalStepSamples,
+                   (now - lastDecodeEndTime) >= incrementalCooldownSec {
+                    var padded = gentlyNormalizeConfirmedSpeech(phraseSamples)
+                    padded.append(contentsOf: repeatElement(Float(0.0), count: 1280))
+                    let result = recognizer.decode(samples: padded, sampleRate: sampleRateHz)
+                    lastDecodeEndTime = CACurrentMediaTime()
+                    samplesSinceLastDecode = 0
+                    let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let currentSegment = self.segmentCounter
+                    if !text.isEmpty && text != self.lastResultText {
+                        self.lastResultText = text
+                        DispatchQueue.main.async {
+                            guard self.activeSessionToken == sessionToken, self.isRecording else { return }
+                            self.recognizedText = text
+                            onResult(text, currentSegment)
+                        }
+                    }
+                }
             } else {
                 preRollSamples.append(contentsOf: samples)
                 if preRollSamples.count > preRollMaxSamples {
                     preRollSamples.removeFirst(preRollSamples.count - preRollMaxSamples)
                 }
-                return
+                if isInSpeech {
+                    trailingSilenceSamples += frameLength
+                    if trailingSilenceSamples >= staleSilenceCleanupSamples && vad.isEmpty() {
+                        // Tiếng quá ngắn không tạo segment hoàn chỉnh -> dọn bộ đệm sạch sẽ
+                        phraseSamples.removeAll(keepingCapacity: true)
+                        isInSpeech = false
+                        trailingSilenceSamples = 0
+                        samplesSinceLastDecode = 0
+                        lastResultText = ""
+                    }
+                }
             }
-        } else {
-            phraseSamples.append(contentsOf: samples)
-            samplesSinceLastDecode += frameLength
-            if isSpeechChunk {
+            
+            // Rút toàn bộ đoạn giọng nói sạch đã chốt xong từ hàng đợi Silero VAD để giải mã chốt cuối
+            while !vad.isEmpty() {
+                let segment = vad.front()
+                vad.pop()
+                let segSamples = segment.samples
+                let currentSegment = self.segmentCounter
+                if segSamples.count >= minFinalSegmentSamples {
+                    var padded = gentlyNormalizeConfirmedSpeech(segSamples)
+                    padded.append(contentsOf: repeatElement(Float(0.0), count: 1920))
+                    let result = recognizer.decode(samples: padded, sampleRate: sampleRateHz)
+                    lastDecodeEndTime = CACurrentMediaTime()
+                    let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty && text != self.lastResultText {
+                        self.lastResultText = text
+                        DispatchQueue.main.async {
+                            guard self.activeSessionToken == sessionToken, self.isRecording else { return }
+                            self.recognizedText = text
+                            onResult(text, currentSegment)
+                        }
+                    }
+                }
+                
+                // Chốt xong 1 segment Silero VAD -> làm mới hoàn toàn & tăng segmentCounter
+                phraseSamples.removeAll(keepingCapacity: true)
+                isInSpeech = false
                 trailingSilenceSamples = 0
-            } else {
-                trailingSilenceSamples += frameLength
+                samplesSinceLastDecode = 0
+                lastResultText = ""
+                segmentCounter += 1
             }
+            return
         }
         
-        let now = CACurrentMediaTime()
-        let hitEndpoint = (trailingSilenceSamples >= endpointSilenceSamples) || (phraseSamples.count >= maxPhraseSamples)
-        let shouldIncrementalDecode = !hitEndpoint &&
-            phraseSamples.count >= minDecodeSamples &&
-            samplesSinceLastDecode >= incrementalStepSamples &&
-            (now - lastDecodeEndTime) >= incrementalCooldownSec
+        // NHÁNH DỰ PHÒNG (chỉ chạy nếu file silero_vad.onnx không có trong bundle): Hysteresis Energy VAD chặt chẽ
+        var sumSq: Float = 0.0
+        for s in samples { sumSq += s * s }
+        let rawRms = sqrt(sumSq / Float(max(1, frameLength)))
+        let openThreshold = max(0.018, fallbackNoiseFloor * 3.5)
+        let holdThreshold = max(0.009, fallbackNoiseFloor * 2.0)
         
+        if !isInSpeech {
+            if rawRms >= openThreshold {
+                fallbackSpeechStreak += 1
+                preRollSamples.append(contentsOf: samples)
+                if fallbackSpeechStreak >= 2 {
+                    isInSpeech = true
+                    phraseSamples = preRollSamples
+                    preRollSamples.removeAll(keepingCapacity: true)
+                    trailingSilenceSamples = 0
+                    samplesSinceLastDecode = phraseSamples.count
+                    fallbackPeakRms = rawRms
+                }
+            } else {
+                fallbackSpeechStreak = 0
+                fallbackNoiseFloor = min(0.018, max(0.002, fallbackNoiseFloor * 0.96 + rawRms * 0.04))
+                preRollSamples.append(contentsOf: samples)
+                if preRollSamples.count > preRollMaxSamples {
+                    preRollSamples.removeFirst(preRollSamples.count - preRollMaxSamples)
+                }
+            }
+            return
+        }
+        
+        phraseSamples.append(contentsOf: samples)
+        samplesSinceLastDecode += frameLength
+        fallbackPeakRms = max(fallbackPeakRms, rawRms)
+        if rawRms >= holdThreshold {
+            trailingSilenceSamples = 0
+        } else {
+            trailingSilenceSamples += frameLength
+        }
+        
+        let hitEndpoint = (trailingSilenceSamples >= 6400) || (phraseSamples.count >= maxPhraseSamples)
         if hitEndpoint {
-            if phraseSamples.count >= minDecodeSamples {
-                // Thêm 0.12s đệm im lặng ở đuôi để Zipformer2 xả trọn âm tiết cuối cùng
-                var padded = phraseSamples
+            if phraseSamples.count >= minFinalSegmentSamples && fallbackPeakRms >= max(0.022, fallbackNoiseFloor * 3.8) {
+                var padded = gentlyNormalizeConfirmedSpeech(phraseSamples)
                 padded.append(contentsOf: repeatElement(Float(0.0), count: 1920))
                 let result = recognizer.decode(samples: padded, sampleRate: sampleRateHz)
                 lastDecodeEndTime = CACurrentMediaTime()
@@ -467,32 +590,15 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                     }
                 }
             }
-            
-            // Chốt câu xong: xả bộ đệm & tăng segmentCounter cho câu tiếp theo
             phraseSamples.removeAll(keepingCapacity: true)
             preRollSamples.removeAll(keepingCapacity: true)
             isInSpeech = false
             trailingSilenceSamples = 0
             samplesSinceLastDecode = 0
+            fallbackSpeechStreak = 0
+            fallbackPeakRms = 0.0
             lastResultText = ""
             segmentCounter += 1
-        } else if shouldIncrementalDecode {
-            // Giải mã cuốn chiếu tức thì trong lúc đang đọc bài
-            var padded = phraseSamples
-            padded.append(contentsOf: repeatElement(Float(0.0), count: 1280))
-            let result = recognizer.decode(samples: padded, sampleRate: sampleRateHz)
-            lastDecodeEndTime = CACurrentMediaTime()
-            samplesSinceLastDecode = 0
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let currentSegment = self.segmentCounter
-            if !text.isEmpty && text != self.lastResultText {
-                self.lastResultText = text
-                DispatchQueue.main.async {
-                    guard self.activeSessionToken == sessionToken, self.isRecording else { return }
-                    self.recognizedText = text
-                    onResult(text, currentSegment)
-                }
-            }
         }
         #endif
     }
@@ -517,12 +623,17 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         processingQueue.async { [weak self] in
             guard let self = self else { return }
             self.lastResultText = ""
-            self.softwareGain = 1.0
             self.isInSpeech = false
             self.preRollSamples.removeAll(keepingCapacity: true)
             self.phraseSamples.removeAll(keepingCapacity: true)
             self.trailingSilenceSamples = 0
             self.samplesSinceLastDecode = 0
+            self.fallbackSpeechStreak = 0
+            self.fallbackPeakRms = 0.0
+            #if canImport(SherpaOnnx)
+            self.vad?.reset()
+            self.vad?.clear()
+            #endif
             if self.activeSessionToken == deadSession {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
