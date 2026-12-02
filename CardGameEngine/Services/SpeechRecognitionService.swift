@@ -13,6 +13,7 @@ public class SpeechRecognitionService: ObservableObject {
     @Published public var audioLevel: Float = 0.0
     @Published public var clarityStatus: String = "⚪ Sẵn sàng"
     @Published public var clarityColor: String = "gray"
+    @Published public var customLMStatus: String = "🍎 Apple tiêu chuẩn"
     
     // Detailed Voice Logs with per-word timestamps (Before & After Apple edits)
     @Published public var voiceLogs: [String] = []
@@ -92,6 +93,14 @@ public class SpeechRecognitionService: ObservableObject {
     private var stagingBuffers: [AVAudioPCMBuffer] = []
     private var lastPhraseBreakTime: CFTimeInterval = 0
     
+    // Chỉ tách ngữ cảnh sau lá 10 KHI có khoảng lặng thật (>= 0.16s) — tuyệt đối không cắt giữa lúc đang nói liền hơi!
+    private var pendingBreakAfterTen: Bool = false
+    private var lastSpeechAudioTime: CFTimeInterval = 0
+    
+    // Box kiểu Any để giữ SFSpeechLanguageModel.Configuration (iOS 17+) mà vẫn tương thích target iOS 16.0
+    private var customLMConfigBox: Any? = nil
+    private var isCustomLMDisabledByError: Bool = false
+    
     // Tap installation state to prevent calling removeTap when no tap exists
     private var isTapInstalled: Bool = false
     
@@ -151,6 +160,241 @@ public class SpeechRecognitionService: ObservableObject {
         NotificationCenter.default.addObserver(forName: .licenseLost, object: nil, queue: .main) { [weak self] _ in
             guard let self = self, self.isRecording else { return }
             self.stopRecording(callEndAudio: false)
+        }
+        prepareVietnameseCustomLMIfSupported()
+    }
+    
+    /// Biên dịch Custom Language Model tiếng Việt on-device (iOS 17+) ưu tiên cực mạnh 15 lá bài và cụm "mười bồi"
+    private func prepareVietnameseCustomLMIfSupported() {
+        guard #available(iOS 17, *) else {
+            DispatchQueue.main.async {
+                self.customLMStatus = "🍎 Apple tiêu chuẩn (iOS < 17)"
+            }
+            return
+        }
+        guard let recognizer = speechRecognizer, recognizer.supportsOnDeviceRecognition else {
+            DispatchQueue.main.async {
+                self.customLMStatus = "🍎 Apple tiêu chuẩn (chưa có gói vi-VN on-device)"
+            }
+            return
+        }
+        DispatchQueue.main.async {
+            self.customLMStatus = "⏳ Đang nạp Custom LM tiếng Việt..."
+        }
+        
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self = self else { return }
+            do {
+                let data = SFCustomLanguageModelData(
+                    locale: Locale(identifier: "vi-VN"),
+                    identifier: "com.trantuan.cardgame.voice.vi",
+                    version: "1.1"
+                ) {
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười bồi", count: 500)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười bồ", count: 250)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười đầm", count: 350)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười già", count: 350)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười át", count: 250)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười xì", count: 250)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười không", count: 350)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "bồi", count: 500)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "đầm", count: 400)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "già", count: 400)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "mười", count: 500)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "không", count: 350)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "năm mười bảy", count: 400)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "một mười bảy", count: 400)
+                    SFCustomLanguageModelData.PhraseCount(phrase: "một mười bảy mười bồi", count: 400)
+                    SFCustomLanguageModelData.PhraseCountsFromTemplates(
+                        classes: [
+                            "card": ["một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín", "mười", "bồi", "đầm", "già", "át", "xì", "không", "úp", "ốp", "bỏ"],
+                            "face": ["bồi", "đầm", "già", "át", "xì", "không"],
+                            "num": ["một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín", "mười"]
+                        ]
+                    ) {
+                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("<card>", count: 200)
+                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("mười <face>", count: 450)
+                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("<num> mười <card>", count: 300)
+                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("<card> <card>", count: 200)
+                    }
+                }
+                
+                let fm = FileManager.default
+                let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+                let lmDir = cacheDir.appendingPathComponent("CardGameCustomLM_v1_1", isDirectory: true)
+                try? fm.createDirectory(at: lmDir, withIntermediateDirectories: true)
+                
+                let trainingURL = lmDir.appendingPathComponent("card_training_vi.bin")
+                let compiledModelURL = lmDir.appendingPathComponent("CustomLanguageModel")
+                let compiledVocabURL = lmDir.appendingPathComponent("CustomVocabulary")
+                
+                if fm.fileExists(atPath: trainingURL.path) {
+                    try? fm.removeItem(at: trainingURL)
+                }
+                try await data.export(to: trainingURL)
+                
+                let config = SFSpeechLanguageModel.Configuration(
+                    languageModel: compiledModelURL,
+                    vocabulary: compiledVocabURL
+                )
+                
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    SFSpeechLanguageModel.prepareCustomLanguageModel(
+                        for: trainingURL,
+                        configuration: config,
+                        ignoresCache: false
+                    ) { error in
+                        if let error = error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume(returning: ())
+                        }
+                    }
+                }
+                
+                DispatchQueue.main.async {
+                    self.customLMConfigBox = config
+                    self.isCustomLMDisabledByError = false
+                    self.customLMStatus = "🟢 Apple + Custom LM (Chống ghép số)"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.customLMConfigBox = nil
+                    self.customLMStatus = "🍎 Apple tiêu chuẩn (Custom LM không khả dụng)"
+                }
+            }
+        }
+    }
+    
+    /// Cấu hình chung cho mọi Apple Speech request: .search + tắt dấu câu + contextualStrings + Custom LM (iOS 17+)
+    private func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
+        request.shouldReportPartialResults = true
+        request.taskHint = .search
+        if #available(iOS 16, *) {
+            request.addsPunctuation = false
+        }
+        request.contextualStrings = Self.getContextualStrings()
+        if #available(iOS 17, *),
+           !isCustomLMDisabledByError,
+           let cfg = customLMConfigBox as? SFSpeechLanguageModel.Configuration,
+           speechRecognizer?.supportsOnDeviceRecognition == true {
+            request.requiresOnDeviceRecognition = true
+            request.customizedLanguageModel = cfg
+        }
+    }
+    
+    /// Đánh dấu chờ khoảng lặng thật (>= 0.16s) sau khi vừa chốt lá 10 để tách ngữ cảnh an toàn (không cắt giữa lúc đang nói!)
+    public func armSilenceBreakAfterTen() {
+        lock.lock()
+        pendingBreakAfterTen = true
+        lock.unlock()
+    }
+    
+    public func cancelSilenceBreakAfterTen() {
+        lock.lock()
+        pendingBreakAfterTen = false
+        lock.unlock()
+    }
+    
+    /// Kiểm tra danh sách giả thuyết phụ (N-best transcriptions & alternativeSubstrings) khi Apple vừa biến đuôi "10" -> "14"/"11"
+    private func resolveTranscriptionWithAlternatives(
+        from result: SFSpeechRecognitionResult,
+        previousText: String
+    ) -> (text: String, segments: [SFTranscriptionSegment], altNote: String?) {
+        let best = result.bestTranscription
+        let bestText = best.formattedString
+        let prevTrim = previousText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let bestTrim = bestText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        
+        let faceKeywords = ["bồi", "bồ", "bùi", "bồn", "bổi", "đầm", "già"]
+        let mutatedTenTo14Or11 = (prevTrim.hasSuffix("10") || prevTrim.hasSuffix("mười")) &&
+                                 (bestTrim.hasSuffix("14") || bestTrim.hasSuffix("11"))
+        
+        var altSummaries: [String] = []
+        if result.transcriptions.count > 1 {
+            for alt in result.transcriptions.dropFirst().prefix(4) {
+                let altStr = alt.formattedString
+                altSummaries.append("\"\(altStr)\"")
+                if mutatedTenTo14Or11 {
+                    let lowerAlt = altStr.lowercased()
+                    if faceKeywords.contains(where: { lowerAlt.contains($0) }) {
+                        return (altStr, alt.segments, "🎯 [CHỌN PHƯƠNG ÁN PHỤ]: Apple=\"\(bestText)\" ➔ Chọn=\"\(altStr)\"")
+                    }
+                }
+            }
+        }
+        
+        if let lastSeg = best.segments.last, !lastSeg.alternativeSubstrings.isEmpty {
+            let subs = lastSeg.alternativeSubstrings.prefix(4)
+            if mutatedTenTo14Or11,
+               let faceMatch = subs.first(where: { sub in faceKeywords.contains(where: { sub.lowercased().contains($0) }) }) {
+                let prefixPart: String
+                if bestText.hasSuffix("14") || bestText.hasSuffix("11") {
+                    prefixPart = String(bestText.dropLast(2)) + "10 " + faceMatch
+                } else {
+                    prefixPart = bestText + " " + faceMatch
+                }
+                return (prefixPart, best.segments, "🎯 [PHỤ ÂM PHỤ]: Apple=\"\(bestText)\" ➔ Chọn=\"\(prefixPart)\"")
+            }
+            altSummaries.append("seg[\(lastSeg.substring) ➔ \(subs.joined(separator: ", "))]")
+        }
+        
+        let note = altSummaries.isEmpty ? nil : "🔎 [Gợi ý phụ Apple]: \(altSummaries.joined(separator: " | "))"
+        return (bestText, best.segments, note)
+    }
+    
+    /// Xử lý kết quả nhận diện hợp nhất cho cả task chính, task restart, và task tách sau khoảng lặng
+    private func handleRecognitionResult(
+        _ result: SFSpeechRecognitionResult,
+        tag: String,
+        targetSessionID: UUID,
+        targetTaskID: UUID,
+        targetSegmentID: Int,
+        onResult: @escaping (String, Int) -> Void
+    ) {
+        let previousText = self.lastSpokenText
+        let resolved = resolveTranscriptionWithAlternatives(from: result, previousText: previousText)
+        let text = resolved.text
+        let segments = resolved.segments
+        
+        self.packetIndex += 1
+        let pIdx = self.packetIndex
+        self.lastSpokenText = text
+        
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        let timeStr = formatter.string(from: Date())
+        
+        var logItem = "[\(timeStr)] 🎙️ Gói #\(pIdx)\(tag): \"\(text)\""
+        if let altNote = resolved.altNote {
+            logItem += "\n  \(altNote)"
+        }
+        if !previousText.isEmpty && previousText != text {
+            if !text.hasPrefix(previousText) {
+                logItem += "\n  🛡️ [ĐÃ CHỐT - BỎ QUA APPLE SỬA]: Trước: \"\(previousText)\" ➔ Sau: \"\(text)\""
+            } else {
+                let added = String(text.dropFirst(previousText.count)).trimmingCharacters(in: .whitespaces)
+                if !added.isEmpty {
+                    logItem += "\n  ➕ [TỪ NỐI THÊM]: \"+\(added)\""
+                }
+            }
+        }
+        
+        for s in segments {
+            let startFmt = String(format: "%.2fs", s.timestamp)
+            let endFmt = String(format: "%.2fs", s.timestamp + s.duration)
+            let confFmt = String(format: "%.0f%%", s.confidence * 100)
+            logItem += "\n  • \"\(s.substring)\" [\(startFmt) - \(endFmt), tin cậy: \(confFmt)]"
+        }
+        
+        DispatchQueue.main.async {
+            guard self.sessionID == targetSessionID, self.currentTaskID == targetTaskID, self.isRecording else { return }
+            self.recognizedText = text
+            self.voiceLogs.append(logItem)
+            if self.voiceLogs.count > 200 {
+                self.voiceLogs.removeFirst(self.voiceLogs.count - 200)
+            }
+            onResult(text, targetSegmentID)
         }
     }
     
@@ -212,6 +456,7 @@ public class SpeechRecognitionService: ObservableObject {
         lock.lock()
         isAcceptingAudio = false
         isSwitchingRequest = false
+        pendingBreakAfterTen = false
         stagingBuffers.removeAll()
         activeRequest = nil
         lock.unlock()
@@ -297,12 +542,7 @@ public class SpeechRecognitionService: ObservableObject {
             
             let recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
             self.recognitionRequest = recognitionRequest
-            recognitionRequest.shouldReportPartialResults = true
-            recognitionRequest.taskHint = .dictation
-            if #available(iOS 16, *) {
-                recognitionRequest.addsPunctuation = false
-            }
-            recognitionRequest.contextualStrings = Self.getContextualStrings()
+            self.configureRecognitionRequest(recognitionRequest)
             
             // Re-instantiate fresh AVAudioEngine per recording session
             let engine = AVAudioEngine()
@@ -321,6 +561,7 @@ public class SpeechRecognitionService: ObservableObject {
             
             var recognitionTaskError: NSError? = nil
             var createdTask: SFSpeechRecognitionTask? = nil
+            let usedCustomLM = (self.customLMConfigBox != nil && !self.isCustomLMDisabledByError)
             
             let success = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: recognitionRequest) { [weak self] result, error in
@@ -330,52 +571,32 @@ public class SpeechRecognitionService: ObservableObject {
                     guard self.sessionID == newSessionID, self.currentTaskID == initialTaskID else { return }
                     
                     if let result = result {
-                        let text = result.bestTranscription.formattedString
-                        let segments = result.bestTranscription.segments
-                        
-                        self.packetIndex += 1
-                        let pIdx = self.packetIndex
-                        let previousText = self.lastSpokenText
-                        self.lastSpokenText = text
-                        
-                        let formatter = DateFormatter()
-                        formatter.dateFormat = "HH:mm:ss.SSS"
-                        let timeStr = formatter.string(from: Date())
-                        
-                        var logItem = "[\(timeStr)] 🎙️ Gói #\(pIdx): \"\(text)\""
-                        if !previousText.isEmpty && previousText != text {
-                            if !text.hasPrefix(previousText) {
-                                logItem += "\n  🛡️ [ĐÃ CHỐT - BỎ QUA APPLE SỬA]: Trước: \"\(previousText)\" ➔ Sau: \"\(text)\""
-                            } else {
-                                let added = String(text.dropFirst(previousText.count)).trimmingCharacters(in: .whitespaces)
-                                if !added.isEmpty {
-                                    logItem += "\n  ➕ [TỪ NỐI THÊM]: \"+\(added)\""
-                                }
-                            }
-                        }
-                        
-                        for s in segments {
-                            let startFmt = String(format: "%.2fs", s.timestamp)
-                            let endFmt = String(format: "%.2fs", s.timestamp + s.duration)
-                            let confFmt = String(format: "%.0f%%", s.confidence * 100)
-                            logItem += "\n  • \"\(s.substring)\" [\(startFmt) - \(endFmt), tin cậy: \(confFmt)]"
-                        }
-                        
-                        DispatchQueue.main.async {
-                            guard self.sessionID == newSessionID else { return }
-                            self.recognizedText = text
-                            self.voiceLogs.append(logItem)
-                            if self.voiceLogs.count > 200 {
-                                self.voiceLogs.removeFirst(self.voiceLogs.count - 200)
-                            }
-                            onResult(text, initialSegmentID)
-                        }
+                        self.handleRecognitionResult(
+                            result,
+                            tag: usedCustomLM ? " [LM]" : "",
+                            targetSessionID: newSessionID,
+                            targetTaskID: initialTaskID,
+                            targetSegmentID: initialSegmentID,
+                            onResult: onResult
+                        )
                     }
                     
                     let isFinal = result?.isFinal ?? false
                     let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
                     if let error = error {
                         let nsError = error as NSError
+                        // Nếu Custom LM on-device gặp lỗi asset/cache, tự động hạ về Apple Speech tiêu chuẩn và chạy tiếp không gián đoạn
+                        if usedCustomLM && !self.isCustomLMDisabledByError && self.sessionID == newSessionID && self.isRecording {
+                            let lower = error.localizedDescription.lowercased()
+                            if lower.contains("asset") || lower.contains("model") || lower.contains("cache") || lower.contains("local") || lower.contains("language") {
+                                self.isCustomLMDisabledByError = true
+                                DispatchQueue.main.async {
+                                    self.customLMStatus = "🍎 Apple tiêu chuẩn (fallback tự động)"
+                                }
+                                self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
+                                return
+                            }
+                        }
                         // Non-fatal transient completion or silent segment error
                         if self.sessionID == newSessionID && self.isRecording && transientCodes.contains(nsError.code) {
                             self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
@@ -385,6 +606,7 @@ public class SpeechRecognitionService: ObservableObject {
                         // Task aborted or fatal failure
                         self.lock.lock()
                         self.isAcceptingAudio = false
+                        self.pendingBreakAfterTen = false
                         self.activeRequest = nil
                         self.lock.unlock()
                         
@@ -428,10 +650,9 @@ public class SpeechRecognitionService: ObservableObject {
             inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
                 guard let self = self else { return }
                 
-                // Real-time audio RMS level & clarity status calculation (throttled to ~12 FPS to free Main Thread)
                 let now = CACurrentMediaTime()
-                if now - self.lastRmsUpdateTime > 0.08, let channelData = buffer.floatChannelData?[0] {
-                    self.lastRmsUpdateTime = now
+                var currentRms: Float = 0.0
+                if let channelData = buffer.floatChannelData?[0] {
                     let frameLength = Int(buffer.frameLength)
                     if frameLength > 0 {
                         var sum: Float = 0.0
@@ -439,26 +660,39 @@ public class SpeechRecognitionService: ObservableObject {
                             let sample = channelData[i]
                             sum += sample * sample
                         }
-                        let rms = sqrt(sum / Float(frameLength))
-                        
-                        DispatchQueue.main.async {
-                            guard self.isRecording else { return }
-                            self.audioLevel = rms
-                            if rms > 0.08 {
-                                self.clarityStatus = "🟢 Nghe rất rõ ▂▃▅"
-                                self.clarityColor = "green"
-                            } else if rms > 0.02 {
-                                self.clarityStatus = "🟡 Hơi nhỏ ▂_ _"
-                                self.clarityColor = "yellow"
-                            } else {
-                                self.clarityStatus = "⚪ Đang chờ tiếng..."
-                                self.clarityColor = "gray"
-                            }
+                        currentRms = sqrt(sum / Float(frameLength))
+                    }
+                }
+                
+                // Throttled UI RMS update (~12 FPS)
+                if now - self.lastRmsUpdateTime > 0.08 {
+                    self.lastRmsUpdateTime = now
+                    let rmsForUI = currentRms
+                    DispatchQueue.main.async {
+                        guard self.isRecording else { return }
+                        self.audioLevel = rmsForUI
+                        if rmsForUI > 0.08 {
+                            self.clarityStatus = "🟢 Nghe rất rõ ▂▃▅"
+                            self.clarityColor = "green"
+                        } else if rmsForUI > 0.02 {
+                            self.clarityStatus = "🟡 Hơi nhỏ ▂_ _"
+                            self.clarityColor = "yellow"
+                        } else {
+                            self.clarityStatus = "⚪ Đang chờ tiếng..."
+                            self.clarityColor = "gray"
                         }
                     }
                 }
                 
+                var shouldTriggerSilenceBreak = false
                 self.lock.lock()
+                if currentRms > 0.015 {
+                    self.lastSpeechAudioTime = now
+                } else if self.pendingBreakAfterTen && !self.isSwitchingRequest && (now - self.lastSpeechAudioTime) >= 0.16 {
+                    self.pendingBreakAfterTen = false
+                    shouldTriggerSilenceBreak = true
+                }
+                
                 if self.isAcceptingAudio {
                     if self.isSwitchingRequest {
                         if self.stagingBuffers.count < 16, let copied = self.copyAudioBuffer(buffer) {
@@ -471,6 +705,10 @@ public class SpeechRecognitionService: ObservableObject {
                     }
                 }
                 self.lock.unlock()
+                
+                if shouldTriggerSilenceBreak {
+                    self.startFreshPhraseAfterTen()
+                }
             }
             self.isTapInstalled = true
             
@@ -480,6 +718,8 @@ public class SpeechRecognitionService: ObservableObject {
             // Enable buffer acceptance only after engine successfully starts
             self.lock.lock()
             self.isAcceptingAudio = true
+            self.pendingBreakAfterTen = false
+            self.lastSpeechAudioTime = CACurrentMediaTime()
             self.activeRequest = recognitionRequest
             self.lock.unlock()
             
@@ -525,12 +765,7 @@ public class SpeechRecognitionService: ObservableObject {
             guard let speechRecognizer = self.speechRecognizer, speechRecognizer.isAvailable else { return }
             
             let newRequest = SFSpeechAudioBufferRecognitionRequest()
-            newRequest.shouldReportPartialResults = true
-            newRequest.taskHint = .dictation
-            if #available(iOS 16, *) {
-                newRequest.addsPunctuation = false
-            }
-            newRequest.contextualStrings = Self.getContextualStrings()
+            self.configureRecognitionRequest(newRequest)
             
             self.recognitionRequest = newRequest
             
@@ -538,17 +773,20 @@ public class SpeechRecognitionService: ObservableObject {
             self.activeRequest = newRequest
             self.lock.unlock()
             
+            let usedCustomLM = (self.customLMConfigBox != nil && !self.isCustomLMDisabledByError)
             var createdTask: SFSpeechRecognitionTask? = nil
             _ = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
                     guard let self = self, self.sessionID == newSessionID, self.currentTaskID == newTaskID, self.isRecording else { return }
                     if let result = result {
-                        let text = result.bestTranscription.formattedString
-                        DispatchQueue.main.async {
-                            guard self.sessionID == newSessionID, self.isRecording else { return }
-                            self.recognizedText = text
-                            onResult(text, currentSegmentID)
-                        }
+                        self.handleRecognitionResult(
+                            result,
+                            tag: usedCustomLM ? " [LM]" : "",
+                            targetSessionID: newSessionID,
+                            targetTaskID: newTaskID,
+                            targetSegmentID: currentSegmentID,
+                            onResult: onResult
+                        )
                     }
                     let isFinal = result?.isFinal ?? false
                     let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
@@ -623,13 +861,9 @@ public class SpeechRecognitionService: ObservableObject {
             }, nil)
 
             let newRequest = SFSpeechAudioBufferRecognitionRequest()
-            newRequest.shouldReportPartialResults = true
-            newRequest.taskHint = .dictation
-            if #available(iOS 16, *) {
-                newRequest.addsPunctuation = false
-            }
-            newRequest.contextualStrings = Self.getContextualStrings()
+            self.configureRecognitionRequest(newRequest)
 
+            let usedCustomLM = (self.customLMConfigBox != nil && !self.isCustomLMDisabledByError)
             var createdTask: SFSpeechRecognitionTask? = nil
             _ = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
@@ -639,45 +873,14 @@ public class SpeechRecognitionService: ObservableObject {
                           self.isRecording else { return }
 
                     if let result = result {
-                        let text = result.bestTranscription.formattedString
-                        let segments = result.bestTranscription.segments
-
-                        self.packetIndex += 1
-                        let pIdx = self.packetIndex
-                        let previousText = self.lastSpokenText
-                        self.lastSpokenText = text
-
-                        let formatter = DateFormatter()
-                        formatter.dateFormat = "HH:mm:ss.SSS"
-                        let timeStr = formatter.string(from: Date())
-
-                        var logItem = "[\(timeStr)] 🎙️ Gói #\(pIdx) [Tách sau 10]: \"\(text)\""
-                        if !previousText.isEmpty && previousText != text {
-                            if !text.hasPrefix(previousText) {
-                                logItem += "\n  🛡️ [ĐÃ CHỐT - BỎ QUA APPLE SỬA]: Trước: \"\(previousText)\" ➔ Sau: \"\(text)\""
-                            } else {
-                                let added = String(text.dropFirst(previousText.count)).trimmingCharacters(in: .whitespaces)
-                                if !added.isEmpty {
-                                    logItem += "\n  ➕ [TỪ NỐI THÊM]: \"+\(added)\""
-                                }
-                            }
-                        }
-                        for s in segments {
-                            let startFmt = String(format: "%.2fs", s.timestamp)
-                            let endFmt = String(format: "%.2fs", s.timestamp + s.duration)
-                            let confFmt = String(format: "%.0f%%", s.confidence * 100)
-                            logItem += "\n  • \"\(s.substring)\" [\(startFmt) - \(endFmt), tin cậy: \(confFmt)]"
-                        }
-
-                        DispatchQueue.main.async {
-                            guard self.sessionID == activeSessionID, self.currentTaskID == newTaskID, self.isRecording else { return }
-                            self.recognizedText = text
-                            self.voiceLogs.append(logItem)
-                            if self.voiceLogs.count > 200 {
-                                self.voiceLogs.removeFirst(self.voiceLogs.count - 200)
-                            }
-                            onResult(text, currentSegmentID)
-                        }
+                        self.handleRecognitionResult(
+                            result,
+                            tag: usedCustomLM ? " [Tách lặng sau 10 + LM]" : " [Tách lặng sau 10]",
+                            targetSessionID: activeSessionID,
+                            targetTaskID: newTaskID,
+                            targetSegmentID: currentSegmentID,
+                            onResult: onResult
+                        )
                     }
 
                     let isFinal = result?.isFinal ?? false
@@ -728,6 +931,7 @@ public class SpeechRecognitionService: ObservableObject {
         lock.lock()
         isAcceptingAudio = false
         isSwitchingRequest = false
+        pendingBreakAfterTen = false
         stagingBuffers.removeAll()
         let requestToClean = activeRequest
         activeRequest = nil

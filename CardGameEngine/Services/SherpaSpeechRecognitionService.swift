@@ -41,7 +41,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     private var softwareGain: Float = 1.0
     
     // Trạng thái Energy VAD + bộ đệm cuốn chiếu cho Offline Zipformer2 (16kHz mono)
-    private var noiseFloor: Float = 0.004
+    private var noiseFloor: Float = 0.0015
     private var isInSpeech: Bool = false
     private var preRollSamples: [Float] = []
     private var phraseSamples: [Float] = []
@@ -51,10 +51,10 @@ public class SherpaSpeechRecognitionService: ObservableObject {
     
     private let sampleRateHz: Int = 16000
     private let preRollMaxSamples: Int = 3200          // 0.20s đệm trước để không mất phụ âm đầu
-    private let minDecodeSamples: Int = 3200           // 0.20s tối thiểu để giải mã
-    private let incrementalStepSamples: Int = 3520     // ~0.22s âm thanh mới giữa 2 lần giải mã cuốn chiếu
-    private let incrementalCooldownSec: Double = 0.20  // chống dồn hàng đợi trên máy yếu
-    private let endpointSilenceSamples: Int = 7200     // 0.45s im lặng để chốt câu & chuyển segment mới
+    private let minDecodeSamples: Int = 2400           // 0.15s tối thiểu để bắt nhạy từng tiếng đơn
+    private let incrementalStepSamples: Int = 2560     // ~0.16s âm thanh mới giữa 2 lần giải mã cuốn chiếu
+    private let incrementalCooldownSec: Double = 0.15  // nhịp giải mã nhanh, vẫn chống dồn hàng đợi
+    private let endpointSilenceSamples: Int = 6400     // 0.40s im lặng để chốt câu & chuyển segment mới
     private let maxPhraseSamples: Int = 128000         // 8.0s tối đa cho 1 câu liên tục trước khi cắt segment
     
     public init() {
@@ -229,7 +229,8 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
         
         do {
-            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+            // Dùng mode: .default thay vì .measurement để iOS bật pre-amp phần cứng micro -> nhạy hơn 4-8 lần!
+            try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
             try? audioSession.setPreferredIOBufferDuration(0.01)
             if let availableInputs = audioSession.availableInputs,
@@ -276,7 +277,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             self.segmentCounter += 1
             self.lastResultText = ""
             self.softwareGain = 1.0
-            self.noiseFloor = 0.004
+            self.noiseFloor = 0.0015
             self.isInSpeech = false
             self.preRollSamples.removeAll(keepingCapacity: true)
             self.phraseSamples.removeAll(keepingCapacity: true)
@@ -302,10 +303,10 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                     let rms = sqrt(sum / Float(frameCount))
                     DispatchQueue.main.async {
                         self.audioLevel = rms
-                        if rms > 0.05 {
+                        if rms > 0.03 {
                             self.clarityStatus = "🟢 Nghe rất rõ ▂▃▅"
                             self.clarityColor = "green"
-                        } else if rms > 0.012 {
+                        } else if rms > 0.004 {
                             self.clarityStatus = "🟡 Hơi nhỏ (đã bù âm) ▂▃_"
                             self.clarityColor = "yellow"
                         } else {
@@ -390,19 +391,19 @@ public class SherpaSpeechRecognitionService: ObservableObject {
         }
         let rawRms = sqrt(sumSq / Float(max(1, frameLength)))
         
-        let speechThreshold = max(0.010, noiseFloor * 2.5)
+        let speechThreshold = max(0.0025, noiseFloor * 2.0)
         let isSpeechChunk = rawRms >= speechThreshold
         
         if !isSpeechChunk {
-            // Cập nhật chậm nền nhiễu phòng khi yên lặng
-            noiseFloor = min(0.022, max(0.002, noiseFloor * 0.96 + rawRms * 0.04))
+            // Cập nhật chậm nền nhiễu phòng khi yên lặng (giới hạn thấp để không bị chai ngưỡng)
+            noiseFloor = min(0.012, max(0.0008, noiseFloor * 0.96 + rawRms * 0.04))
         }
         
-        // Software AGC mềm: nâng độ nhạy cho giọng nói nhỏ/xa mà không khuếch đại nền im lặng
-        if rawRms > 0.004 {
-            let targetRms: Float = 0.12
-            let desiredGain = min(4.5, max(1.0, targetRms / rawRms))
-            let alpha: Float = desiredGain < softwareGain ? 0.35 : 0.22
+        // Software AGC mềm: nâng độ nhạy cao cho giọng nói nhỏ/xa mà không khuếch đại nền im lặng
+        if rawRms > 0.002 {
+            let targetRms: Float = 0.16
+            let desiredGain = min(6.0, max(1.0, targetRms / rawRms))
+            let alpha: Float = desiredGain < softwareGain ? 0.35 : 0.25
             softwareGain = softwareGain + (desiredGain - softwareGain) * alpha
         } else {
             softwareGain = softwareGain * 0.90 + 1.0 * 0.10
@@ -412,7 +413,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
             let gain = softwareGain
             for i in 0..<frameLength {
                 let boosted = samples[i] * gain
-                samples[i] = boosted > 0.85 || boosted < -0.85 ? tanh(boosted) : boosted
+                samples[i] = boosted > 0.88 || boosted < -0.88 ? tanh(boosted) : boosted
             }
         }
         

@@ -128,9 +128,9 @@ public struct SettingsView: View {
                                     .foregroundColor(.red)
                             }
                         } else {
-                            Text("🍎 Đang dùng Apple Speech")
+                            Text(viewModel.voiceService.customLMStatus)
                                 .font(.caption.bold())
-                                .foregroundColor(.blue)
+                                .foregroundColor(viewModel.voiceService.customLMStatus.contains("🟢") ? .green : .blue)
                         }
                     }
 
