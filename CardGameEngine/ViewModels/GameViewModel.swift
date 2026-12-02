@@ -944,6 +944,7 @@ public class GameViewModel: ObservableObject {
         // So khớp trực tiếp chuỗi lá bài của Apple với Bản đối chiếu thời gian thực của segment hiện tại (currentSegmentConfirmedCards).
         // Mọi sửa đổi hồi tố của Apple ("nắm năm" -> "5 5", "hai" -> "2 2 2") đều bị hấp thụ/lọc sạch!
         var confirmedIdx = 0
+        var compressedTensCount = 0
         var newCardsToPlace: [ParsedVoiceCard] = []
         
         var i = 0
@@ -954,7 +955,17 @@ public class GameViewModel: ObservableObject {
                 let confirmedCard = currentSegmentConfirmedCards[confirmedIdx]
                 let matchesConfirmed = (!candidate.isHidden && candidate.rank == confirmedCard.rank) || (candidate.isHidden && confirmedCard.isHidden)
                 
-                if matchesConfirmed {
+                if matchesConfirmed &&
+                   candidate.isCompoundTensLead &&
+                   confirmedIdx + 1 < currentSegmentConfirmedCards.count &&
+                   !currentSegmentConfirmedCards[confirmedIdx + 1].isHidden &&
+                   currentSegmentConfirmedCards[confirmedIdx + 1].rank == .ten {
+                    // Apple tự gộp 3 lá [X(2..9), 10, Y] thành số ghép 2 chữ số "XY" (vd: "Năm 10 bảy" -> "57" -> ["5__tens__", "7"])
+                    // Chữ số hàng chục X đại diện cho CẢ 2 lá đã chốt [X, 10] -> hấp thụ cả 2 lá để lá Y phía sau lên ngay 0ms!
+                    confirmedIdx += 2
+                    compressedTensCount += 1
+                    i += 1
+                } else if matchesConfirmed {
                     confirmedIdx += 1
                     i += 1
                 } else if confirmedIdx + 1 < currentSegmentConfirmedCards.count &&
@@ -975,12 +986,17 @@ public class GameViewModel: ObservableObject {
             } else {
                 // Đã đối chiếu xong toàn bộ các lá trong bản đối chiếu.
                 // Các lá còn lại ở đuôi stream là lá MỚI THẬT SỰ xuất hiện theo thời gian thực!
-                // Chỉ nhận khi tokenIndex nằm sau vùng từ vựng đã xử lý của các lá trước
-                if candidate.tokenIndex > lastProcessedTokenIndex {
+                // Chỉ nhận khi tokenIndex nằm sau vùng từ vựng đã xử lý (đã hiệu chỉnh khi Apple nén [X, 10] -> X__tens__)
+                let adjustedThreshold = compressedTensCount > 0 ? (lastProcessedTokenIndex - compressedTensCount) : lastProcessedTokenIndex
+                if candidate.tokenIndex > adjustedThreshold {
                     newCardsToPlace.append(candidate)
                 }
                 i += 1
             }
+        }
+        
+        if compressedTensCount > 0 {
+            lastProcessedTokenIndex = max(-1, lastProcessedTokenIndex - compressedTensCount)
         }
         
         // Huỷ bỏ hẹn giờ cũ nếu còn
@@ -996,21 +1012,37 @@ public class GameViewModel: ObservableObject {
         // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
         // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá!)
         let antiDupWindow: CFAbsoluteTime = 0.35
+        var placedAnyCard = false
         for item in newCardsToPlace {
             let now = CFAbsoluteTimeGetCurrent()
             let isSameAsLast = (item.isHidden && lastPlacedVoiceWasHidden) ||
                                (!item.isHidden && !lastPlacedVoiceWasHidden && item.rank == lastPlacedVoiceRank)
             if !item.wasMultiplied && isSameAsLast && (now - lastVoiceCardPlacedTime) < antiDupWindow {
                 lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
-                voiceService.appendActionLog("  🛡️ [CHẶN NHẢY ĐÚP] Bỏ qua trùng tức thì: \(item.isHidden ? "Mù/Không" : item.rank.displaySymbol)")
+                voiceService.appendActionLog("  🛡️ [CHẶN NHẢY ĐÚP] Bỏ qua trùng tức thì: \(item.isHidden ? "Không/Ẩn" : item.rank.displaySymbol)")
                 continue
             }
 
+            let countBefore = actionHistory.count
             executePlaceVoiceCard(item)
+            if actionHistory.count > countBefore {
+                placedAnyCard = true
+            }
 
             if isReadyToCalculate {
                 break
             }
+        }
+
+        // Sau khi vừa chốt lá 10 trên Apple Speech -> tách ngữ cảnh sang phiên mới ngay (có staging buffer chống mất tiếng)
+        // để chữ "bồi / đầm / già / 7" đọc ngay sau lá 10 không bao giờ bị Apple gộp thành "11 / 14 / 57"!
+        if placedAnyCard &&
+           !isReadyToCalculate &&
+           !sherpaService.isRecording &&
+           voiceService.isRecording &&
+           !lastPlacedVoiceWasHidden &&
+           lastPlacedVoiceRank == .ten {
+            voiceService.startFreshPhraseAfterTen()
         }
     }
 
@@ -1038,8 +1070,8 @@ public class GameViewModel: ObservableObject {
             lastPlacedVoiceRank = item.isHidden ? nil : item.rank
             voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.isHidden ? "Ẩn" : lastAction.card.rank.displaySymbol) vào \(lastAction.target)")
             
-            // Hiển thị trực tiếp luồng bài đã chốt trên banner để không bị giật lùi/nhảy chữ
-            let cardsFlow = currentSegmentConfirmedCards.map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: " ➔ ")
+            // Hiển thị trực tiếp luồng bài đã chốt trên banner (tối đa 8 lá gần nhất) để không bị mất chữ khi tách ngữ cảnh sau lá 10
+            let cardsFlow = confirmedVoiceCards.suffix(8).map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: " ➔ ")
             self.voiceBannerText = "🎙️ Đã nhận: \(cardsFlow)"
             
             // Đồng bộ tức thì sang Web Live (tự xếp hàng & kết nối lại nếu socket vừa rớt)

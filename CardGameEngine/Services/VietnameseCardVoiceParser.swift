@@ -6,13 +6,22 @@ public struct ParsedVoiceCard: Equatable {
     public let isHidden: Bool
     public let wasMultiplied: Bool
     public let tokenIndex: Int
+    public let isCompoundTensLead: Bool
     
-    public init(rank: Rank = .two, suit: Suit? = nil, isHidden: Bool = false, wasMultiplied: Bool = false, tokenIndex: Int = 0) {
+    public init(
+        rank: Rank = .two,
+        suit: Suit? = nil,
+        isHidden: Bool = false,
+        wasMultiplied: Bool = false,
+        tokenIndex: Int = 0,
+        isCompoundTensLead: Bool = false
+    ) {
         self.rank = rank
         self.suit = suit
         self.isHidden = isHidden
         self.wasMultiplied = wasMultiplied
         self.tokenIndex = tokenIndex
+        self.isCompoundTensLead = isCompoundTensLead
     }
 }
 
@@ -258,10 +267,99 @@ public struct VietnameseCardVoiceParser {
         return all
     }
 
+    /// Tách số chuyên dụng cho parser: gắn cờ `__tens__` vào chữ số hàng chục (2..9) khi Apple gộp số ghép 2+ chữ số
+    /// Ví dụ: "57" -> "5__tens__ 7", "50" -> "5__tens__ 0" (giúp GameViewModel nhận ra Apple vừa gộp [5, 10, 7] thành "57"!)
+    private static func separateDigitsForParsing(_ text: String) -> String {
+        guard !text.isEmpty else { return "" }
+        
+        var result = ""
+        var currentDigits = ""
+        
+        func flushDigits() {
+            guard !currentDigits.isEmpty else { return }
+            if currentDigits == "10" {
+                result.append(currentDigits)
+            } else if currentDigits.count == 2 {
+                let first = String(currentDigits.prefix(1))
+                let second = String(currentDigits.suffix(1))
+                if let fVal = Int(first), fVal >= 2 && fVal <= 9 {
+                    result.append("\(first)__tens__ \(second)")
+                } else {
+                    result.append("\(first) \(second)")
+                }
+            } else if currentDigits.count == 3 {
+                let prefix2 = String(currentDigits.prefix(2))
+                let suffix2 = String(currentDigits.suffix(2))
+                if prefix2 == "10" {
+                    let third = currentDigits.suffix(1)
+                    result.append("\(prefix2) \(third)")
+                } else if suffix2 == "10" {
+                    let first = currentDigits.prefix(1)
+                    result.append("\(first) \(suffix2)")
+                } else {
+                    let chars = currentDigits.map { String($0) }
+                    if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 {
+                        result.append("\(chars[0])__tens__ \(chars[1]) \(chars[2])")
+                    } else {
+                        result.append(chars.joined(separator: " "))
+                    }
+                }
+            } else if currentDigits.count == 4 {
+                let p2 = String(currentDigits.prefix(2))
+                let s2 = String(currentDigits.suffix(2))
+                if p2 == "10" && s2 == "10" {
+                    result.append("\(p2) \(s2)")
+                } else if p2 == "10" {
+                    let chars = currentDigits.map { String($0) }
+                    result.append("\(p2) \(chars[2]) \(chars[3])")
+                } else {
+                    let chars = currentDigits.map { String($0) }
+                    if let fVal = Int(chars[0]), fVal >= 2 && fVal <= 9 {
+                        result.append("\(chars[0])__tens__ \(chars[1]) \(chars[2]) \(chars[3])")
+                    } else {
+                        result.append(chars.joined(separator: " "))
+                    }
+                }
+            } else {
+                var res: [String] = []
+                var i = currentDigits.startIndex
+                while i < currentDigits.endIndex {
+                    if currentDigits[i] == "1" {
+                        let nextIndex = currentDigits.index(after: i)
+                        if nextIndex < currentDigits.endIndex && currentDigits[nextIndex] == "0" {
+                            res.append("10")
+                            i = currentDigits.index(after: nextIndex)
+                            continue
+                        }
+                    }
+                    res.append(String(currentDigits[i]))
+                    i = currentDigits.index(after: i)
+                }
+                result.append(res.joined(separator: " "))
+            }
+            currentDigits = ""
+        }
+        
+        for ch in text {
+            if ch.isNumber {
+                currentDigits.append(ch)
+            } else {
+                flushDigits()
+                result.append(ch)
+            }
+        }
+        flushDigits()
+        
+        return result
+            .split(separator: " ")
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Phân tích một chuỗi giọng nói tiếng Việt thành danh sách quân bài
     public static func parse(_ text: String, isTenLocked: Bool = false) -> [ParsedVoiceCard] {
-        let unglued = separateDigits(text)
-        let separators = CharacterSet(charactersIn: ",.:;?!/\\-—_~|\n\r\t\"'")
+        let unglued = separateDigitsForParsing(text)
+        let separators = CharacterSet(charactersIn: ",.:;?!/\\-—~|\n\r\t\"'")
         let cleaned = unglued.lowercased()
             .components(separatedBy: separators)
             .joined(separator: " __pause__ ")
@@ -321,12 +419,6 @@ public struct VietnameseCardVoiceParser {
             .replacingOccurrences(of: "la ap", with: "__hidden__")
             .replacingOccurrences(of: "cây ấp", with: "__hidden__")
             .replacingOccurrences(of: "cay ap", with: "__hidden__")
-            .replacingOccurrences(of: "mù bài", with: "__hidden__")
-            .replacingOccurrences(of: "mu bai", with: "__hidden__")
-            .replacingOccurrences(of: "lá mù", with: "__hidden__")
-            .replacingOccurrences(of: "la mu", with: "__hidden__")
-            .replacingOccurrences(of: "cây mù", with: "__hidden__")
-            .replacingOccurrences(of: "cay mu", with: "__hidden__")
             .replacingOccurrences(of: "không thấy", with: "__hidden__")
             .replacingOccurrences(of: "khong thay", with: "__hidden__")
             .replacingOccurrences(of: "lá không", with: "__hidden__")
@@ -355,7 +447,6 @@ public struct VietnameseCardVoiceParser {
                    t == "ốp" || t == "op" || t == "ộp" ||
                    t == "úp" || t == "up" || t == "ụp" ||
                    t == "ấp" || t == "ap" || t == "ập" ||
-                   t == "mù" || t == "mu" ||
                    t == "không" || t == "khong" || t == "hông" || t == "hong" ||
                    t == "0"
         }
@@ -370,7 +461,7 @@ public struct VietnameseCardVoiceParser {
                 continue
             }
             
-            // Check hidden card ("bỏ", "úp", "ấp", "mù", "0", "không")
+            // Check hidden card ("bỏ", "úp", "ốp", "ấp", "0", "không")
             if isHiddenToken(token) {
                 let countToAppend = multiplier
                 multiplier = 1
@@ -409,8 +500,10 @@ public struct VietnameseCardVoiceParser {
                 continue
             }
             
-            // Check if token matches a rank
-            if let rank = activeRankMap[token] {
+            // Check if token matches a rank (strip compound tens marker if present)
+            let isCompoundTensLead = token.hasSuffix("__tens__")
+            let baseToken = isCompoundTensLead ? String(token.dropLast("__tens__".count)) : token
+            if let rank = activeRankMap[baseToken] {
                 let tokenStart = i
                 var detectedSuit: Suit? = nil
                 
@@ -427,7 +520,13 @@ public struct VietnameseCardVoiceParser {
                 multiplier = 1
                 hadPauseSinceLastCard = false
                 for _ in 0..<countToAppend {
-                    result.append(ParsedVoiceCard(rank: rank, suit: detectedSuit, wasMultiplied: countToAppend > 1, tokenIndex: tokenStart))
+                    result.append(ParsedVoiceCard(
+                        rank: rank,
+                        suit: detectedSuit,
+                        wasMultiplied: countToAppend > 1,
+                        tokenIndex: tokenStart,
+                        isCompoundTensLead: isCompoundTensLead
+                    ))
                 }
             }
             

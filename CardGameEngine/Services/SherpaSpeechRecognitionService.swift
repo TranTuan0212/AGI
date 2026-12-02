@@ -116,7 +116,7 @@ public class SherpaSpeechRecognitionService: ObservableObject {
                 "CƠ", "RÔ", "TÉP", "CHUỒN", "BÍCH",
                 "MƯỜI", "CHÍN", "TÁM", "BẢY", "BẨY", "SÁU", "NĂM", "LĂM", "BỐN", "TƯ", "BA", "HAI", "MỘT",
                 "ĐÔI", "SÁM", "TỨ QUÝ",
-                "KHÔNG", "MÙ", "ÚP", "ỐP", "BỎ"
+                "KHÔNG", "ÚP", "ỐP", "BỎ"
             ].joined(separator: "\n")
             
             var recognizerConfig = sherpaOnnxOnlineRecognizerConfig(

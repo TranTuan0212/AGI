@@ -49,6 +49,9 @@ public class SpeechRecognitionService: ObservableObject {
     private let lock = NSLock()
     public private(set) var isAcceptingAudio: Bool = false
     private var activeRequest: SFSpeechAudioBufferRecognitionRequest? = nil
+    private var isSwitchingRequest: Bool = false
+    private var stagingBuffers: [AVAudioPCMBuffer] = []
+    private var lastPhraseBreakTime: CFTimeInterval = 0
     
     // Tap installation state to prevent calling removeTap when no tap exists
     private var isTapInstalled: Bool = false
@@ -80,8 +83,11 @@ public class SpeechRecognitionService: ObservableObject {
             "Ốp", "Ốp bài", "Lá ốp", "Cây ốp", "ốp", "ốp bài", "lá ốp", "cây ốp",
             "Úp", "Úp bài", "Lá úp", "Cây úp", "úp", "úp bài", "lá úp", "cây úp",
             "Ấp", "Ấp bài", "Lá ấp", "Cây ấp", "ấp", "ấp bài", "lá ấp", "cây ấp",
-            "Mù", "Mù bài", "Lá mù", "Cây mù", "mù", "mù bài", "lá mù", "cây mù",
-            "Không", "Không thấy", "Lá không", "Con không", "không", "không thấy", "lá không", "con không"
+            "Không", "Không thấy", "Lá không", "Con không", "không", "không thấy", "lá không", "con không",
+            "Mười bồi", "10 bồi", "Mười bồ", "10 bồ", "Mười đầm", "10 đầm", "Mười già", "10 già",
+            "Mười át", "10 át", "Mười xì", "10 xì", "Mười quy", "10 quy", "Mười ka", "10 ka", "Mười không", "10 không",
+            "mười bồi", "mười bồ", "mười đầm", "mười già", "mười không",
+            "Năm mười", "Sáu mười", "Bảy mười", "Tám mười", "Chín mười", "Hai mười", "Ba mười", "Bốn mười"
         ]
         let customWords = VietnameseCardVoiceParser.getAllCustomKeywords()
         for word in customWords {
@@ -166,6 +172,8 @@ public class SpeechRecognitionService: ObservableObject {
     private func stopHardwareSynchronously() {
         lock.lock()
         isAcceptingAudio = false
+        isSwitchingRequest = false
+        stagingBuffers.removeAll()
         activeRequest = nil
         lock.unlock()
         
@@ -412,13 +420,17 @@ public class SpeechRecognitionService: ObservableObject {
                 }
                 
                 self.lock.lock()
-                guard self.isAcceptingAudio, let request = self.activeRequest else {
-                    self.lock.unlock()
-                    return
+                if self.isAcceptingAudio {
+                    if self.isSwitchingRequest {
+                        if self.stagingBuffers.count < 16, let copied = self.copyAudioBuffer(buffer) {
+                            self.stagingBuffers.append(copied)
+                        }
+                    } else if let request = self.activeRequest {
+                        _ = ObjcTryCatch({
+                            request.append(buffer)
+                        }, nil)
+                    }
                 }
-                _ = ObjcTryCatch({
-                    request.append(buffer)
-                }, nil)
                 self.lock.unlock()
             }
             self.isTapInstalled = true
@@ -518,6 +530,151 @@ public class SpeechRecognitionService: ObservableObject {
         }
     }
     
+    /// Tạo bản sao an toàn buffer âm thanh CoreAudio khi đang chuyển request (staging buffer 0ms)
+    private func copyAudioBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
+        copy.frameLength = buffer.frameLength
+        let channelCount = Int(buffer.format.channelCount)
+        let frameCount = Int(buffer.frameLength)
+        if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
+            for ch in 0..<channelCount {
+                memcpy(dst[ch], src[ch], frameCount * MemoryLayout<Float>.size)
+            }
+        }
+        return copy
+    }
+
+    /// Tách nhanh ngữ cảnh Apple Speech ngay sau khi chốt lá 10 ("mười") kèm staging buffer không rơi khung âm:
+    /// Ngăn Apple ghép "10 + bồi" thành "11" (A) hoặc "14" (4), và ngăn ghép "5 + 10 + 7" thành "57".
+    public func startFreshPhraseAfterTen() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self,
+                  self.isRecording,
+                  let onResult = self.currentOnResult,
+                  let speechRecognizer = self.speechRecognizer,
+                  speechRecognizer.isAvailable else { return }
+
+            let now = CACurrentMediaTime()
+            guard now - self.lastPhraseBreakTime >= 0.35 else { return }
+            self.lastPhraseBreakTime = now
+
+            let activeSessionID = self.sessionID
+            let newTaskID = UUID()
+            self.currentTaskID = newTaskID
+            self.segmentID += 1
+            let currentSegmentID = self.segmentID
+            self.lastSpokenText = ""
+
+            // Đưa luồng audio tap sang chế độ staging buffer trong ~1-2ms chuyển đổi để không mất âm đầu từ tiếp theo
+            self.lock.lock()
+            let oldRequest = self.activeRequest
+            self.activeRequest = nil
+            self.isSwitchingRequest = true
+            self.stagingBuffers.removeAll()
+            self.lock.unlock()
+
+            let oldTask = self.recognitionTask
+
+            // Đóng gọn request cũ TRƯỚC khi mở request mới (trong khi stagingBuffers đang hứng toàn bộ khung âm)
+            _ = ObjcTryCatch({
+                oldRequest?.endAudio()
+            }, nil)
+            _ = ObjcTryCatch({
+                oldTask?.cancel()
+            }, nil)
+
+            let newRequest = SFSpeechAudioBufferRecognitionRequest()
+            newRequest.shouldReportPartialResults = true
+            newRequest.taskHint = .dictation
+            if #available(iOS 16, *) {
+                newRequest.addsPunctuation = false
+            }
+            newRequest.contextualStrings = Self.getContextualStrings()
+
+            var createdTask: SFSpeechRecognitionTask? = nil
+            _ = ObjcTryCatch({
+                createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
+                    guard let self = self,
+                          self.sessionID == activeSessionID,
+                          self.currentTaskID == newTaskID,
+                          self.isRecording else { return }
+
+                    if let result = result {
+                        let text = result.bestTranscription.formattedString
+                        let segments = result.bestTranscription.segments
+
+                        self.packetIndex += 1
+                        let pIdx = self.packetIndex
+                        let previousText = self.lastSpokenText
+                        self.lastSpokenText = text
+
+                        let formatter = DateFormatter()
+                        formatter.dateFormat = "HH:mm:ss.SSS"
+                        let timeStr = formatter.string(from: Date())
+
+                        var logItem = "[\(timeStr)] 🎙️ Gói #\(pIdx) [Tách sau 10]: \"\(text)\""
+                        if !previousText.isEmpty && previousText != text {
+                            if !text.hasPrefix(previousText) {
+                                logItem += "\n  🛡️ [ĐÃ CHỐT - BỎ QUA APPLE SỬA]: Trước: \"\(previousText)\" ➔ Sau: \"\(text)\""
+                            } else {
+                                let added = String(text.dropFirst(previousText.count)).trimmingCharacters(in: .whitespaces)
+                                if !added.isEmpty {
+                                    logItem += "\n  ➕ [TỪ NỐI THÊM]: \"+\(added)\""
+                                }
+                            }
+                        }
+                        for s in segments {
+                            let startFmt = String(format: "%.2fs", s.timestamp)
+                            let endFmt = String(format: "%.2fs", s.timestamp + s.duration)
+                            let confFmt = String(format: "%.0f%%", s.confidence * 100)
+                            logItem += "\n  • \"\(s.substring)\" [\(startFmt) - \(endFmt), tin cậy: \(confFmt)]"
+                        }
+
+                        DispatchQueue.main.async {
+                            guard self.sessionID == activeSessionID, self.currentTaskID == newTaskID, self.isRecording else { return }
+                            self.recognizedText = text
+                            self.voiceLogs.append(logItem)
+                            if self.voiceLogs.count > 200 {
+                                self.voiceLogs.removeFirst(self.voiceLogs.count - 200)
+                            }
+                            onResult(text, currentSegmentID)
+                        }
+                    }
+
+                    let isFinal = result?.isFinal ?? false
+                    let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
+                    if let error = error {
+                        let nsError = error as NSError
+                        if self.sessionID == activeSessionID && self.currentTaskID == newTaskID && self.isRecording && transientCodes.contains(nsError.code) {
+                            self.restartRecognitionTask(newSessionID: activeSessionID, onResult: onResult)
+                        }
+                    } else if isFinal {
+                        DispatchQueue.main.async {
+                            guard self.sessionID == activeSessionID, self.currentTaskID == newTaskID, self.isRecording else { return }
+                            self.restartRecognitionTask(newSessionID: activeSessionID, onResult: onResult)
+                        }
+                    }
+                }
+            }, nil)
+
+            self.recognitionRequest = newRequest
+            self.recognitionTask = createdTask
+
+            // Gắn request mới & xả toàn bộ buffer âm thanh vừa đệm trong lúc chuyển đổi theo đúng thứ tự
+            self.lock.lock()
+            let buffered = self.stagingBuffers
+            self.stagingBuffers.removeAll()
+            self.isSwitchingRequest = false
+            self.activeRequest = newRequest
+            for buf in buffered {
+                _ = ObjcTryCatch({
+                    newRequest.append(buf)
+                }, nil)
+            }
+            self.lock.unlock()
+        }
+    }
+
     public func commitCurrentSegment() {
         // Ghi âm liên tục, mượt mà: không ngắt hủy recognition task để đảm bảo không bị giật/khựng âm thanh
     }
@@ -531,6 +688,8 @@ public class SpeechRecognitionService: ObservableObject {
         // Step 1: Immediately cut off buffer delivery under lock
         lock.lock()
         isAcceptingAudio = false
+        isSwitchingRequest = false
+        stagingBuffers.removeAll()
         let requestToClean = activeRequest
         activeRequest = nil
         lock.unlock()
