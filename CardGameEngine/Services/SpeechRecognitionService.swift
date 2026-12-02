@@ -13,7 +13,6 @@ public class SpeechRecognitionService: ObservableObject {
     @Published public var audioLevel: Float = 0.0
     @Published public var clarityStatus: String = "⚪ Sẵn sàng"
     @Published public var clarityColor: String = "gray"
-    @Published public var customLMStatus: String = "🍎 Apple tiêu chuẩn"
     
     // Detailed Voice Logs with per-word timestamps (Before & After Apple edits)
     @Published public var voiceLogs: [String] = []
@@ -97,10 +96,6 @@ public class SpeechRecognitionService: ObservableObject {
     private var pendingBreakAfterTen: Bool = false
     private var lastSpeechAudioTime: CFTimeInterval = 0
     
-    // Box kiểu Any để giữ SFSpeechLanguageModel.Configuration (iOS 17+) mà vẫn tương thích target iOS 16.0
-    private var customLMConfigBox: Any? = nil
-    private var isCustomLMDisabledByError: Bool = false
-    
     // Tap installation state to prevent calling removeTap when no tap exists
     private var isTapInstalled: Bool = false
     
@@ -161,112 +156,9 @@ public class SpeechRecognitionService: ObservableObject {
             guard let self = self, self.isRecording else { return }
             self.stopRecording(callEndAudio: false)
         }
-        prepareVietnameseCustomLMIfSupported()
     }
     
-    /// Biên dịch Custom Language Model tiếng Việt on-device (iOS 17+) ưu tiên cực mạnh 15 lá bài và cụm "mười bồi"
-    private func prepareVietnameseCustomLMIfSupported() {
-        guard #available(iOS 17, *) else {
-            DispatchQueue.main.async {
-                self.customLMStatus = "🍎 Apple tiêu chuẩn (iOS < 17)"
-            }
-            return
-        }
-        guard let recognizer = speechRecognizer, recognizer.supportsOnDeviceRecognition else {
-            DispatchQueue.main.async {
-                self.customLMStatus = "🍎 Apple tiêu chuẩn (chưa có gói vi-VN on-device)"
-            }
-            return
-        }
-        DispatchQueue.main.async {
-            self.customLMStatus = "⏳ Đang nạp Custom LM tiếng Việt..."
-        }
-        
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self = self else { return }
-            do {
-                let data = SFCustomLanguageModelData(
-                    locale: Locale(identifier: "vi-VN"),
-                    identifier: "com.trantuan.cardgame.voice.vi",
-                    version: "1.1"
-                ) {
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười bồi", count: 500)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười bồ", count: 250)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười đầm", count: 350)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười già", count: 350)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười át", count: 250)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười xì", count: 250)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười không", count: 350)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "bồi", count: 500)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "đầm", count: 400)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "già", count: 400)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "mười", count: 500)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "không", count: 350)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "năm mười bảy", count: 400)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "một mười bảy", count: 400)
-                    SFCustomLanguageModelData.PhraseCount(phrase: "một mười bảy mười bồi", count: 400)
-                    SFCustomLanguageModelData.PhraseCountsFromTemplates(
-                        classes: [
-                            "card": ["một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín", "mười", "bồi", "đầm", "già", "át", "xì", "không", "úp", "ốp", "bỏ"],
-                            "face": ["bồi", "đầm", "già", "át", "xì", "không"],
-                            "num": ["một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín", "mười"]
-                        ]
-                    ) {
-                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("<card>", count: 200)
-                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("mười <face>", count: 450)
-                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("<num> mười <card>", count: 300)
-                        SFCustomLanguageModelData.TemplatePhraseCountGenerator.Template("<card> <card>", count: 200)
-                    }
-                }
-                
-                let fm = FileManager.default
-                let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-                let lmDir = cacheDir.appendingPathComponent("CardGameCustomLM_v1_1", isDirectory: true)
-                try? fm.createDirectory(at: lmDir, withIntermediateDirectories: true)
-                
-                let trainingURL = lmDir.appendingPathComponent("card_training_vi.bin")
-                let compiledModelURL = lmDir.appendingPathComponent("CustomLanguageModel")
-                let compiledVocabURL = lmDir.appendingPathComponent("CustomVocabulary")
-                
-                if fm.fileExists(atPath: trainingURL.path) {
-                    try? fm.removeItem(at: trainingURL)
-                }
-                try await data.export(to: trainingURL)
-                
-                let config = SFSpeechLanguageModel.Configuration(
-                    languageModel: compiledModelURL,
-                    vocabulary: compiledVocabURL
-                )
-                
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                    SFSpeechLanguageModel.prepareCustomLanguageModel(
-                        for: trainingURL,
-                        configuration: config,
-                        ignoresCache: false
-                    ) { error in
-                        if let error = error {
-                            continuation.resume(throwing: error)
-                        } else {
-                            continuation.resume(returning: ())
-                        }
-                    }
-                }
-                
-                DispatchQueue.main.async {
-                    self.customLMConfigBox = config
-                    self.isCustomLMDisabledByError = false
-                    self.customLMStatus = "🟢 Apple + Custom LM (Chống ghép số)"
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.customLMConfigBox = nil
-                    self.customLMStatus = "🍎 Apple tiêu chuẩn (Custom LM không khả dụng)"
-                }
-            }
-        }
-    }
-    
-    /// Cấu hình chung cho mọi Apple Speech request: .search + tắt dấu câu + contextualStrings + Custom LM (iOS 17+)
+    /// Cấu hình chung cho mọi Apple Speech request: .search + tắt dấu câu + contextualStrings
     private func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
         request.shouldReportPartialResults = true
         request.taskHint = .search
@@ -274,13 +166,6 @@ public class SpeechRecognitionService: ObservableObject {
             request.addsPunctuation = false
         }
         request.contextualStrings = Self.getContextualStrings()
-        if #available(iOS 17, *),
-           !isCustomLMDisabledByError,
-           let cfg = customLMConfigBox as? SFSpeechLanguageModel.Configuration,
-           speechRecognizer?.supportsOnDeviceRecognition == true {
-            request.requiresOnDeviceRecognition = true
-            request.customizedLanguageModel = cfg
-        }
     }
     
     /// Đánh dấu chờ khoảng lặng thật (>= 0.16s) sau khi vừa chốt lá 10 để tách ngữ cảnh an toàn (không cắt giữa lúc đang nói!)
@@ -561,7 +446,6 @@ public class SpeechRecognitionService: ObservableObject {
             
             var recognitionTaskError: NSError? = nil
             var createdTask: SFSpeechRecognitionTask? = nil
-            let usedCustomLM = (self.customLMConfigBox != nil && !self.isCustomLMDisabledByError)
             
             let success = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: recognitionRequest) { [weak self] result, error in
@@ -573,7 +457,7 @@ public class SpeechRecognitionService: ObservableObject {
                     if let result = result {
                         self.handleRecognitionResult(
                             result,
-                            tag: usedCustomLM ? " [LM]" : "",
+                            tag: "",
                             targetSessionID: newSessionID,
                             targetTaskID: initialTaskID,
                             targetSegmentID: initialSegmentID,
@@ -585,18 +469,6 @@ public class SpeechRecognitionService: ObservableObject {
                     let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
                     if let error = error {
                         let nsError = error as NSError
-                        // Nếu Custom LM on-device gặp lỗi asset/cache, tự động hạ về Apple Speech tiêu chuẩn và chạy tiếp không gián đoạn
-                        if usedCustomLM && !self.isCustomLMDisabledByError && self.sessionID == newSessionID && self.isRecording {
-                            let lower = error.localizedDescription.lowercased()
-                            if lower.contains("asset") || lower.contains("model") || lower.contains("cache") || lower.contains("local") || lower.contains("language") {
-                                self.isCustomLMDisabledByError = true
-                                DispatchQueue.main.async {
-                                    self.customLMStatus = "🍎 Apple tiêu chuẩn (fallback tự động)"
-                                }
-                                self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
-                                return
-                            }
-                        }
                         // Non-fatal transient completion or silent segment error
                         if self.sessionID == newSessionID && self.isRecording && transientCodes.contains(nsError.code) {
                             self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
@@ -773,7 +645,6 @@ public class SpeechRecognitionService: ObservableObject {
             self.activeRequest = newRequest
             self.lock.unlock()
             
-            let usedCustomLM = (self.customLMConfigBox != nil && !self.isCustomLMDisabledByError)
             var createdTask: SFSpeechRecognitionTask? = nil
             _ = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
@@ -781,7 +652,7 @@ public class SpeechRecognitionService: ObservableObject {
                     if let result = result {
                         self.handleRecognitionResult(
                             result,
-                            tag: usedCustomLM ? " [LM]" : "",
+                            tag: "",
                             targetSessionID: newSessionID,
                             targetTaskID: newTaskID,
                             targetSegmentID: currentSegmentID,
@@ -863,7 +734,6 @@ public class SpeechRecognitionService: ObservableObject {
             let newRequest = SFSpeechAudioBufferRecognitionRequest()
             self.configureRecognitionRequest(newRequest)
 
-            let usedCustomLM = (self.customLMConfigBox != nil && !self.isCustomLMDisabledByError)
             var createdTask: SFSpeechRecognitionTask? = nil
             _ = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
@@ -875,7 +745,7 @@ public class SpeechRecognitionService: ObservableObject {
                     if let result = result {
                         self.handleRecognitionResult(
                             result,
-                            tag: usedCustomLM ? " [Tách lặng sau 10 + LM]" : " [Tách lặng sau 10]",
+                            tag: " [Tách lặng sau 10]",
                             targetSessionID: activeSessionID,
                             targetTaskID: newTaskID,
                             targetSegmentID: currentSegmentID,
