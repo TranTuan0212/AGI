@@ -104,13 +104,17 @@ public class SpeechRecognitionService: ObservableObject {
     private let maxRingDurationSec: Double = 0.45
     private var lastSpeechAudioTime: CFTimeInterval = 0
     
-    // Theo dõi nền nhiễu thích ứng (.voiceChat) và tự làm mới phiên Apple khi micro hạ giọng thật >= 0.18s
+    // Theo dõi nền nhiễu thích ứng (.voiceChat) và tự làm mới phiên Apple sau >= 4 lá khi micro hạ giọng thật >= 0.22s
     // (100% âm thanh thật từ micro, KHÔNG bơm buffer im lặng giả để Apple không bị nhân đôi chữ!)
     private var noiseFloorRms: Float = 0.0020
     private var peakRmsSinceLastPacket: Float = 0.0
     private var postBatchSilenceArmed: Bool = false
     private var postBatchSilenceStartTime: CFTimeInterval = 0
-    private let postBatchSilenceThresholdSec: Double = 0.18
+    private let postBatchSilenceThresholdSec: Double = 0.22
+    
+    // Ưu tiên giải mã On-Device (Neural Engine iPhone, 0ms độ trễ mạng) + tự động fallback êm về Cloud nếu máy thiếu gói vi-VN
+    private var preferOnDeviceRecognition: Bool = true
+    private var isUsingOnDeviceCurrently: Bool = false
     
     // Tap installation state to prevent calling removeTap when no tap exists
     private var isTapInstalled: Bool = false
@@ -126,27 +130,21 @@ public class SpeechRecognitionService: ObservableObject {
     private var currentOnResult: ((String, Int) -> Void)? = nil
     
     public static func getContextualStrings() -> [String] {
+        // Danh sách từ khóa tinh gọn (không lặp hoa/thường thừa để giảm tải beam-search trên Neural Engine iPhone)
         var list = [
-            "Át", "Xì", "Át cơ", "Át rô", "Át tép", "Át chuồn", "Át bích", "át", "xì", "át cơ", "át rô", "át tép", "át chuồn", "át bích",
-            "K", "Già", "Ka", "Ca", "Cây", "Da", "Dà", "Dạ", "k", "già", "ka", "ca", "cây", "da", "dà", "dạ",
-            "Q", "Đầm", "Quy", "Qui", "Kiu", "Huy", "q", "đầm", "quy", "qui", "kiu", "huy",
-            "J", "Bồi", "Bồ", "Bồn", "Bùi", "Bui", "Ri", "Gi", "Di", "Dê", "Dây", "Day", "Chây", "Giây", "Duy", "Con bồi", "Lá bồi",
-            "j", "bồi", "bồ", "bồn", "bùi", "bui", "ri", "gi", "di", "dê", "dây", "day", "chây", "giây", "duy",
-            "Bồi cơ", "Bồi rô", "Bồi tép", "Bồi chuồn", "Bồi bích", "bồi cơ", "bồi rô", "bồi tép", "bồi chuồn", "bồi bích",
-            "Đôi", "Sám", "Tứ quý", "đôi", "sám", "tứ quý",
+            "Át", "Xì", "Át cơ", "Át rô", "Át tép", "Át chuồn", "Át bích",
+            "K", "Già", "Ka", "Ca", "Cây", "Da", "Dà",
+            "Q", "Đầm", "Quy", "Qui", "Kiu", "Huy",
+            "J", "Bồi", "Bồ", "Bồn", "Bùi", "Ri", "Gi", "Di", "Dê", "Dây", "Chây", "Duy", "Con bồi", "Lá bồi",
+            "Bồi cơ", "Bồi rô", "Bồi tép", "Bồi chuồn", "Bồi bích",
+            "Đôi", "Sám", "Tứ quý",
             "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
             "Mười", "Chín", "Tám", "Bảy", "Sáu", "Năm", "Bốn", "Ba", "Hai", "Heo", "Một",
-            "mười", "chín", "tám", "bảy", "sáu", "năm", "bốn", "ba", "hai", "heo", "một",
-            "Cơ", "Rô", "Tép", "Chuồn", "Bích", "cơ", "rô", "tép", "chuồn", "bích",
-            "Bỏ", "Bỏ bài", "Bỏ qua", "Bài ẩn", "bỏ", "bỏ bài", "bỏ qua", "bài ẩn",
-            "Ốp", "Ốp bài", "Lá ốp", "Cây ốp", "ốp", "ốp bài", "lá ốp", "cây ốp",
-            "Úp", "Úp bài", "Lá úp", "Cây úp", "úp", "úp bài", "lá úp", "cây úp",
-            "Ấp", "Ấp bài", "Lá ấp", "Cây ấp", "ấp", "ấp bài", "lá ấp", "cây ấp",
-            "Không", "Không thấy", "Lá không", "Con không", "không", "không thấy", "lá không", "con không",
+            "Cơ", "Rô", "Tép", "Chuồn", "Bích",
+            "Bỏ", "Bỏ bài", "Ốp", "Úp", "Ấp", "Không", "Không thấy",
             "Mười bồi", "10 bồi", "Mười bồ", "10 bồ", "Mười đầm", "10 đầm", "Mười già", "10 già",
-            "Mười át", "10 át", "Mười xì", "10 xì", "Mười quy", "10 quy", "Mười ka", "10 ka", "Mười không", "10 không",
-            "mười bồi", "mười bồ", "mười đầm", "mười già", "mười không",
-            "Năm mười", "Sáu mười", "Bảy mười", "Tám mười", "Chín mười", "Hai mười", "Ba mười", "Bốn mười"
+            "Mười át", "10 át", "Mười xì", "10 xì", "Mười không", "10 không",
+            "Năm mười", "Sáu mười", "Bảy mười", "Tám mười", "Chín mười"
         ]
         let customWords = VietnameseCardVoiceParser.getAllCustomKeywords()
         for word in customWords {
@@ -174,14 +172,38 @@ public class SpeechRecognitionService: ObservableObject {
         }
     }
     
-    /// Cấu hình chung cho mọi Apple Speech request: .dictation ổn định chuỗi số + tắt dấu câu + contextualStrings
+    /// Cấu hình chung cho mọi Apple Speech request: ưu tiên On-Device (Neural Engine 0ms mạng) + .dictation + tắt dấu câu + contextualStrings gọn
     private func configureRecognitionRequest(_ request: SFSpeechAudioBufferRecognitionRequest) {
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
         if #available(iOS 16, *) {
             request.addsPunctuation = false
         }
+        if #available(iOS 13, *),
+           preferOnDeviceRecognition,
+           let recognizer = speechRecognizer,
+           recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+            isUsingOnDeviceCurrently = true
+        } else {
+            if #available(iOS 13, *) {
+                request.requiresOnDeviceRecognition = false
+            }
+            isUsingOnDeviceCurrently = false
+        }
         request.contextualStrings = Self.getContextualStrings()
+    }
+    
+    /// Kiểm tra lỗi thiếu gói offline On-Device để tự lùi êm sang Cloud mà không làm ngắt mic người dùng
+    private func shouldFallbackFromOnDevice(error: NSError) -> Bool {
+        guard isUsingOnDeviceCurrently && preferOnDeviceRecognition else { return false }
+        let msg = error.localizedDescription.lowercased()
+        if msg.contains("asset") || msg.contains("model") || msg.contains("cache") ||
+           msg.contains("on-device") || msg.contains("offline") || msg.contains("dictation") ||
+           error.code == 201 || error.code == 209 {
+            return true
+        }
+        return false
     }
     
     /// Đánh dấu chờ micro hạ giọng thật >= 0.15s (tính từ SAU lúc chốt lá thứ 3+) để tự mở phiên Apple sạch
@@ -272,13 +294,14 @@ public class SpeechRecognitionService: ObservableObject {
         self.peakRmsSinceLastPacket = 0.0
         let floorRms = self.noiseFloorRms
         self.lock.unlock()
+        let modeTag = self.isUsingOnDeviceCurrently ? " [OnDevice]" : " [Cloud]"
         let metricsTag = String(format: " [rms=%.4f nền=%.4f]", peakRms, floorRms)
         
         let formatter = DateFormatter()
         formatter.dateFormat = "HH:mm:ss.SSS"
         let timeStr = formatter.string(from: Date())
         
-        var logItem = "[\(timeStr)] 🎙️ Gói #\(pIdx)\(tag)\(metricsTag): \"\(text)\""
+        var logItem = "[\(timeStr)] 🎙️ Gói #\(pIdx)\(modeTag)\(tag)\(metricsTag): \"\(text)\""
         if let altNote = resolved.altNote {
             logItem += "\n  \(altNote)"
         }
@@ -433,6 +456,7 @@ public class SpeechRecognitionService: ObservableObject {
         self.segmentID = 1
         let initialSegmentID = self.segmentID
         self.currentOnResult = onResult
+        self.preferOnDeviceRecognition = true
         
         do {
             // Bật chống ồn phần cứng 3-mic + AGC của iOS (.voiceChat) để nhạy đều trên mọi máy (13, 14 Pro Max) cả ở nơi ồn
@@ -503,6 +527,12 @@ public class SpeechRecognitionService: ObservableObject {
                     let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
                     if let error = error {
                         let nsError = error as NSError
+                        // Tự fallback êm sang Cloud nếu máy chưa tải xong gói On-Device vi-VN
+                        if self.sessionID == newSessionID && self.isRecording && self.shouldFallbackFromOnDevice(error: nsError) {
+                            self.preferOnDeviceRecognition = false
+                            self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
+                            return
+                        }
                         // Non-fatal transient completion or silent segment error
                         if self.sessionID == newSessionID && self.isRecording && transientCodes.contains(nsError.code) {
                             self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
@@ -540,7 +570,44 @@ public class SpeechRecognitionService: ObservableObject {
                 }
             }, &recognitionTaskError)
             
-            guard success, let task = createdTask else {
+            // Nếu khởi tạo đồng bộ thất bại khi đang thử On-Device -> tự fallback ngay sang Cloud!
+            var finalSuccess = success
+            var finalTask = createdTask
+            if (!finalSuccess || finalTask == nil) && self.isUsingOnDeviceCurrently && self.preferOnDeviceRecognition {
+                self.preferOnDeviceRecognition = false
+                self.configureRecognitionRequest(recognitionRequest)
+                recognitionTaskError = nil
+                finalSuccess = ObjcTryCatch({
+                    finalTask = speechRecognizer.recognitionTask(with: recognitionRequest) { [weak self] result, error in
+                        guard let self = self, self.sessionID == newSessionID, self.currentTaskID == initialTaskID else { return }
+                        if let result = result {
+                            self.handleRecognitionResult(
+                                result,
+                                tag: "",
+                                targetSessionID: newSessionID,
+                                targetTaskID: initialTaskID,
+                                targetSegmentID: initialSegmentID,
+                                onResult: onResult
+                            )
+                        }
+                        let isFinal = result?.isFinal ?? false
+                        let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
+                        if let error = error {
+                            let nsError = error as NSError
+                            if self.sessionID == newSessionID && self.isRecording && transientCodes.contains(nsError.code) {
+                                self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
+                            }
+                        } else if isFinal {
+                            DispatchQueue.main.async {
+                                guard self.sessionID == newSessionID, self.isRecording else { return }
+                                self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
+                            }
+                        }
+                    }
+                }, &recognitionTaskError)
+            }
+            
+            guard finalSuccess, let task = finalTask else {
                 let reason = recognitionTaskError?.localizedDescription ?? "Hệ thống nhận diện giọng nói không khởi động được (model on-device chưa sẵn sàng)."
                 let msg = "⚠️ \(reason)"
                 DispatchQueue.main.async {
@@ -552,8 +619,8 @@ public class SpeechRecognitionService: ObservableObject {
             }
             self.recognitionTask = task
 
-            // Thread-safe audio tap: wrapped in ObjcTryCatch to prevent crash on late buffer delivery
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+            // Thread-safe audio tap: bufferSize 512 (~10.6ms @ 48kHz, ~32ms @ 16kHz) để giảm độ trễ đẩy âm thanh sang bộ giải mã
+            inputNode.installTap(onBus: 0, bufferSize: 512, format: recordingFormat) { [weak self] buffer, _ in
                 guard let self = self else { return }
                 
                 let now = CACurrentMediaTime()
@@ -610,7 +677,7 @@ public class SpeechRecognitionService: ObservableObject {
                 
                 if self.isAcceptingAudio {
                     if self.isSwitchingRequest {
-                        if self.stagingBuffers.count < 24, let copied = self.copyAudioBuffer(buffer) {
+                        if self.stagingBuffers.count < 48, let copied = self.copyAudioBuffer(buffer) {
                             self.stagingBuffers.append(copied)
                         }
                     } else if let request = self.activeRequest {
@@ -737,7 +804,10 @@ public class SpeechRecognitionService: ObservableObject {
                         let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
                         if let error = error {
                             let nsError = error as NSError
-                            if self.sessionID == newSessionID && self.currentTaskID == newTaskID && self.isRecording && transientCodes.contains(nsError.code) {
+                            if self.sessionID == newSessionID && self.currentTaskID == newTaskID && self.isRecording && self.shouldFallbackFromOnDevice(error: nsError) {
+                                self.preferOnDeviceRecognition = false
+                                self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
+                            } else if self.sessionID == newSessionID && self.currentTaskID == newTaskID && self.isRecording && transientCodes.contains(nsError.code) {
                                 self.restartRecognitionTask(newSessionID: newSessionID, onResult: onResult)
                             }
                         } else if isFinal {
@@ -853,14 +923,14 @@ public class SpeechRecognitionService: ObservableObject {
         )
     }
 
-    /// Tự mở phiên Apple Speech mới sạch sau khi chốt lá và micro vừa hạ giọng thật >= 0.18s:
-    /// Giữ mỗi lá ở phiên độc lập sạch (không tích lũy "Năm một" -> "Năm 115"), dùng 100% âm thanh thật + stagingBuffers 0ms!
+    /// Tự mở phiên Apple Speech mới sạch sau khi câu hiện tại đã chốt >= 4 lá và micro vừa hạ giọng thật >= 0.22s:
+    /// Giữ câu gọn không kéo quá dài mà vẫn hạn chế mở lại phiên quá dày, dùng 100% âm thanh thật + stagingBuffers 0ms!
     private func startCleanPhraseAfterBatch() {
         switchToFreshRecognitionTask(
             useValleyReplay: false,
-            logTagPrefix: "Làm mới",
-            cooldownSec: 0.25,
-            requireSilenceSec: 0.14
+            logTagPrefix: "Làm mới 4 lá",
+            cooldownSec: 0.45,
+            requireSilenceSec: 0.16
         )
     }
 
@@ -950,7 +1020,10 @@ public class SpeechRecognitionService: ObservableObject {
                     let transientCodes: Set<Int> = [203, 1110, 1100, 1101, 1107]
                     if let error = error {
                         let nsError = error as NSError
-                        if self.sessionID == activeSessionID && self.currentTaskID == newTaskID && self.isRecording && transientCodes.contains(nsError.code) {
+                        if self.sessionID == activeSessionID && self.currentTaskID == newTaskID && self.isRecording && self.shouldFallbackFromOnDevice(error: nsError) {
+                            self.preferOnDeviceRecognition = false
+                            self.restartRecognitionTask(newSessionID: activeSessionID, onResult: onResult)
+                        } else if self.sessionID == activeSessionID && self.currentTaskID == newTaskID && self.isRecording && transientCodes.contains(nsError.code) {
                             self.restartRecognitionTask(newSessionID: activeSessionID, onResult: onResult)
                         }
                     } else if isFinal {

@@ -885,6 +885,39 @@ public class GameViewModel: ObservableObject {
         let parsedCards = VietnameseCardVoiceParser.parse(text)
         guard !parsedCards.isEmpty else { return }
 
+        // Sửa lỗi nuốt lá khi Apple tự ngầm mở câu mới mà không bắn isFinal (vd: Gói #9 "Chín" -> 1.6s sau Gói #10 chỉ trả đúng "10"):
+        // Nếu đã qua >= 0.70s kể từ lá gần nhất, Apple trả về đúng 1 lá hoàn toàn khác lá đầu tiên (không phải cắt ngắn câu cũ
+        // và không phải gộp [1,2]->Q / [1,1]->J / [1,3]->K) -> reset bản đối chiếu để chia ngay lá mới (không phải đọc 2 lần!).
+        if parsedCards.count == 1,
+           !currentSegmentMirrorCards.isEmpty,
+           (CFAbsoluteTimeGetCurrent() - lastVoiceCardPlacedTime) >= 0.70 {
+            let onlyCand = parsedCards[0]
+            let firstMirror = currentSegmentMirrorCards[0]
+            let matchesFirst = (!onlyCand.isHidden && !firstMirror.isHidden && onlyCand.rank == firstMirror.rank) ||
+                               (onlyCand.isHidden && firstMirror.isHidden)
+            let isPrefixOfPrev = !previousVoiceText.isEmpty &&
+                                 previousVoiceText.lowercased().hasPrefix(cleanText.lowercased())
+            let isTwoCardFaceMerge: Bool = {
+                guard currentSegmentMirrorCards.count == 2,
+                      !onlyCand.isHidden,
+                      !currentSegmentMirrorCards[0].isSuppressed,
+                      !currentSegmentMirrorCards[1].isSuppressed,
+                      !currentSegmentMirrorCards[0].isHidden,
+                      !currentSegmentMirrorCards[1].isHidden else { return false }
+                let r0 = currentSegmentMirrorCards[0].rank
+                let r1 = currentSegmentMirrorCards[1].rank
+                return (onlyCand.rank == .queen && r0 == .ace && r1 == .two) ||
+                       (onlyCand.rank == .jack && r0 == .ace && r1 == .ace) ||
+                       (onlyCand.rank == .king && r0 == .ace && r1 == .three)
+            }()
+            if !matchesFirst && !isPrefixOfPrev && !isTwoCardFaceMerge {
+                currentSegmentConfirmedCards.removeAll()
+                currentSegmentMirrorCards.removeAll()
+                lastProcessedTokenIndex = -1
+                voiceService.appendActionLog("  🔄 [APPLE TỰ MỞ CÂU MỚI]: \"\(previousVoiceText)\" ➔ \"\(cleanText)\"")
+            }
+        }
+
         // BỘ LỌC REALTIME SONG SONG VỚI APPLE
         // So khớp 1-1 chuỗi lá bài của Apple với currentSegmentMirrorCards (gồm cả lá đã chia lẫn lá trùng đã bị antiDup chặn).
         // Lá nào đã báo [CHẶN NHẢY ĐÚP] sẽ bị khóa chết đúng vị trí đó -> sang từ tiếp theo tuyệt đối không bao giờ nhảy lại thành 2 con!
@@ -1036,13 +1069,12 @@ public class GameViewModel: ObservableObject {
 
         // 1) Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
         //    để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
-        // 2) Chế độ đọc số A->K: làm mới phiên sạch sau MỖI lá khi micro hạ giọng thật >= 0.18s (52 lá có chất: >= 2 lá)
-        //    để mỗi lá nằm trong phiên Apple độc lập, không tích lũy thành "Năm 115" / "515" / "57"!
-        let refreshMinCards = isRankOnlyActive ? 1 : 2
+        // 2) Khi 1 câu Apple đã tích đủ >= 4 lá: tự làm mới phiên sạch khi micro hạ giọng thật >= 0.22s
+        //    để hạn chế ngắt phiên giữa chừng (giảm độ trễ khởi động lại) mà câu vẫn không kéo quá dài!
         if placedTenAsLastCard && !isReadyToCalculate && voiceService.isRecording {
             voiceService.cancelCleanRefreshAfterBatch()
             voiceService.startFreshPhraseAfterTen()
-        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= refreshMinCards {
+        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= 4 {
             voiceService.armCleanRefreshAfterBatch()
         } else {
             voiceService.cancelCleanRefreshAfterBatch()
