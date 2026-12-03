@@ -208,28 +208,26 @@ public struct VietnameseCardVoiceParser {
         return uniqueWords
     }
 
-    // MARK: - Custom Voice Keywords for J, Q, K
-    public static func getCustomKeywords(for rank: Rank) -> [String] {
-        let key: String
+    // MARK: - Custom Voice Keywords for ALL 14 Cards (A..K + Hidden)
+    private static func customKeywordStorageKey(for rank: Rank) -> String {
         switch rank {
-        case .jack: key = "custom_voice_keywords_jack"
-        case .queen: key = "custom_voice_keywords_queen"
-        case .king: key = "custom_voice_keywords_king"
-        default: return []
+        case .jack: return "custom_voice_keywords_jack"
+        case .queen: return "custom_voice_keywords_queen"
+        case .king: return "custom_voice_keywords_king"
+        default: return "custom_voice_keywords_rank_\(rank.rawValue)"
         }
-        return UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    private static let customHiddenKeywordStorageKey = "custom_voice_keywords_hidden"
+
+    public static func getCustomKeywords(for rank: Rank) -> [String] {
+        return UserDefaults.standard.stringArray(forKey: customKeywordStorageKey(for: rank)) ?? []
     }
     
     public static func addCustomKeyword(_ keyword: String, for rank: Rank) {
         let clean = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return }
-        let key: String
-        switch rank {
-        case .jack: key = "custom_voice_keywords_jack"
-        case .queen: key = "custom_voice_keywords_queen"
-        case .king: key = "custom_voice_keywords_king"
-        default: return
-        }
+        let key = customKeywordStorageKey(for: rank)
         var current = UserDefaults.standard.stringArray(forKey: key) ?? []
         if !current.contains(clean) {
             current.append(clean)
@@ -239,23 +237,39 @@ public struct VietnameseCardVoiceParser {
     
     public static func removeCustomKeyword(_ keyword: String, for rank: Rank) {
         let clean = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let key: String
-        switch rank {
-        case .jack: key = "custom_voice_keywords_jack"
-        case .queen: key = "custom_voice_keywords_queen"
-        case .king: key = "custom_voice_keywords_king"
-        default: return
-        }
+        let key = customKeywordStorageKey(for: rank)
         var current = UserDefaults.standard.stringArray(forKey: key) ?? []
         current.removeAll { $0 == clean }
         UserDefaults.standard.set(current, forKey: key)
     }
+
+    public static func getCustomHiddenKeywords() -> [String] {
+        return UserDefaults.standard.stringArray(forKey: customHiddenKeywordStorageKey) ?? []
+    }
+
+    public static func addCustomHiddenKeyword(_ keyword: String) {
+        let clean = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        var current = UserDefaults.standard.stringArray(forKey: customHiddenKeywordStorageKey) ?? []
+        if !current.contains(clean) {
+            current.append(clean)
+            UserDefaults.standard.set(current, forKey: customHiddenKeywordStorageKey)
+        }
+    }
+
+    public static func removeCustomHiddenKeyword(_ keyword: String) {
+        let clean = keyword.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var current = UserDefaults.standard.stringArray(forKey: customHiddenKeywordStorageKey) ?? []
+        current.removeAll { $0 == clean }
+        UserDefaults.standard.set(current, forKey: customHiddenKeywordStorageKey)
+    }
     
     public static func getAllCustomKeywords() -> [String] {
         var all: [String] = []
-        all.append(contentsOf: getCustomKeywords(for: .jack))
-        all.append(contentsOf: getCustomKeywords(for: .queen))
-        all.append(contentsOf: getCustomKeywords(for: .king))
+        for rank in Rank.allCases {
+            all.append(contentsOf: getCustomKeywords(for: rank))
+        }
+        all.append(contentsOf: getCustomHiddenKeywords())
         return all
     }
 
@@ -424,9 +438,14 @@ public struct VietnameseCardVoiceParser {
 
         
         var activeRankMap = rankMap
-        for word in getCustomKeywords(for: .jack) { activeRankMap[word] = .jack }
-        for word in getCustomKeywords(for: .queen) { activeRankMap[word] = .queen }
-        for word in getCustomKeywords(for: .king) { activeRankMap[word] = .king }
+        var customRankWords = Set<String>()
+        for rank in Rank.allCases {
+            for word in getCustomKeywords(for: rank) {
+                activeRankMap[word] = rank
+                customRankWords.insert(word)
+            }
+        }
+        let customHiddenSet = Set(getCustomHiddenKeywords())
         
         let tokens = normalized.split(separator: " ").map { String($0) }
         var result: [ParsedVoiceCard] = []
@@ -441,7 +460,7 @@ public struct VietnameseCardVoiceParser {
                    t == "úp" || t == "up" || t == "ụp" ||
                    t == "ấp" || t == "ap" || t == "ập" ||
                    t == "không" || t == "khong" || t == "hông" || t == "hong" ||
-                   t == "0"
+                   t == "0" || customHiddenSet.contains(t)
         }
         
         while i < tokens.count {
@@ -489,8 +508,8 @@ public struct VietnameseCardVoiceParser {
                 continue
             }
             
-            // Skip filler words
-            if fillerWords.contains(token) {
+            // Skip filler words (không chặn từ khóa do người dùng tự huấn luyện)
+            if !customRankWords.contains(token) && fillerWords.contains(token) {
                 wordTokenIndex += 1
                 i += 1
                 continue

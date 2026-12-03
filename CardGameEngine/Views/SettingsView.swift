@@ -5,8 +5,8 @@ public struct SettingsView: View {
     @ObservedObject var viewModel: GameViewModel
     @Environment(\.presentationMode) var presentationMode
     
-    // Voice Training State for J - Q - K
-    @State private var selectedRankForTraining: Rank = .jack
+    // Voice Keyword Training State for ALL 14 Cards (A..K + Ẩn)
+    @State private var selectedLabelForTraining: PersonalVoiceCardLabel = .jack
     @State private var isTrainingRecording: Bool = false
     @State private var trainedSpokenText: String = ""
     @State private var manualCustomKeyword: String = ""
@@ -15,6 +15,7 @@ public struct SettingsView: View {
     @State private var isLogCopied: Bool = false
     @State private var isShowingLicenseModal: Bool = false
     @State private var isShowingFloatingConfig: Bool = false
+    @State private var isShowingPersonalAITraining: Bool = false
     @ObservedObject var licenseService = LicenseService.shared
     
     public var body: some View {
@@ -99,6 +100,51 @@ public struct SettingsView: View {
                     Section(header: Text("Chế Độ Giọng Nói (Voice Mode)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
                     
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Bộ nhận diện giọng nói")
+                            .font(.subheadline)
+                        Picker("Bộ nhận diện giọng nói", selection: $viewModel.usePersonalTrainedAI) {
+                            Text("🍎 Apple Speech").tag(false)
+                            Text("🧠 AI Tự Train").tag(true)
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        .onChange(of: viewModel.usePersonalTrainedAI) { newValue in
+                            viewModel.stopAllVoiceRecording()
+                            if newValue && viewModel.personalVoiceAI.totalSamplesCount == 0 {
+                                viewModel.usePersonalTrainedAI = false
+                                isShowingPersonalAITraining = true
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                    
+                    Button(action: {
+                        viewModel.stopAllVoiceRecording()
+                        isTrainingRecording = false
+                        isShowingPersonalAITraining = true
+                    }) {
+                        HStack {
+                            Image(systemName: "brain.head.profile")
+                                .foregroundColor(.purple)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Train AI Giọng Nói Cá Nhân (14 Lá)")
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.primary)
+                                Text(
+                                    viewModel.personalVoiceAI.totalSamplesCount > 0
+                                    ? "Đã học \(viewModel.personalVoiceAI.trainedLabelsCount)/14 lá • \(viewModel.personalVoiceAI.totalSamplesCount) mẫu giọng riêng"
+                                    : "Chưa thu mẫu — Thu 4–5 lần/lá, offline 0ms, không bao giờ ghép số"
+                                )
+                                .font(.caption)
+                                .foregroundColor(viewModel.personalVoiceAI.trainedLabelsCount >= 13 ? .green : .secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    
                     HStack {
                         Text("Thiết bị thu âm")
                         Spacer()
@@ -108,9 +154,39 @@ public struct SettingsView: View {
                             .foregroundColor(.blue)
                     }
                     
-                    Text("Khi bật, toàn bộ bàn phím chọn lá bài sẽ được ẩn đi. Ứng dụng sử dụng Apple Speech tối ưu kèm khóa ngữ cảnh sau lá 10 để chống ghép chữ.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    // Mẹo đọc chống Apple ghép số
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Mẹo đọc chống Apple ghép số & nhảy đúp", systemImage: "lightbulb.fill")
+                            .font(.caption.bold())
+                            .foregroundColor(.orange)
+                        
+                        Text("Apple Speech chỉ ghép số (vd: 1-5 ➔ 15, 7-10 ➔ 70) khi đọc toàn số. Hãy thay bằng từ bài sẵn có:")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                        
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("• Lá A: đọc \"Xì\" hoặc \"Át\" (tránh đọc \"Một\")")
+                            Text("• Lá 2: đọc \"Heo\" (tránh đọc \"Hai\")")
+                            Text("• Lá 4: đọc \"Tư\" (tránh đọc \"Bốn\")")
+                            Text("• Lá 10: đọc \"Chục\" (tránh đọc \"Mười\")")
+                            Text("• J / Q / K / Ẩn: \"Bồi\" / \"Đầm\" / \"Già\" / \"Không\"")
+                        }
+                        .font(.caption2.bold())
+                        .foregroundColor(.primary)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.09))
+                    .cornerRadius(10)
+                    .padding(.vertical, 2)
+                    
+                    Text(
+                        viewModel.usePersonalTrainedAI
+                        ? "Đang dùng 🧠 AI Tự Train Offline: phân loại từng âm tiết độc lập theo giọng riêng của bạn, không qua bộ ghép số Apple."
+                        : "Đang dùng 🍎 Apple Speech nguyên bản (không tự reset ngắt quãng) kèm khóa ngữ cảnh sau lá 10."
+                    )
+                    .font(.caption)
+                    .foregroundColor(.secondary)
                 }
                 
                 Section(header: Text("🎯 Nút Đóng Thứ 2 (Bảng Điểm)")) {
@@ -139,19 +215,46 @@ public struct SettingsView: View {
                     }
                 }
                 
-                Section(header: Text("🎙️ Bộ Lọc & Huấn Luyện Âm Đọc (J - Q - K)")) {
-                    Picker("Chọn lá bài", selection: $selectedRankForTraining) {
-                        Text("J (Bồi / 11)").tag(Rank.jack)
-                        Text("Q (Đầm / 12)").tag(Rank.queen)
-                        Text("K (Già / 13)").tag(Rank.king)
+                Section(header: Text("🎙️ Học Từ Khóa Riêng Cho Apple Speech (14 Lá)")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Chọn lá bài cần thêm từ khóa (\(selectedLabelForTraining.displaySymbol) — gợi ý: \(selectedLabelForTraining.antiITNTip)):")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(PersonalVoiceCardLabel.allCases) { label in
+                                    let isSelected = (selectedLabelForTraining == label)
+                                    let kwCount = customKeywordCount(for: label)
+                                    Button(action: {
+                                        selectedLabelForTraining = label
+                                    }) {
+                                        VStack(spacing: 1) {
+                                            Text(label.displaySymbol)
+                                                .font(.subheadline.bold())
+                                                .foregroundColor(isSelected ? .white : .primary)
+                                            if kwCount > 0 {
+                                                Text("+\(kwCount)")
+                                                    .font(.system(size: 9, weight: .bold))
+                                                    .foregroundColor(isSelected ? .white.opacity(0.9) : .blue)
+                                            }
+                                        }
+                                        .frame(minWidth: 38, minHeight: 34)
+                                        .padding(.horizontal, 6)
+                                        .background(isSelected ? Color.blue : Color.secondary.opacity(0.14))
+                                        .cornerRadius(8)
+                                    }
+                                    .buttonStyle(PlainButtonStyle())
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
                     }
-                    .pickerStyle(SegmentedPickerStyle())
-                    .padding(.vertical, 2)
                     
                     // Danh sách từ khóa đã học
                     if !currentLearnedKeywords.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("Từ khóa riêng của bạn cho \(selectedRankForTraining.displaySymbol):")
+                            Text("Từ khóa riêng của bạn cho \(selectedLabelForTraining.displaySymbol):")
                                 .font(.caption)
                                 .foregroundColor(.secondary)
                             
@@ -162,8 +265,7 @@ public struct SettingsView: View {
                                             Text(word)
                                                 .font(.subheadline.bold())
                                             Button(action: {
-                                                VietnameseCardVoiceParser.removeCustomKeyword(word, for: selectedRankForTraining)
-                                                customKeywordsVersion += 1
+                                                removeLearnedWord(word, for: selectedLabelForTraining)
                                             }) {
                                                 Image(systemName: "xmark.circle.fill")
                                                     .foregroundColor(.secondary)
@@ -180,7 +282,7 @@ public struct SettingsView: View {
                         }
                         .padding(.vertical, 2)
                     } else {
-                        Text("Chưa có từ khóa riêng nào cho \(selectedRankForTraining.displaySymbol). Hãy thu âm phát âm của bạn hoặc gõ từ bên dưới.")
+                        Text("Chưa có từ khóa riêng nào cho \(selectedLabelForTraining.displaySymbol). Hãy thu âm phát âm của bạn hoặc gõ từ bên dưới (vd: từ địa phương hoặc từ Apple hay nghe nhầm).")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -231,7 +333,7 @@ public struct SettingsView: View {
                         // Hiển thị từng chữ/từ riêng biệt để người dùng chạm 1 cái là thêm ngay
                         if !recordedTokens.isEmpty {
                             VStack(alignment: .leading, spacing: 6) {
-                                Text("Chạm vào từ để thêm vào \(selectedRankForTraining.displaySymbol):")
+                                Text("Chạm vào từ để thêm vào \(selectedLabelForTraining.displaySymbol):")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                 
@@ -263,7 +365,7 @@ public struct SettingsView: View {
                         
                         // Hoặc gõ chữ trực tiếp
                         HStack {
-                            TextField("Hoặc gõ từ (vd: zi, dây, kiu...)", text: $manualCustomKeyword)
+                            TextField("Hoặc gõ từ riêng cho \(selectedLabelForTraining.displaySymbol)...", text: $manualCustomKeyword)
                                 .textFieldStyle(RoundedBorderTextFieldStyle())
                             
                             if !manualCustomKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -376,7 +478,7 @@ public struct SettingsView: View {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
                         if isTrainingRecording {
-                            viewModel.voiceService.stopRecording(callEndAudio: false)
+                            viewModel.stopAllVoiceRecording()
                             isTrainingRecording = false
                         }
                         presentationMode.wrappedValue.dismiss()
@@ -388,7 +490,7 @@ public struct SettingsView: View {
             }
             .onDisappear {
                 if isTrainingRecording {
-                    viewModel.voiceService.stopRecording(callEndAudio: false)
+                    viewModel.stopAllVoiceRecording()
                     isTrainingRecording = false
                 }
             }
@@ -399,19 +501,43 @@ public struct SettingsView: View {
                 FloatingCloseButtonConfigView(viewModel: viewModel)
             }
         }
+        .sheet(isPresented: $isShowingPersonalAITraining) {
+            PersonalVoiceTrainingView(viewModel: viewModel)
+        }
 
+    }
+    
+    private func customKeywordCount(for label: PersonalVoiceCardLabel) -> Int {
+        _ = customKeywordsVersion
+        if let rank = label.rank {
+            return VietnameseCardVoiceParser.getCustomKeywords(for: rank).count
+        }
+        return VietnameseCardVoiceParser.getCustomHiddenKeywords().count
     }
     
     private var currentLearnedKeywords: [String] {
         _ = customKeywordsVersion
-        return VietnameseCardVoiceParser.getCustomKeywords(for: selectedRankForTraining)
+        if let rank = selectedLabelForTraining.rank {
+            return VietnameseCardVoiceParser.getCustomKeywords(for: rank)
+        }
+        return VietnameseCardVoiceParser.getCustomHiddenKeywords()
+    }
+    
+    private func removeLearnedWord(_ word: String, for label: PersonalVoiceCardLabel) {
+        if let rank = label.rank {
+            VietnameseCardVoiceParser.removeCustomKeyword(word, for: rank)
+        } else {
+            VietnameseCardVoiceParser.removeCustomHiddenKeyword(word)
+        }
+        customKeywordsVersion += 1
     }
     
     private func toggleTrainingRecording() {
         if isTrainingRecording {
-            viewModel.voiceService.stopRecording(callEndAudio: false)
+            viewModel.stopAllVoiceRecording()
             isTrainingRecording = false
         } else {
+            viewModel.stopAllVoiceRecording()
             trainedSpokenText = ""
             recordedTokens.removeAll()
             viewModel.voiceService.startRecording(
@@ -439,7 +565,11 @@ public struct SettingsView: View {
     private func saveTrainedWord(_ rawWord: String) {
         let clean = rawWord.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !clean.isEmpty else { return }
-        VietnameseCardVoiceParser.addCustomKeyword(clean, for: selectedRankForTraining)
+        if let rank = selectedLabelForTraining.rank {
+            VietnameseCardVoiceParser.addCustomKeyword(clean, for: rank)
+        } else {
+            VietnameseCardVoiceParser.addCustomHiddenKeyword(clean)
+        }
         recordedTokens.removeAll { $0 == clean }
         customKeywordsVersion += 1
     }

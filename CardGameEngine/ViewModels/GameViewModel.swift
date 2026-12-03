@@ -61,7 +61,23 @@ public class GameViewModel: ObservableObject {
     
     // Voice Recognition - Realtime Confirmed Cards Snapshot
     @Published public var voiceService = SpeechRecognitionService()
+    @Published public var personalVoiceAI = PersonalVoiceAIService()
     @Published public var voiceBannerText: String? = nil
+    
+    // Công tắc chọn chế độ nhận diện: Apple Speech (mặc định) vs AI Tự Train (Cá nhân 0% ghép số)
+    @Published public var usePersonalTrainedAI: Bool {
+        didSet {
+            UserDefaults.standard.set(usePersonalTrainedAI, forKey: "use_personal_trained_ai")
+            if oldValue != usePersonalTrainedAI && isAnyVoiceRecording {
+                stopAllVoiceRecording()
+                voiceBannerText = usePersonalTrainedAI ? "🧠 Đã chuyển sang AI Tự Train — chạm mic để nghe" : "🍎 Đã chuyển sang Apple Speech — chạm mic để nghe"
+            }
+        }
+    }
+    
+    public var isAnyVoiceRecording: Bool {
+        return voiceService.isRecording || personalVoiceAI.isRecording
+    }
     private struct SegmentMirrorSlot {
         let rank: Rank
         let isHidden: Bool
@@ -188,6 +204,8 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         let savedVoice = UserDefaults.standard.bool(forKey: "isVoiceMode")
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
+        let savedPersonalAI = UserDefaults.standard.bool(forKey: "use_personal_trained_ai")
+        self.usePersonalTrainedAI = savedPersonalAI && (personalVoiceAI.totalSamplesCount > 0)
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
         } else {
@@ -219,8 +237,8 @@ public class GameViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                if self.voiceService.isRecording {
-                    self.voiceService.stopRecording(callEndAudio: false)
+                if self.isAnyVoiceRecording {
+                    self.stopAllVoiceRecording()
                 }
                 if self.isVoiceMode {
                     self.isVoiceMode = false
@@ -240,6 +258,21 @@ public class GameViewModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        personalVoiceAI.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+    }
+    
+    public func stopAllVoiceRecording() {
+        if personalVoiceAI.isRecording {
+            personalVoiceAI.stopRecording()
+        }
+        if voiceService.isRecording {
+            voiceService.stopRecording(callEndAudio: false)
+        }
     }
     
     private func setupInitialPlayers() {
@@ -261,9 +294,9 @@ public class GameViewModel: ObservableObject {
     
     public func resetTable(isFromRemote: Bool = false) {
         LicenseService.shared.checkLicenseOffline()
-        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording)
-        if voiceService.isRecording {
-            voiceService.stopRecording(callEndAudio: false)
+        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || isAnyVoiceRecording)
+        if isAnyVoiceRecording {
+            stopAllVoiceRecording()
             voiceBannerText = nil
         }
         for i in 0..<players.count {
@@ -304,9 +337,9 @@ public class GameViewModel: ObservableObject {
     
     public func startNewRound() {
         LicenseService.shared.checkLicenseOffline()
-        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording)
-        if voiceService.isRecording {
-            voiceService.stopRecording(callEndAudio: false)
+        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || isAnyVoiceRecording)
+        if isAnyVoiceRecording {
+            stopAllVoiceRecording()
             voiceBannerText = nil
         }
         for i in 0..<players.count {
@@ -349,7 +382,7 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         guard LicenseService.shared.isVoiceUnlocked else {
             self.isVoiceMode = false
-            self.voiceService.stopRecording(callEndAudio: false)
+            self.stopAllVoiceRecording()
             self.voiceBannerText = nil
             self.showVoiceLicenseModal = true
             return
@@ -369,29 +402,7 @@ public class GameViewModel: ObservableObject {
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
 
-        voiceService.requestAuthorization { [weak self] authorized in
-            guard let self = self, authorized else { return }
-            self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
-            self.voiceService.startRecording(
-                onResult: { [weak self] spokenText, segmentID in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.processSpokenVoice(spokenText, segmentID: segmentID)
-                    }
-                },
-                onError: { [weak self] errorMsg in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceBannerText = errorMsg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                            if self?.voiceService.isRecording == false {
-                                self?.voiceBannerText = nil
-                            }
-                        }
-                    }
-                }
-            )
-        }
+        startActiveVoiceEngine(errorDuration: 3.0)
     }
     
     // Check if a card is currently assigned
@@ -772,11 +783,11 @@ public class GameViewModel: ObservableObject {
 
     // MARK: - Voice Recognition Handling
     public func toggleVoiceRecognition() {
-        if voiceService.isRecording {
-            voiceService.stopRecording(callEndAudio: false)
+        if isAnyVoiceRecording {
+            stopAllVoiceRecording()
             voiceBannerText = "⏹️ Đã dừng ghi âm"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                if self?.voiceService.isRecording == false {
+                if self?.isAnyVoiceRecording == false {
                     self?.voiceBannerText = nil
                 }
             }
@@ -804,14 +815,66 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startVoiceRecordingNow() {
+        currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
+        currentVoiceSegmentID = 0
+        lastProcessedTokenIndex = -1
+        lastProcessedVoiceText = ""
+        startActiveVoiceEngine(errorDuration: 4.0)
+    }
+
+    private func startActiveVoiceEngine(errorDuration: Double) {
+        if usePersonalTrainedAI {
+            if personalVoiceAI.totalSamplesCount == 0 {
+                self.voiceBannerText = "⚠️ Chưa có mẫu giọng AI Tự Train — vào Cài đặt để train trước."
+                return
+            }
+            personalVoiceAI.requestMicrophonePermission { [weak self] granted in
+                guard let self = self else { return }
+                guard granted else {
+                    self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
+                    return
+                }
+                self.voiceBannerText = "🧠 AI Tự Train [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+                self.personalVoiceAI.startLiveRecognition(
+                    onCardRecognized: { [weak self] label, confidence, distance in
+                        DispatchQueue.main.async {
+                            self?.handlePersonalAIRecognizedCard(label: label, confidence: confidence, distance: distance)
+                        }
+                    },
+                    onRejectedNoise: { [weak self] distance, peakRms in
+                        let note = String(format: "🛡️ [AI Tự Train bỏ qua tạp âm] d=%.2f rms=%.4f", distance, peakRms)
+                        self?.voiceService.appendActionLog(note)
+                    },
+                    onStatusChange: { [weak self] recording, level, status, color, devName in
+                        self?.voiceService.syncExternalStatus(
+                            isRecording: recording,
+                            audioLevel: level,
+                            clarityStatus: status,
+                            clarityColor: color,
+                            inputDeviceName: devName
+                        )
+                    },
+                    onError: { [weak self] errorMsg in
+                        DispatchQueue.main.async {
+                            guard let self = self else { return }
+                            self.voiceBannerText = errorMsg
+                            DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
+                                if self?.isAnyVoiceRecording == false {
+                                    self?.voiceBannerText = nil
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+            return
+        }
+
+        // Mặc định: Apple Speech thuần sạch
         voiceService.requestAuthorization { [weak self] authorized in
             guard let self = self else { return }
             if authorized {
-                self.currentSegmentConfirmedCards.removeAll()
-                self.currentSegmentMirrorCards.removeAll()
-                self.currentVoiceSegmentID = 0
-                self.lastProcessedTokenIndex = -1
-                self.lastProcessedVoiceText = ""
                 self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
                 self.voiceService.startRecording(
                     onResult: { [weak self] spokenText, segmentID in
@@ -824,8 +887,8 @@ public class GameViewModel: ObservableObject {
                         DispatchQueue.main.async {
                             guard let self = self else { return }
                             self.voiceBannerText = errorMsg
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                                if self?.voiceService.isRecording == false {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
+                                if self?.isAnyVoiceRecording == false {
                                     self?.voiceBannerText = nil
                                 }
                             }
@@ -834,6 +897,35 @@ public class GameViewModel: ObservableObject {
                 )
             } else {
                 self.voiceBannerText = "Chưa cấp quyền microphone/nhận diện giọng nói."
+            }
+        }
+    }
+
+    private func handlePersonalAIRecognizedCard(label: PersonalVoiceCardLabel, confidence: Int, distance: Float) {
+        if isReadyToCalculate {
+            if isAnyVoiceRecording {
+                stopAllVoiceRecording()
+                self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    if self?.isAnyVoiceRecording == false {
+                        self?.voiceBannerText = nil
+                    }
+                }
+            }
+            return
+        }
+        let tag = String(format: "🧠 AI Tự Train (%d%%, d=%.2f)", confidence, distance)
+        voiceService.appendExternalPacketLog(engineTag: tag, text: label.displaySymbol, segmentID: 0)
+        let card = ParsedVoiceCard(rank: label.rank ?? .two, isHidden: label.isHidden)
+        executePlaceVoiceCard(card)
+        
+        if isReadyToCalculate && isAnyVoiceRecording {
+            stopAllVoiceRecording()
+            self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
+                }
             }
         }
     }
@@ -1060,24 +1152,16 @@ public class GameViewModel: ObservableObject {
             }
 
             if isReadyToCalculate {
-                voiceService.cancelCleanRefreshAfterBatch()
                 break
             }
         }
         
         guard placedAnyCard else { return }
 
-        // 1) Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
-        //    để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
-        // 2) Khi 1 câu Apple đã tích đủ >= 4 lá: tự làm mới phiên sạch khi micro hạ giọng thật >= 0.22s
-        //    để hạn chế ngắt phiên giữa chừng (giảm độ trễ khởi động lại) mà câu vẫn không kéo quá dài!
+        // Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
+        // để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
         if placedTenAsLastCard && !isReadyToCalculate && voiceService.isRecording {
-            voiceService.cancelCleanRefreshAfterBatch()
             voiceService.startFreshPhraseAfterTen()
-        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= 4 {
-            voiceService.armCleanRefreshAfterBatch()
-        } else {
-            voiceService.cancelCleanRefreshAfterBatch()
         }
     }
 
