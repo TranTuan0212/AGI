@@ -205,7 +205,7 @@ public class GameViewModel: ObservableObject {
         let savedVoice = UserDefaults.standard.bool(forKey: "isVoiceMode")
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
         let savedPersonalAI = UserDefaults.standard.bool(forKey: "use_personal_trained_ai")
-        self.usePersonalTrainedAI = savedPersonalAI && (personalVoiceAI.totalSamplesCount > 0)
+        self.usePersonalTrainedAI = false
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
         } else {
@@ -221,6 +221,9 @@ public class GameViewModel: ObservableObject {
             self.isLiveSyncEnabled = UserDefaults.standard.bool(forKey: "isLiveSyncEnabled")
         } else {
             self.isLiveSyncEnabled = true // Mặc định BẬT để sẵn sàng đồng bộ sang Web
+        }
+        if savedPersonalAI && self.personalVoiceAI.totalSamplesCount > 0 {
+            self.usePersonalTrainedAI = true
         }
         setupInitialPlayers()
         setupVoiceServiceObservation()
