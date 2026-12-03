@@ -44,7 +44,7 @@ public struct VietnameseCardVoiceParser {
         "bốn": .four, "bon": .four, "bố": .four, "tư": .four, "tu": .four, "bóng": .four, "bón": .four, "4": .four,
         
         // 5
-        "năm": .five, "nam": .five, "nắm": .five, "lăm": .five, "lam": .five, "ngăm": .five, "ngũ": .five, "ngu": .five, "5": .five,
+        "năm": .five, "nam": .five, "nắm": .five, "nằm": .five, "lăm": .five, "lam": .five, "ngăm": .five, "ngũ": .five, "ngu": .five, "5": .five,
         
         // 6
         "sáu": .six, "sau": .six, "sấu": .six, "xấu": .six, "xáu": .six, "cháu": .six, "lục": .six, "luc": .six, "6": .six,
