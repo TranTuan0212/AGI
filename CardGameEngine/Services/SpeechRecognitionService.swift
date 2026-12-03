@@ -102,7 +102,9 @@ public class SpeechRecognitionService: ObservableObject {
     private var recentAudioRing: [AudioFrameRecord] = []
     private var recentAudioRingDuration: Double = 0.0
     private let maxRingDurationSec: Double = 0.45
-    private var pendingBreakAfterTen: Bool = false
+    private var postCardSilenceArmed: Bool = false
+    private var postCardSilenceStartTime: CFTimeInterval = 0
+    private let postCardSilenceThresholdSec: Double = 0.38
     private var lastSpeechAudioTime: CFTimeInterval = 0
     
     // Tap installation state to prevent calling removeTap when no tap exists
@@ -177,16 +179,19 @@ public class SpeechRecognitionService: ObservableObject {
         request.contextualStrings = Self.getContextualStrings()
     }
     
-    /// Đánh dấu chờ khoảng lặng thật (>= 0.16s) sau khi vừa chốt lá 10 để tách ngữ cảnh an toàn (không cắt giữa lúc đang nói!)
-    public func armSilenceBreakAfterTen() {
+    /// Đánh dấu bắt đầu đếm khoảng lặng THẬT (>= 0.38s tính TỪ SAU lúc chốt lá bài) để tự làm sạch câu Apple Speech.
+    /// Mọi âm thanh > 0.015 sẽ reset bộ đếm về 0 nên tuyệt đối không cắt ngang lúc đang đọc liền hơi!
+    public func armPostCardSilenceClean() {
+        let now = CACurrentMediaTime()
         lock.lock()
-        pendingBreakAfterTen = true
+        postCardSilenceArmed = true
+        postCardSilenceStartTime = now
         lock.unlock()
     }
     
-    public func cancelSilenceBreakAfterTen() {
+    public func cancelPostCardSilenceClean() {
         lock.lock()
-        pendingBreakAfterTen = false
+        postCardSilenceArmed = false
         lock.unlock()
     }
     
@@ -350,7 +355,7 @@ public class SpeechRecognitionService: ObservableObject {
         lock.lock()
         isAcceptingAudio = false
         isSwitchingRequest = false
-        pendingBreakAfterTen = false
+        postCardSilenceArmed = false
         stagingBuffers.removeAll()
         recentAudioRing.removeAll()
         recentAudioRingDuration = 0.0
@@ -489,7 +494,7 @@ public class SpeechRecognitionService: ObservableObject {
                         // Task aborted or fatal failure
                         self.lock.lock()
                         self.isAcceptingAudio = false
-                        self.pendingBreakAfterTen = false
+                        self.postCardSilenceArmed = false
                         self.activeRequest = nil
                         self.lock.unlock()
                         
@@ -569,9 +574,13 @@ public class SpeechRecognitionService: ObservableObject {
                 
                 let frameDuration = Double(buffer.frameLength) / max(1.0, buffer.format.sampleRate)
                 
+                var shouldTriggerPostCardSilenceClean = false
                 self.lock.lock()
                 if currentRms > 0.015 {
                     self.lastSpeechAudioTime = now
+                    if self.postCardSilenceArmed {
+                        self.postCardSilenceStartTime = now
+                    }
                 }
                 
                 if self.isAcceptingAudio {
@@ -593,9 +602,22 @@ public class SpeechRecognitionService: ObservableObject {
                         _ = ObjcTryCatch({
                             request.append(buffer)
                         }, nil)
+                        
+                        // Tự làm sạch ngữ cảnh Apple sau khi đã chốt >= 2 lá VÀ micro im lặng THẬT >= 0.38s
+                        // tính từ SAU lúc chốt lá (và không có bất kỳ tiếng nói nào trong 0.38s gần nhất)
+                        if self.postCardSilenceArmed &&
+                           (now - self.postCardSilenceStartTime) >= self.postCardSilenceThresholdSec &&
+                           (now - self.lastSpeechAudioTime) >= self.postCardSilenceThresholdSec {
+                            self.postCardSilenceArmed = false
+                            shouldTriggerPostCardSilenceClean = true
+                        }
                     }
                 }
                 self.lock.unlock()
+                
+                if shouldTriggerPostCardSilenceClean {
+                    self.startCleanPhraseOnSilence()
+                }
             }
             self.isTapInstalled = true
             
@@ -605,7 +627,8 @@ public class SpeechRecognitionService: ObservableObject {
             // Enable buffer acceptance only after engine successfully starts
             self.lock.lock()
             self.isAcceptingAudio = true
-            self.pendingBreakAfterTen = false
+            self.postCardSilenceArmed = false
+            self.postCardSilenceStartTime = 0
             self.recentAudioRing.removeAll()
             self.recentAudioRingDuration = 0.0
             self.lastSpeechAudioTime = CACurrentMediaTime()
@@ -634,6 +657,9 @@ public class SpeechRecognitionService: ObservableObject {
         // Step 1: Cleanly finish old request & cancel old task
         self.lock.lock()
         self.activeRequest = nil
+        self.postCardSilenceArmed = false
+        self.recentAudioRing.removeAll(keepingCapacity: true)
+        self.recentAudioRingDuration = 0.0
         self.lock.unlock()
         self.recognitionRequest?.endAudio()
         self.recognitionTask = nil
@@ -770,6 +796,32 @@ public class SpeechRecognitionService: ObservableObject {
     /// Xóa sạch chữ "10" khỏi bộ nhớ Apple để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ mới độc lập,
     /// ngăn tuyệt đối việc gộp thành "14"/"11"/"57"/"77", đồng thời không làm nuốt chữ tiếp theo khi đọc liền hơi.
     public func startFreshPhraseAfterTen() {
+        switchToFreshRecognitionTask(
+            useValleyReplay: true,
+            logTagPrefix: "Khóa sau 10",
+            cooldownSec: 0.20,
+            requireSilenceSec: 0.0
+        )
+    }
+
+    /// Tự làm sạch ngữ cảnh Apple Speech khi micro đã im lặng THẬT >= 0.38s sau khi chốt >= 2 lá bài:
+    /// Không phát lại âm thanh quá khứ (replay=0ms) nhưng vẫn giữ stagingBuffers 0ms phòng trường hợp người dùng
+    /// vừa bắt đầu cất tiếng đúng khoảnh khắc ~1ms chuyển request. Nếu phát hiện vừa có tiếng nói trong lúc dispatch -> hủy sạch.
+    private func startCleanPhraseOnSilence() {
+        switchToFreshRecognitionTask(
+            useValleyReplay: false,
+            logTagPrefix: "Làm sạch câu",
+            cooldownSec: 0.45,
+            requireSilenceSec: 0.30
+        )
+    }
+
+    private func switchToFreshRecognitionTask(
+        useValleyReplay: Bool,
+        logTagPrefix: String,
+        cooldownSec: Double,
+        requireSilenceSec: Double
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self,
                   self.isRecording,
@@ -778,7 +830,31 @@ public class SpeechRecognitionService: ObservableObject {
                   speechRecognizer.isAvailable else { return }
 
             let now = CACurrentMediaTime()
-            guard now - self.lastPhraseBreakTime >= 0.25 else { return }
+            guard now - self.lastPhraseBreakTime >= cooldownSec else { return }
+
+            // Đưa audio tap sang staging buffer và trích xuất đoạn từ mới sau đáy thung lũng (nếu có)
+            self.lock.lock()
+            if requireSilenceSec > 0 && (now - self.lastSpeechAudioTime) < requireSilenceSec {
+                // Người dùng vừa cất tiếng lại trong lúc chuyển luồng -> hủy làm sạch để không cắt chữ mới!
+                self.lock.unlock()
+                return
+            }
+            self.postCardSilenceArmed = false
+            let replayBuffers: [AVAudioPCMBuffer]
+            let replayMs: Int
+            if useValleyReplay {
+                (replayBuffers, replayMs) = self.selectPostValleyReplayBuffersLocked(now: now)
+            } else {
+                (replayBuffers, replayMs) = ([], 0)
+            }
+            self.recentAudioRing.removeAll(keepingCapacity: true)
+            self.recentAudioRingDuration = 0.0
+            let oldRequest = self.activeRequest
+            self.activeRequest = nil
+            self.isSwitchingRequest = true
+            self.stagingBuffers.removeAll()
+            self.lock.unlock()
+
             self.lastPhraseBreakTime = now
 
             let activeSessionID = self.sessionID
@@ -787,17 +863,6 @@ public class SpeechRecognitionService: ObservableObject {
             self.segmentID += 1
             let currentSegmentID = self.segmentID
             self.lastSpokenText = ""
-
-            // Đưa audio tap sang staging buffer và trích xuất đoạn từ mới sau đáy thung lũng (nếu đang đọc liền hơi)
-            self.lock.lock()
-            let (replayBuffers, replayMs) = self.selectPostValleyReplayBuffersLocked(now: now)
-            self.recentAudioRing.removeAll(keepingCapacity: true)
-            self.recentAudioRingDuration = 0.0
-            let oldRequest = self.activeRequest
-            self.activeRequest = nil
-            self.isSwitchingRequest = true
-            self.stagingBuffers.removeAll()
-            self.lock.unlock()
 
             let oldTask = self.recognitionTask
 
@@ -812,7 +877,7 @@ public class SpeechRecognitionService: ObservableObject {
             let newRequest = SFSpeechAudioBufferRecognitionRequest()
             self.configureRecognitionRequest(newRequest)
 
-            let tagLabel = " [Khóa sau 10 | replay=\(replayMs)ms]"
+            let tagLabel = useValleyReplay ? " [\(logTagPrefix) | replay=\(replayMs)ms]" : " [\(logTagPrefix)]"
             var createdTask: SFSpeechRecognitionTask? = nil
             _ = ObjcTryCatch({
                 createdTask = speechRecognizer.recognitionTask(with: newRequest) { [weak self] result, error in
@@ -856,16 +921,18 @@ public class SpeechRecognitionService: ObservableObject {
             let buffered = self.stagingBuffers
             self.stagingBuffers.removeAll()
             self.isSwitchingRequest = false
-            self.activeRequest = newRequest
-            for buf in replayBuffers {
-                _ = ObjcTryCatch({
-                    newRequest.append(buf)
-                }, nil)
-            }
-            for buf in buffered {
-                _ = ObjcTryCatch({
-                    newRequest.append(buf)
-                }, nil)
+            if self.isAcceptingAudio {
+                self.activeRequest = newRequest
+                for buf in replayBuffers {
+                    _ = ObjcTryCatch({
+                        newRequest.append(buf)
+                    }, nil)
+                }
+                for buf in buffered {
+                    _ = ObjcTryCatch({
+                        newRequest.append(buf)
+                    }, nil)
+                }
             }
             self.lock.unlock()
         }
@@ -885,7 +952,7 @@ public class SpeechRecognitionService: ObservableObject {
         lock.lock()
         isAcceptingAudio = false
         isSwitchingRequest = false
-        pendingBreakAfterTen = false
+        postCardSilenceArmed = false
         stagingBuffers.removeAll()
         recentAudioRing.removeAll()
         recentAudioRingDuration = 0.0

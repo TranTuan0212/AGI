@@ -64,14 +64,18 @@ public class GameViewModel: ObservableObject {
     @Published public var voiceBannerText: String? = nil
     public private(set) var confirmedVoiceCards: [Card] = []
     public private(set) var currentSegmentConfirmedCards: [Card] = []
-    private var pendingTenCard: ParsedVoiceCard? = nil
-    private var pendingTenWorkItem: DispatchWorkItem? = nil
+    private var pendingGhostEchoCards: [ParsedVoiceCard] = []
+    private var pendingGhostEchoWorkItem: DispatchWorkItem? = nil
+    private var pendingGhostEchoDeadline: CFAbsoluteTime = 0
     private var processedVoiceCardsCount: Int = 0
     private var currentVoiceSegmentID: Int = 0
     private var lastVoiceCardPlacedTime: CFAbsoluteTime = 0
     private var lastPlacedVoiceRank: Rank? = nil
     private var lastPlacedVoiceWasHidden: Bool = false
     private var lastProcessedTokenIndex: Int = -1
+    private var lastConfirmedTokenIndex: Int = -1
+    private var lastBlockedDupRank: Rank? = nil
+    private var lastBlockedDupIsHidden: Bool = false
     private var lastProcessedVoiceText: String = ""
     
     // Rank-Only Mode (A->K) for 3 Cây & 2 Lá
@@ -272,18 +276,7 @@ public class GameViewModel: ObservableObject {
         showdownSummary = ""
         confrontationMatrix.removeAll()
         actionHistory.removeAll()
-        confirmedVoiceCards.removeAll()
-        currentSegmentConfirmedCards.removeAll()
-        pendingTenWorkItem?.cancel()
-        pendingTenWorkItem = nil
-        pendingTenCard = nil
-        processedVoiceCardsCount = 0
-        currentVoiceSegmentID = 0
-        lastVoiceCardPlacedTime = 0
-        lastPlacedVoiceRank = nil
-        lastPlacedVoiceWasHidden = false
-        lastProcessedTokenIndex = -1
-        lastProcessedVoiceText = ""
+        resetVoiceTrackingState()
         
         if shouldAutoRecord {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
@@ -314,18 +307,7 @@ public class GameViewModel: ObservableObject {
         confrontationMatrix.removeAll()
         roundRobinPointer = 0
         selectedPlayerIndex = 0
-        confirmedVoiceCards.removeAll()
-        currentSegmentConfirmedCards.removeAll()
-        pendingTenWorkItem?.cancel()
-        pendingTenWorkItem = nil
-        pendingTenCard = nil
-        processedVoiceCardsCount = 0
-        currentVoiceSegmentID = 0
-        lastVoiceCardPlacedTime = 0
-        lastPlacedVoiceRank = nil
-        lastPlacedVoiceWasHidden = false
-        lastProcessedTokenIndex = -1
-        lastProcessedVoiceText = ""
+        resetVoiceTrackingState()
         
         if shouldAutoRecord {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
@@ -347,18 +329,7 @@ public class GameViewModel: ObservableObject {
             return
         }
 
-        confirmedVoiceCards.removeAll()
-        currentSegmentConfirmedCards.removeAll()
-        pendingTenWorkItem?.cancel()
-        pendingTenWorkItem = nil
-        pendingTenCard = nil
-        processedVoiceCardsCount = 0
-        currentVoiceSegmentID = 0
-        lastVoiceCardPlacedTime = 0
-        lastPlacedVoiceRank = nil
-        lastPlacedVoiceWasHidden = false
-        lastProcessedTokenIndex = -1
-        lastProcessedVoiceText = ""
+        resetVoiceTrackingState()
 
         voiceService.requestAuthorization { [weak self] authorized in
             guard let self = self, authorized else { return }
@@ -764,6 +735,7 @@ public class GameViewModel: ObservableObject {
     // MARK: - Voice Recognition Handling
     public func toggleVoiceRecognition() {
         if voiceService.isRecording {
+            cancelPendingGhostEcho()
             voiceService.stopRecording(callEndAudio: false)
             voiceBannerText = "⏹️ Đã dừng ghi âm"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
@@ -798,6 +770,14 @@ public class GameViewModel: ObservableObject {
         voiceService.requestAuthorization { [weak self] authorized in
             guard let self = self else { return }
             if authorized {
+                self.cancelPendingGhostEcho()
+                self.currentSegmentConfirmedCards.removeAll()
+                self.currentVoiceSegmentID = 0
+                self.lastProcessedTokenIndex = -1
+                self.lastConfirmedTokenIndex = -1
+                self.lastBlockedDupRank = nil
+                self.lastBlockedDupIsHidden = false
+                self.lastProcessedVoiceText = ""
                 self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
                 self.voiceService.startRecording(
                     onResult: { [weak self] spokenText, segmentID in
@@ -824,14 +804,34 @@ public class GameViewModel: ObservableObject {
         }
     }
     
+    private func resetVoiceTrackingState() {
+        confirmedVoiceCards.removeAll()
+        currentSegmentConfirmedCards.removeAll()
+        cancelPendingGhostEcho()
+        processedVoiceCardsCount = 0
+        currentVoiceSegmentID = 0
+        lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
+        lastProcessedTokenIndex = -1
+        lastConfirmedTokenIndex = -1
+        lastBlockedDupRank = nil
+        lastBlockedDupIsHidden = false
+        lastProcessedVoiceText = ""
+    }
+
+    private func cancelPendingGhostEcho() {
+        pendingGhostEchoWorkItem?.cancel()
+        pendingGhostEchoWorkItem = nil
+        pendingGhostEchoCards.removeAll()
+        pendingGhostEchoDeadline = 0
+    }
+
     public func flushPendingVoiceCards() {
-        if let workItem = pendingTenWorkItem {
-            workItem.cancel()
-            pendingTenWorkItem = nil
-        }
-        if let pending = pendingTenCard {
-            executePlaceVoiceCard(pending)
-            pendingTenCard = nil
+        let pending = pendingGhostEchoCards
+        cancelPendingGhostEcho()
+        if !pending.isEmpty && !isReadyToCalculate {
+            commitVoiceCards(pending, allowPostCardPhraseActions: false)
         }
     }
 
@@ -841,6 +841,9 @@ public class GameViewModel: ObservableObject {
             currentVoiceSegmentID = segmentID
             currentSegmentConfirmedCards.removeAll()
             lastProcessedTokenIndex = -1
+            lastConfirmedTokenIndex = -1
+            lastBlockedDupRank = nil
+            lastBlockedDupIsHidden = false
             lastProcessedVoiceText = ""
         }
         
@@ -854,6 +857,7 @@ public class GameViewModel: ObservableObject {
         }
         
         if isReadyToCalculate {
+            cancelPendingGhostEcho()
             if voiceService.isRecording {
                 voiceService.stopRecording(callEndAudio: false)
                 self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
@@ -866,6 +870,10 @@ public class GameViewModel: ObservableObject {
             return
         }
 
+        // Lưu deadline đang chờ (nếu có) rồi hủy hẹn giờ cũ để đánh giá lại theo gói mới nhất của Apple
+        let previousGhostDeadline = pendingGhostEchoDeadline
+        cancelPendingGhostEcho()
+
         let parsedCards = VietnameseCardVoiceParser.parse(text)
         guard !parsedCards.isEmpty else { return }
 
@@ -873,8 +881,10 @@ public class GameViewModel: ObservableObject {
         // So khớp trực tiếp chuỗi lá bài của Apple với Bản đối chiếu thời gian thực của segment hiện tại (currentSegmentConfirmedCards).
         // Mọi sửa đổi hồi tố của Apple ("nắm năm" -> "5 5", "hai" -> "2 2 2") đều bị hấp thụ/lọc sạch!
         var confirmedIdx = 0
-        var compressedTensCount = 0
+        var lastMatchedTokenIndex = -1
         var newCardsToPlace: [ParsedVoiceCard] = []
+        var hasComputedThreshold = false
+        var adjustedThreshold = lastProcessedTokenIndex
         
         var i = 0
         while i < parsedCards.count {
@@ -892,10 +902,11 @@ public class GameViewModel: ObservableObject {
                     // Apple tự gộp 3 lá [X(2..9), 10, Y] thành số ghép 2 chữ số "XY" (vd: "Năm 10 bảy" -> "57" -> ["5__tens__", "7"])
                     // Chữ số hàng chục X đại diện cho CẢ 2 lá đã chốt [X, 10] -> hấp thụ cả 2 lá để lá Y phía sau lên ngay 0ms!
                     confirmedIdx += 2
-                    compressedTensCount += 1
+                    lastMatchedTokenIndex = candidate.tokenIndex
                     i += 1
                 } else if matchesConfirmed {
                     confirmedIdx += 1
+                    lastMatchedTokenIndex = candidate.tokenIndex
                     i += 1
                 } else if confirmedIdx + 1 < currentSegmentConfirmedCards.count &&
                           !candidate.isHidden &&
@@ -905,49 +916,122 @@ public class GameViewModel: ObservableObject {
                     // Apple tự động gộp 2 số đã chốt trong quá khứ thành 1 số (ví dụ: [1, 2] -> 12/Q, [1, 1] -> 11/J, [1, 3] -> 13/K)
                     // Token này đại diện cho CẢ 2 LÁ đã chốt trong bản đối chiếu -> Hấp thụ cả 2 lá quá khứ!
                     confirmedIdx += 2
-                    lastProcessedTokenIndex = candidate.tokenIndex
+                    lastMatchedTokenIndex = candidate.tokenIndex
                     i += 1
                 } else {
                     // Apple sửa đổi từ cũ trong quá khứ -> Theo quy tắc: sau khi Apple sửa đều vô hiệu, giữ nguyên bản đối chiếu
                     confirmedIdx += 1
+                    lastMatchedTokenIndex = candidate.tokenIndex
                     i += 1
                 }
             } else {
+                if !hasComputedThreshold {
+                    hasComputedThreshold = true
+                    if !currentSegmentConfirmedCards.isEmpty && lastMatchedTokenIndex >= 0 && lastConfirmedTokenIndex >= 0 {
+                        let shift = lastMatchedTokenIndex - lastConfirmedTokenIndex
+                        adjustedThreshold = max(lastMatchedTokenIndex, lastProcessedTokenIndex + shift)
+                    } else {
+                        adjustedThreshold = lastProcessedTokenIndex
+                    }
+                }
                 // Đã đối chiếu xong toàn bộ các lá trong bản đối chiếu.
                 // Các lá còn lại ở đuôi stream là lá MỚI THẬT SỰ xuất hiện theo thời gian thực!
-                // Chỉ nhận khi tokenIndex nằm sau vùng từ vựng đã xử lý (đã hiệu chỉnh khi Apple nén [X, 10] -> X__tens__)
-                let adjustedThreshold = compressedTensCount > 0 ? (lastProcessedTokenIndex - compressedTensCount) : lastProcessedTokenIndex
-                if candidate.tokenIndex > adjustedThreshold {
+                // Nếu vị trí từng bị antiDup chặn (vd "Năm năm") vừa được Apple sửa thành lá KHÁC (vd "Năm bảy")
+                // thì cho đi qua ngay để không bị nghẹt số kế tiếp (đặc biệt số 7)!
+                let isChangedFromBlockedDup: Bool = {
+                    guard candidate.tokenIndex > lastMatchedTokenIndex,
+                          (lastBlockedDupRank != nil || lastBlockedDupIsHidden) else { return false }
+                    if lastBlockedDupIsHidden {
+                        return !candidate.isHidden
+                    }
+                    return candidate.isHidden || candidate.rank != lastBlockedDupRank
+                }()
+                if candidate.tokenIndex > adjustedThreshold || isChangedFromBlockedDup {
                     newCardsToPlace.append(candidate)
                 }
                 i += 1
             }
         }
         
-        if compressedTensCount > 0 {
-            lastProcessedTokenIndex = max(-1, lastProcessedTokenIndex - compressedTensCount)
-        }
-        
-        // Huỷ bỏ hẹn giờ cũ nếu còn
-        if pendingTenWorkItem != nil {
-            pendingTenWorkItem?.cancel()
-            pendingTenWorkItem = nil
-            pendingTenCard = nil
+        // Lớp 3: Đồng bộ lại mốc tokenIndex khi Apple thu ngắn/nén câu (tránh bị kẹt/nghẹt lá mới như số 7)
+        if !currentSegmentConfirmedCards.isEmpty && confirmedIdx == currentSegmentConfirmedCards.count && lastMatchedTokenIndex >= 0 {
+            let shift = lastConfirmedTokenIndex >= 0 ? (lastMatchedTokenIndex - lastConfirmedTokenIndex) : 0
+            lastConfirmedTokenIndex = lastMatchedTokenIndex
+            lastProcessedTokenIndex = max(lastMatchedTokenIndex, lastProcessedTokenIndex + shift)
         }
 
         guard !newCardsToPlace.isEmpty else { return }
 
+        // Lớp 1: Chống Apple nhân bản lá cuối thành cụm 2 từ tạm (vd: [5,1,5,5] + "bảy" -> "Năm một năm năm năm bảy"
+        // bật ra [5, 7] thừa 1 lá 5 rồi ~190ms sau Apple tự xóa bóng ma thành "515 năm bảy").
+        // Khi 1 gói bật ra >= 2 lá mới [X, Y, ...] mà X trùng lá vừa chốt và Y khác X (không phải "đôi/sám"):
+        // nín chờ 240ms; nếu Apple tự sửa chỉ còn [Y] thì chốt ngay [Y] (0 thừa), nếu quá 240ms không đổi -> chốt cả [X, Y].
+        let isSuspiciousGhostEcho: Bool = {
+            guard newCardsToPlace.count >= 2,
+                  let lastConfirmed = currentSegmentConfirmedCards.last else {
+                return false
+            }
+            let firstNew = newCardsToPlace[0]
+            let secondNew = newCardsToPlace[1]
+            guard !firstNew.wasMultiplied else { return false }
+            let firstMatchesLastConfirmed = (firstNew.isHidden && lastConfirmed.isHidden) ||
+                                            (!firstNew.isHidden && !lastConfirmed.isHidden && firstNew.rank == lastConfirmed.rank)
+            let secondDiffersFromFirst = (firstNew.isHidden != secondNew.isHidden) ||
+                                         (!firstNew.isHidden && !secondNew.isHidden && firstNew.rank != secondNew.rank)
+            return firstMatchesLastConfirmed && secondDiffersFromFirst
+        }()
+
+        if isSuspiciousGhostEcho {
+            // Hủy bộ đếm làm sạch câu để tránh cắt ngang trong 240ms đang chờ Apple xác minh
+            voiceService.cancelPostCardSilenceClean()
+            let now = CFAbsoluteTimeGetCurrent()
+            let delay: Double
+            if previousGhostDeadline > now {
+                delay = max(0.05, previousGhostDeadline - now)
+                pendingGhostEchoDeadline = previousGhostDeadline
+            } else {
+                delay = 0.24
+                pendingGhostEchoDeadline = now + 0.24
+            }
+            let cardsSnapshot = newCardsToPlace
+            let expectedSegmentID = currentVoiceSegmentID
+            pendingGhostEchoCards = cardsSnapshot
+            let label = cardsSnapshot.map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: ", ")
+            voiceService.appendActionLog("  ⏳ [CHỜ XÁC MINH LẶP TỪ \(Int(round(delay * 1000)))ms]: [\(label)]")
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self = self,
+                      self.currentVoiceSegmentID == expectedSegmentID,
+                      !self.isReadyToCalculate else { return }
+                let pending = self.pendingGhostEchoCards
+                self.pendingGhostEchoWorkItem = nil
+                self.pendingGhostEchoCards.removeAll()
+                self.pendingGhostEchoDeadline = 0
+                guard !pending.isEmpty else { return }
+                self.commitVoiceCards(pending, allowPostCardPhraseActions: true)
+            }
+            pendingGhostEchoWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+            return
+        }
+
+        commitVoiceCards(newCardsToPlace, allowPostCardPhraseActions: true)
+    }
+
+    private func commitVoiceCards(_ cardsToPlace: [ParsedVoiceCard], allowPostCardPhraseActions: Bool) {
         // Chia bài tức thì 0ms cho mọi lá bài — đồng thời chống nhảy đúp khi đọc nhắc lại cùng 1 số
         // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
         // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá!)
         let antiDupWindow: CFAbsoluteTime = 0.35
         var placedTenAsLastCard = false
-        for item in newCardsToPlace {
+        var placedAnyCard = false
+        for item in cardsToPlace {
             let now = CFAbsoluteTimeGetCurrent()
             let isSameAsLast = (item.isHidden && lastPlacedVoiceWasHidden) ||
                                (!item.isHidden && !lastPlacedVoiceWasHidden && item.rank == lastPlacedVoiceRank)
             if !item.wasMultiplied && isSameAsLast && (now - lastVoiceCardPlacedTime) < antiDupWindow {
                 lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
+                lastBlockedDupRank = item.isHidden ? nil : item.rank
+                lastBlockedDupIsHidden = item.isHidden
                 voiceService.appendActionLog("  🛡️ [CHẶN NHẢY ĐÚP] Bỏ qua trùng tức thì: \(item.isHidden ? "Không/Ẩn" : item.rank.displaySymbol)")
                 continue
             }
@@ -955,18 +1039,29 @@ public class GameViewModel: ObservableObject {
             let countBefore = actionHistory.count
             executePlaceVoiceCard(item)
             if actionHistory.count > countBefore {
+                placedAnyCard = true
                 placedTenAsLastCard = (!item.isHidden && item.rank == .ten)
             }
 
             if isReadyToCalculate {
+                voiceService.cancelPostCardSilenceClean()
                 break
             }
         }
-        
+
+        guard allowPostCardPhraseActions && placedAnyCard else { return }
+
         // Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
         // để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
         if placedTenAsLastCard && !isReadyToCalculate && voiceService.isRecording {
+            voiceService.cancelPostCardSilenceClean()
             voiceService.startFreshPhraseAfterTen()
+        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= 2 {
+            // Lớp 2: Đã chốt >= 2 lá trong câu -> bật bộ đếm im lặng THẬT (>= 0.38s TỪ SAU lúc chốt lá)
+            // để tự làm sạch câu khi người dùng ngắt nhịp, không cho câu dồn dài thành "515" / "Năm một năm năm năm bảy"!
+            voiceService.armPostCardSilenceClean()
+        } else {
+            voiceService.cancelPostCardSilenceClean()
         }
     }
 
@@ -988,7 +1083,10 @@ public class GameViewModel: ObservableObject {
         if actionHistory.count > countBefore, let lastAction = actionHistory.last {
             confirmedVoiceCards.append(lastAction.card)
             currentSegmentConfirmedCards.append(lastAction.card)
+            lastConfirmedTokenIndex = item.tokenIndex
             lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
+            lastBlockedDupRank = nil
+            lastBlockedDupIsHidden = false
             lastVoiceCardPlacedTime = CFAbsoluteTimeGetCurrent()
             lastPlacedVoiceWasHidden = item.isHidden
             lastPlacedVoiceRank = item.isHidden ? nil : item.rank
@@ -1064,11 +1162,14 @@ public class GameViewModel: ObservableObject {
     
     // Undo last card
     public func undoLastAction(isFromRemote: Bool = false) {
+        cancelPendingGhostEcho()
         guard let last = actionHistory.popLast() else { return }
         removeCard(last.card)
         lastVoiceCardPlacedTime = 0
         lastPlacedVoiceRank = nil
         lastPlacedVoiceWasHidden = false
+        lastBlockedDupRank = nil
+        lastBlockedDupIsHidden = false
         if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "DELETE")
         }
