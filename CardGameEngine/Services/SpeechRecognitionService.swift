@@ -105,21 +105,23 @@ public class SpeechRecognitionService: ObservableObject {
     private var pendingBreakAfterTen: Bool = false
     private var lastSpeechAudioTime: CFTimeInterval = 0
     
-    // Adaptive Syllable-Valley Silence Stretcher (hiệu chỉnh cho mode: .measurement, rawRms giọng nói ~0.003–0.015):
-    // Tự phát hiện đáy trũng âm tiết (~25ms) ngay cả khi đọc rất nhanh và bơm thầm lặng 1.20s im lặng nền (-88 dBFS)
-    // vào SFSpeechAudioBufferRecognitionRequest để ép Apple tách nhịp / chèn dấu "," / không gộp số ("515", "57", "14").
-    private var noiseFloorRms: Float = 0.0008
+    // Adaptive 1-Shot Syllable-Valley Silence Stretcher (hiệu chỉnh cho mode: .voiceChat có chống ồn phần cứng + AGC):
+    // Tự phát hiện đáy trũng âm tiết (~30ms) ngay cả khi đọc nhanh, bơm thầm lặng đúng 1 lần/chữ (0.40s nền -88 dBFS)
+    // và giới hạn trần tối đa 2 lần chưa được Apple phản hồi để tuyệt đối không bao giờ bơm nhồi gây đơ hàng đợi!
+    private var noiseFloorRms: Float = 0.0030
     private var inSyllable: Bool = false
     private var syllableDurationSec: Double = 0.0
     private var syllablePeakRms: Float = 0.0
     private var valleyDurationSec: Double = 0.0
     private var lastSilenceInjectTime: CFTimeInterval = 0.0
     private var silenceInjectionsSinceLastPacket: Int = 0
+    private var unackedSilenceInjections: Int = 0
+    private let maxUnackedSilenceInjections: Int = 2
     private var peakRmsSinceLastPacket: Float = 0.0
     private var cachedSilenceChunks: [AVAudioPCMBuffer] = []
     private var cachedSilenceSampleRate: Double = 0.0
     private var cachedSilenceChannelCount: AVAudioChannelCount = 0
-    private let injectedSilenceChunkCount: Int = 24      // 24 x 50ms = 1.20s im lặng thầm lặng
+    private let injectedSilenceChunkCount: Int = 8       // 8 x 50ms = 0.40s im lặng thầm lặng (gọn, không nghẽn hàng đợi Apple)
     private let injectedSilenceChunkSec: Double = 0.050
     
     // Tap installation state to prevent calling removeTap when no tap exists
@@ -277,6 +279,9 @@ public class SpeechRecognitionService: ObservableObject {
         self.lock.lock()
         let injectedCount = self.silenceInjectionsSinceLastPacket
         self.silenceInjectionsSinceLastPacket = 0
+        if text != previousText {
+            self.unackedSilenceInjections = 0
+        }
         let peakRms = self.peakRmsSinceLastPacket
         self.peakRmsSinceLastPacket = 0.0
         let floorRms = self.noiseFloorRms
@@ -445,7 +450,8 @@ public class SpeechRecognitionService: ObservableObject {
         self.currentOnResult = onResult
         
         do {
-            try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+            // Bật chống ồn phần cứng 3-mic + AGC của iOS (.voiceChat) để nhạy đều trên mọi máy (13, 14 Pro Max) cả ở nơi ồn
+            try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
             try? audioSession.setPreferredIOBufferDuration(0.005)
             
@@ -605,7 +611,7 @@ public class SpeechRecognitionService: ObservableObject {
                 if currentRms > self.peakRmsSinceLastPacket {
                     self.peakRmsSinceLastPacket = currentRms
                 }
-                if currentRms > max(Float(0.0030), self.noiseFloorRms * 3.0) {
+                if currentRms > max(Float(0.012), self.noiseFloorRms * 3.0) {
                     self.lastSpeechAudioTime = now
                 }
                 
@@ -788,7 +794,7 @@ public class SpeechRecognitionService: ObservableObject {
     /// Reset trạng thái máy dò đáy âm tiết (PHẢI gọi khi đang giữ `self.lock`)
     private func resetSilenceStretcherLocked(resetNoiseFloor: Bool) {
         if resetNoiseFloor {
-            noiseFloorRms = 0.0008
+            noiseFloorRms = 0.0030
         }
         inSyllable = false
         syllableDurationSec = 0.0
@@ -796,6 +802,7 @@ public class SpeechRecognitionService: ObservableObject {
         valleyDurationSec = 0.0
         lastSilenceInjectTime = 0.0
         silenceInjectionsSinceLastPacket = 0
+        unackedSilenceInjections = 0
         peakRmsSinceLastPacket = 0.0
     }
 
@@ -839,9 +846,9 @@ public class SpeechRecognitionService: ObservableObject {
         }
     }
 
-    /// Phân tích từng lát ~5ms trong buffer để tìm đúng đáy trũng âm tiết (~25ms) khi người dùng đọc nhanh,
-    /// rồi đẩy buffer vào Apple Speech kèm 1.20s im lặng thầm lặng ngay tại điểm đáy (không ảnh hưởng recentAudioRing).
-    /// Ngưỡng hiệu chỉnh theo dải rawRms của `mode: .measurement` (nền ~0.0003–0.0012, giọng nói ~0.003–0.015+).
+    /// Phân tích từng lát ~5ms trong buffer để tìm đúng đáy trũng âm tiết (~30ms) khi người dùng đọc nhanh,
+    /// rồi đẩy buffer vào Apple Speech kèm đúng 1 lần bơm 0.40s im lặng thầm lặng cho mỗi chữ (không ảnh hưởng recentAudioRing).
+    /// Ngưỡng thích ứng hiệu chỉnh cho `mode: .voiceChat` (đã bật chống ồn 3-mic + AGC phần cứng) kèm trần tối đa 2 lần chờ Apple phản hồi.
     /// Lưu ý: PHẢI được gọi khi đang giữ `self.lock`.
     private func appendBufferWithSilentCommaStretcherLocked(
         _ buffer: AVAudioPCMBuffer,
@@ -874,28 +881,28 @@ public class SpeechRecognitionService: ObservableObject {
             let sliceDur = Double(count) / sampleRate
             let sliceEndTime = bufferStartTime + Double(offset + count) / sampleRate
             
-            let speechStartThresh = max(Float(0.0030), noiseFloorRms * 3.0)
+            let speechStartThresh = max(Float(0.014), noiseFloorRms * 3.5)
             if !inSyllable {
                 if sliceRms >= speechStartThresh {
                     inSyllable = true
                     syllableDurationSec = sliceDur
                     syllablePeakRms = sliceRms
                     valleyDurationSec = 0.0
-                } else if sliceRms < max(Float(0.012), noiseFloorRms * 2.5) {
-                    noiseFloorRms = min(0.015, max(0.0003, noiseFloorRms * 0.94 + sliceRms * 0.06))
+                } else if sliceRms < max(Float(0.025), noiseFloorRms * 2.5) {
+                    noiseFloorRms = min(0.025, max(0.0008, noiseFloorRms * 0.94 + sliceRms * 0.06))
                 }
             } else {
-                let valleyThresh = max(noiseFloorRms * 1.8, syllablePeakRms * 0.25)
+                let valleyThresh = max(noiseFloorRms * 1.9, syllablePeakRms * 0.25)
                 if sliceRms >= valleyThresh {
                     syllableDurationSec += sliceDur
                     if sliceRms > syllablePeakRms {
                         syllablePeakRms = sliceRms
                     }
                     valleyDurationSec = 0.0
-                    // Không âm tiết tiếng Việt nào kéo dài ổn định > 0.65s -> nếu liên tục > 0.65s thì đây là nền ồn quán/quạt, tự nâng noiseFloor!
-                    if syllableDurationSec >= 0.65 && sliceRms <= 0.025 {
-                        noiseFloorRms = min(0.015, max(0.0003, noiseFloorRms * 0.88 + sliceRms * 0.12))
-                        if sliceRms < max(Float(0.0030), noiseFloorRms * 2.2) {
+                    // Không âm tiết tiếng Việt nào kéo dài ổn định > 0.55s -> nếu liên tục > 0.55s thì là nền ồn ổn định, tự nâng noiseFloor!
+                    if syllableDurationSec >= 0.55 && sliceRms <= 0.045 {
+                        noiseFloorRms = min(0.025, max(0.0008, noiseFloorRms * 0.85 + sliceRms * 0.15))
+                        if sliceRms < max(Float(0.012), noiseFloorRms * 2.4) {
                             inSyllable = false
                             syllableDurationSec = 0.0
                             syllablePeakRms = 0.0
@@ -904,20 +911,25 @@ public class SpeechRecognitionService: ObservableObject {
                     }
                 } else {
                     valleyDurationSec += sliceDur
-                    let peakStrongEnough = syllablePeakRms >= max(Float(0.0040), noiseFloorRms * 3.5)
-                    if syllableDurationSec >= 0.085 &&
+                    let peakStrongEnough = syllablePeakRms >= max(Float(0.022), noiseFloorRms * 4.2)
+                    if syllableDurationSec >= 0.090 &&
                        peakStrongEnough &&
-                       valleyDurationSec >= 0.025 &&
-                       (sliceEndTime - lastSilenceInjectTime) >= 0.17 {
-                        injectionOffsets.append(offset + count)
-                        lastSilenceInjectTime = sliceEndTime
-                        silenceInjectionsSinceLastPacket += 1
+                       valleyDurationSec >= 0.030 &&
+                       (sliceEndTime - lastSilenceInjectTime) >= 0.24 {
+                        // Mỗi chữ chỉ bơm đúng 1 lần (inSyllable -> false ngay), đồng thời khóa trần maxUnackedSilenceInjections
+                        // để tạp âm chỗ ồn không bao giờ bơm dồn x8 gây nghẽn hàng đợi Apple!
+                        if unackedSilenceInjections < maxUnackedSilenceInjections {
+                            injectionOffsets.append(offset + count)
+                            lastSilenceInjectTime = sliceEndTime
+                            silenceInjectionsSinceLastPacket += 1
+                            unackedSilenceInjections += 1
+                        }
                         inSyllable = false
                         syllableDurationSec = 0.0
                         syllablePeakRms = 0.0
                         valleyDurationSec = 0.0
-                    } else if (!peakStrongEnough || syllableDurationSec < 0.085) && valleyDurationSec >= 0.060 {
-                        // Tiếng lách cách / hơi thở ngắn < 85ms -> xả sạch, không bơm im lặng
+                    } else if (!peakStrongEnough || syllableDurationSec < 0.090) && valleyDurationSec >= 0.060 {
+                        // Tiếng lách cách / tạp âm ngắn < 90ms -> xả sạch, không bơm im lặng
                         inSyllable = false
                         syllableDurationSec = 0.0
                         syllablePeakRms = 0.0
@@ -952,7 +964,7 @@ public class SpeechRecognitionService: ObservableObject {
                     }, nil)
                 }
             }
-            // Bơm thầm lặng 1.20s im lặng giả ngay đúng điểm đáy âm tiết để ép Apple ngắt dấu "," / tách câu sạch
+            // Bơm thầm lặng đúng 1 lần 0.40s im lặng giả ngay điểm đáy âm tiết
             for silenceChunk in cachedSilenceChunks {
                 _ = ObjcTryCatch({
                     request.append(silenceChunk)
@@ -978,7 +990,7 @@ public class SpeechRecognitionService: ObservableObject {
     private func selectPostValleyReplayBuffersLocked(now: CFTimeInterval) -> (buffers: [AVAudioPCMBuffer], replayMs: Int) {
         guard !recentAudioRing.isEmpty else { return ([], 0) }
         
-        // Kiểm tra đuôi 0.10s gần nhất có đang phát âm từ mới không (hiệu chỉnh cho mode: .measurement)
+        // Kiểm tra đuôi 0.10s gần nhất có đang phát âm từ mới không (hiệu chỉnh cho mode: .voiceChat)
         let tailWindowStart = now - 0.10
         var tailPeakRms: Float = 0.0
         for rec in recentAudioRing where rec.timestamp >= tailWindowStart {
@@ -986,7 +998,7 @@ public class SpeechRecognitionService: ObservableObject {
                 tailPeakRms = rec.rms
             }
         }
-        guard tailPeakRms >= max(Float(0.0035), noiseFloorRms * 3.0) else {
+        guard tailPeakRms >= max(Float(0.014), noiseFloorRms * 3.2) else {
             return ([], 0)
         }
         
