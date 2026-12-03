@@ -984,6 +984,7 @@ public class GameViewModel: ObservableObject {
         // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá và khóa chết vị trí trùng trong bản đối chiếu!)
         let antiDupWindow: CFAbsoluteTime = 0.35
         var placedTenAsLastCard = false
+        var placedAnyCard = false
         for item in newCardsToPlace {
             let now = CFAbsoluteTimeGetCurrent()
             let isSameAsLast = (item.isHidden && lastPlacedVoiceWasHidden) ||
@@ -998,18 +999,29 @@ public class GameViewModel: ObservableObject {
             let countBefore = actionHistory.count
             executePlaceVoiceCard(item)
             if actionHistory.count > countBefore {
+                placedAnyCard = true
                 placedTenAsLastCard = (!item.isHidden && item.rank == .ten)
             }
 
             if isReadyToCalculate {
+                voiceService.cancelCleanRefreshAfterBatch()
                 break
             }
         }
         
-        // Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
-        // để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
+        guard placedAnyCard else { return }
+
+        // 1) Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
+        //    để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
+        // 2) Khi 1 câu Apple đã tích đủ >= 3 lá: bật hẹn tự làm mới phiên Apple khi micro hạ giọng thật >= 0.15s
+        //    (100% âm thanh thật + stagingBuffers 0ms) để câu không bao giờ dài lê thê gây Apple sửa/ghép chuỗi dài!
         if placedTenAsLastCard && !isReadyToCalculate && voiceService.isRecording {
+            voiceService.cancelCleanRefreshAfterBatch()
             voiceService.startFreshPhraseAfterTen()
+        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= 3 {
+            voiceService.armCleanRefreshAfterBatch()
+        } else {
+            voiceService.cancelCleanRefreshAfterBatch()
         }
     }
 
