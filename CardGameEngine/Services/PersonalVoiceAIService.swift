@@ -177,6 +177,8 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var utteranceSamples: [Float] = []
     private var utterancePeakRms: Float = 0.0
     private var activeSilenceFramesToEnd: Int = 7 // 70ms cho live, 140ms cho train
+    private var isSpeakerTTSMuted: Bool = false
+    private var speakerTTSMuteUntil: CFTimeInterval = 0
     
     // Processing queue tách biệt hoàn toàn khỏi CoreAudio tap
     private let processingQueue = DispatchQueue(label: "com.trantuan.personalVoiceAI.dsp", qos: .userInitiated)
@@ -452,9 +454,29 @@ public final class PersonalVoiceAIService: ObservableObject {
         startAudioEngineInternal()
     }
     
+    /// Chặn tạm thời bộ phát hiện âm tiết khi TTS đang phát ra loa ngoài (không phải tai nghe) để tránh dội mic 100%
+    public func setTTSPlaybackActive(_ active: Bool) {
+        audioLock.lock()
+        isSpeakerTTSMuted = active
+        if active {
+            pendingResampled16k.removeAll(keepingCapacity: true)
+            preRollSamples.removeAll(keepingCapacity: true)
+            utteranceSamples.removeAll(keepingCapacity: true)
+            inSpeech = false
+            consecutiveSpeechFrames = 0
+            quietFramesInSpeech = 0
+            utterancePeakRms = 0.0
+        } else {
+            speakerTTSMuteUntil = CACurrentMediaTime() + 0.14
+        }
+        audioLock.unlock()
+    }
+    
     public func stopRecording() {
         audioLock.lock()
         isAcceptingAudio = false
+        isSpeakerTTSMuted = false
+        speakerTTSMuteUntil = 0
         resampleRemainder48k.removeAll(keepingCapacity: false)
         pendingResampled16k.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
@@ -545,6 +567,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             
             audioLock.lock()
+            isSpeakerTTSMuted = false
+            speakerTTSMuteUntil = 0
             resampleRemainder48k.removeAll(keepingCapacity: true)
             pendingResampled16k.removeAll(keepingCapacity: true)
             preRollSamples.removeAll(keepingCapacity: true)
@@ -626,6 +650,10 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         audioLock.lock()
         guard isAcceptingAudio, self.sessionID == session else {
+            audioLock.unlock()
+            return
+        }
+        if isSpeakerTTSMuted || now < speakerTTSMuteUntil {
             audioLock.unlock()
             return
         }

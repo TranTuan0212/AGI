@@ -75,6 +75,16 @@ public class GameViewModel: ObservableObject {
         }
     }
     
+    // Âm thanh phản hồi khi nhận thành công lá bài bằng giọng nói (Mặc định: Tiếng Ting)
+    @Published public var voiceFeedbackMode: VoiceFeedbackMode {
+        didSet {
+            UserDefaults.standard.set(voiceFeedbackMode.rawValue, forKey: "voice_feedback_mode")
+            if voiceFeedbackMode == .off {
+                VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
+            }
+        }
+    }
+    
     public var isAnyVoiceRecording: Bool {
         return voiceService.isRecording || personalVoiceAI.isRecording
     }
@@ -206,6 +216,12 @@ public class GameViewModel: ObservableObject {
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
         let savedPersonalAI = UserDefaults.standard.bool(forKey: "use_personal_trained_ai")
         self.usePersonalTrainedAI = false
+        if UserDefaults.standard.object(forKey: "voice_feedback_mode") != nil,
+           let savedFeedback = VoiceFeedbackMode(rawValue: UserDefaults.standard.integer(forKey: "voice_feedback_mode")) {
+            self.voiceFeedbackMode = savedFeedback
+        } else {
+            self.voiceFeedbackMode = .ting
+        }
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
         } else {
@@ -224,6 +240,9 @@ public class GameViewModel: ObservableObject {
         }
         if savedPersonalAI && self.personalVoiceAI.totalSamplesCount > 0 {
             self.usePersonalTrainedAI = true
+        }
+        VoiceFeedbackAudioService.shared.onSpeakerTTSStateChanged = { [weak self] active in
+            self?.personalVoiceAI.setTTSPlaybackActive(active)
         }
         setupInitialPlayers()
         setupVoiceServiceObservation()
@@ -302,6 +321,7 @@ public class GameViewModel: ObservableObject {
             stopAllVoiceRecording()
             voiceBannerText = nil
         }
+        VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
         for i in 0..<players.count {
             players[i].clearCards()
         }
@@ -345,6 +365,7 @@ public class GameViewModel: ObservableObject {
             stopAllVoiceRecording()
             voiceBannerText = nil
         }
+        VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
         for i in 0..<players.count {
             players[i].clearCards()
         }
@@ -1192,6 +1213,14 @@ public class GameViewModel: ObservableObject {
             lastPlacedVoiceWasHidden = item.isHidden
             lastPlacedVoiceRank = item.isHidden ? nil : item.rank
             voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.isHidden ? "Ẩn" : lastAction.card.rank.displaySymbol) vào \(lastAction.target)")
+            
+            // Phát phản hồi âm thanh ("Ting" / "Ting-Ting" hoặc đọc lại tên lá vừa nhận)
+            VoiceFeedbackAudioService.shared.playCardConfirmed(
+                card: lastAction.card,
+                includeSuit: (!isRankOnlyActive && item.suit != nil),
+                isRoundComplete: isReadyToCalculate,
+                mode: voiceFeedbackMode
+            )
             
             // Hiển thị trực tiếp luồng bài đã chốt trên banner (tối đa 8 lá gần nhất) để không bị mất chữ khi tách ngữ cảnh sau lá 10
             let cardsFlow = confirmedVoiceCards.suffix(8).map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: " ➔ ")

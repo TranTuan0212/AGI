@@ -154,6 +154,47 @@ public struct SettingsView: View {
                             .foregroundColor(.blue)
                     }
                     
+                    // Âm thanh phản hồi khi nhận số: Tắt / Tiếng Ting / Đọc lại số
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Phản hồi khi nhận bài")
+                                .font(.subheadline)
+                            Spacer()
+                            if viewModel.voiceFeedbackMode != .off {
+                                Button(action: {
+                                    VoiceFeedbackAudioService.shared.playPreview(
+                                        mode: viewModel.voiceFeedbackMode,
+                                        isMicActive: viewModel.isAnyVoiceRecording || isTrainingRecording
+                                    )
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                        Text("Nghe thử")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.blue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                        
+                        Picker("Phản hồi khi nhận bài", selection: $viewModel.voiceFeedbackMode) {
+                            ForEach(VoiceFeedbackMode.allCases) { mode in
+                                Text(mode.shortTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        
+                        Text(viewModel.voiceFeedbackMode.descriptionVN)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    
                     // Mẹo đọc chống Apple ghép số
                     VStack(alignment: .leading, spacing: 6) {
                         Label("Mẹo đọc chống Apple ghép số & nhảy đúp", systemImage: "lightbulb.fill")
