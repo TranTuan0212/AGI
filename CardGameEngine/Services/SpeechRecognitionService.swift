@@ -104,13 +104,13 @@ public class SpeechRecognitionService: ObservableObject {
     private let maxRingDurationSec: Double = 0.45
     private var lastSpeechAudioTime: CFTimeInterval = 0
     
-    // Theo dõi nền nhiễu thích ứng (.voiceChat) và tự làm mới phiên Apple sau mỗi >= 3 lá khi vừa dứt tiếng ~150ms
+    // Theo dõi nền nhiễu thích ứng (.voiceChat) và tự làm mới phiên Apple khi micro hạ giọng thật >= 0.18s
     // (100% âm thanh thật từ micro, KHÔNG bơm buffer im lặng giả để Apple không bị nhân đôi chữ!)
     private var noiseFloorRms: Float = 0.0020
     private var peakRmsSinceLastPacket: Float = 0.0
     private var postBatchSilenceArmed: Bool = false
     private var postBatchSilenceStartTime: CFTimeInterval = 0
-    private let postBatchSilenceThresholdSec: Double = 0.15
+    private let postBatchSilenceThresholdSec: Double = 0.18
     
     // Tap installation state to prevent calling removeTap when no tap exists
     private var isTapInstalled: Bool = false
@@ -597,14 +597,15 @@ public class SpeechRecognitionService: ObservableObject {
                 if currentRms > self.peakRmsSinceLastPacket {
                     self.peakRmsSinceLastPacket = currentRms
                 }
-                let speechThresh = max(Float(0.012), self.noiseFloorRms * 3.0)
+                // Ngưỡng nhận biết đang có tiếng nói (hiệu chỉnh theo log thật .voiceChat: nền ~0.001–0.003, giọng nói ~0.009–0.08)
+                let speechThresh = max(Float(0.0065), self.noiseFloorRms * 2.5)
                 if currentRms > speechThresh {
                     self.lastSpeechAudioTime = now
                     if self.postBatchSilenceArmed {
                         self.postBatchSilenceStartTime = now
                     }
-                } else if currentRms < max(Float(0.018), self.noiseFloorRms * 2.5) {
-                    self.noiseFloorRms = min(0.025, max(0.0008, self.noiseFloorRms * 0.96 + currentRms * 0.04))
+                } else if currentRms < max(Float(0.0080), self.noiseFloorRms * 1.8) {
+                    self.noiseFloorRms = min(0.020, max(0.0008, self.noiseFloorRms * 0.96 + currentRms * 0.04))
                 }
                 
                 if self.isAcceptingAudio {
@@ -628,7 +629,7 @@ public class SpeechRecognitionService: ObservableObject {
                             request.append(buffer)
                         }, nil)
                         
-                        // Sau khi đã chốt >= 3 lá và micro hạ giọng thật >= 0.15s TÍNH TỪ SAU lúc chốt lá -> tự mở phiên sạch
+                        // Sau khi chốt lá và micro hạ giọng thật >= 0.18s TÍNH TỪ SAU lúc chốt lá -> tự mở phiên sạch
                         if self.postBatchSilenceArmed &&
                            (now - self.postBatchSilenceStartTime) >= self.postBatchSilenceThresholdSec &&
                            (now - self.lastSpeechAudioTime) >= self.postBatchSilenceThresholdSec {
@@ -800,7 +801,7 @@ public class SpeechRecognitionService: ObservableObject {
                 tailPeakRms = rec.rms
             }
         }
-        guard tailPeakRms >= max(Float(0.014), noiseFloorRms * 3.2) else {
+        guard tailPeakRms >= max(Float(0.0065), noiseFloorRms * 2.5) else {
             return ([], 0)
         }
         
@@ -852,14 +853,14 @@ public class SpeechRecognitionService: ObservableObject {
         )
     }
 
-    /// Tự mở phiên Apple Speech mới sạch sau khi câu hiện tại đã chốt >= 3 lá và micro vừa hạ giọng >= 0.15s:
-    /// Giữ mỗi câu luôn ngắn (<= 3 lá) để Apple ít sửa hồi tố/ghép chuỗi dài, dùng 100% âm thanh thật + stagingBuffers 0ms!
+    /// Tự mở phiên Apple Speech mới sạch sau khi chốt lá và micro vừa hạ giọng thật >= 0.18s:
+    /// Giữ mỗi lá ở phiên độc lập sạch (không tích lũy "Năm một" -> "Năm 115"), dùng 100% âm thanh thật + stagingBuffers 0ms!
     private func startCleanPhraseAfterBatch() {
         switchToFreshRecognitionTask(
             useValleyReplay: false,
-            logTagPrefix: "Làm mới 3 lá",
-            cooldownSec: 0.35,
-            requireSilenceSec: 0.12
+            logTagPrefix: "Làm mới",
+            cooldownSec: 0.25,
+            requireSilenceSec: 0.14
         )
     }
 

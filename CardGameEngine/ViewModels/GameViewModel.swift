@@ -861,6 +861,7 @@ public class GameViewModel: ObservableObject {
         
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cleanText != lastProcessedVoiceText else { return }
+        let previousVoiceText = lastProcessedVoiceText
         lastProcessedVoiceText = cleanText
         
         let displaySpoken = VietnameseCardVoiceParser.separateDigits(text)
@@ -979,6 +980,28 @@ public class GameViewModel: ObservableObject {
 
         guard !newCardsToPlace.isEmpty else { return }
 
+        // Lọc bóng ma sửa hồi tố 0ms: khi Apple sửa ngược chữ cũ (vd "Năm một" -> "Năm 115" hoặc "Một năm" -> "1551")
+        // khiến 1 gói duy nhất bật ra [X, Y, ...] với X trùng lá vừa chốt và Y khác X (không phải "đôi/sám"):
+        // khóa chết bóng ma X trong bản đối chiếu và chốt thẳng lá mới Y ngay 0ms!
+        let didAppleRewritePrefix = !previousVoiceText.isEmpty &&
+                                    !cleanText.lowercased().hasPrefix(previousVoiceText.lowercased())
+        if didAppleRewritePrefix,
+           newCardsToPlace.count >= 2,
+           let lastConfirmed = currentSegmentConfirmedCards.last {
+            let firstNew = newCardsToPlace[0]
+            let secondNew = newCardsToPlace[1]
+            let firstMatchesLast = (firstNew.isHidden && lastConfirmed.isHidden) ||
+                                   (!firstNew.isHidden && !lastConfirmed.isHidden && firstNew.rank == lastConfirmed.rank)
+            let secondDiffersFromFirst = (firstNew.isHidden != secondNew.isHidden) ||
+                                         (!firstNew.isHidden && !secondNew.isHidden && firstNew.rank != secondNew.rank)
+            if !firstNew.wasMultiplied && firstMatchesLast && secondDiffersFromFirst {
+                let cloned = newCardsToPlace.removeFirst()
+                lastProcessedTokenIndex = max(lastProcessedTokenIndex, cloned.tokenIndex)
+                currentSegmentMirrorCards.append(SegmentMirrorSlot(rank: cloned.rank, isHidden: cloned.isHidden, isSuppressed: true))
+                voiceService.appendActionLog("  🛡️ [CHẶN NHÂN BẢN HỒI TỐ] Bỏ qua bóng ma Apple sửa: \(cloned.isHidden ? "Không/Ẩn" : cloned.rank.displaySymbol)")
+            }
+        }
+
         // Chia bài tức thì 0ms cho mọi lá bài — đồng thời chống nhảy đúp khi đọc nhắc lại cùng 1 số
         // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
         // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá và khóa chết vị trí trùng trong bản đối chiếu!)
@@ -1013,12 +1036,13 @@ public class GameViewModel: ObservableObject {
 
         // 1) Ngay khi chốt lá 10: khóa & mở ngữ cảnh Apple mới kèm Syllable-Valley Replay
         //    để ép Apple nhận từ tiếp theo ("bồi", "bảy"...) là từ độc lập, không thể gộp thành "14"/"11"/"57"/"77"!
-        // 2) Khi 1 câu Apple đã tích đủ >= 3 lá: bật hẹn tự làm mới phiên Apple khi micro hạ giọng thật >= 0.15s
-        //    (100% âm thanh thật + stagingBuffers 0ms) để câu không bao giờ dài lê thê gây Apple sửa/ghép chuỗi dài!
+        // 2) Chế độ đọc số A->K: làm mới phiên sạch sau MỖI lá khi micro hạ giọng thật >= 0.18s (52 lá có chất: >= 2 lá)
+        //    để mỗi lá nằm trong phiên Apple độc lập, không tích lũy thành "Năm 115" / "515" / "57"!
+        let refreshMinCards = isRankOnlyActive ? 1 : 2
         if placedTenAsLastCard && !isReadyToCalculate && voiceService.isRecording {
             voiceService.cancelCleanRefreshAfterBatch()
             voiceService.startFreshPhraseAfterTen()
-        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= 3 {
+        } else if !isReadyToCalculate && voiceService.isRecording && currentSegmentConfirmedCards.count >= refreshMinCards {
             voiceService.armCleanRefreshAfterBatch()
         } else {
             voiceService.cancelCleanRefreshAfterBatch()
