@@ -892,7 +892,8 @@ public class SpeechRecognitionService: ObservableObject {
                     noiseFloorRms = min(0.025, max(0.0008, noiseFloorRms * 0.94 + sliceRms * 0.06))
                 }
             } else {
-                let valleyThresh = max(noiseFloorRms * 1.9, syllablePeakRms * 0.25)
+                // Đáy im lặng thật phải tụt sát nền phòng (tối đa 10% đỉnh & <= 0.006 ở phòng êm) để KHÔNG cắt đôi đuôi "-m/-t" của Năm/Một/Tám!
+                let valleyThresh = max(noiseFloorRms * 2.2, min(syllablePeakRms * 0.10, Float(0.006)))
                 if sliceRms >= valleyThresh {
                     syllableDurationSec += sliceDur
                     if sliceRms > syllablePeakRms {
@@ -912,9 +913,9 @@ public class SpeechRecognitionService: ObservableObject {
                 } else {
                     valleyDurationSec += sliceDur
                     let peakStrongEnough = syllablePeakRms >= max(Float(0.022), noiseFloorRms * 4.2)
-                    if syllableDurationSec >= 0.090 &&
+                    if syllableDurationSec >= 0.110 &&
                        peakStrongEnough &&
-                       valleyDurationSec >= 0.030 &&
+                       valleyDurationSec >= 0.045 &&
                        (sliceEndTime - lastSilenceInjectTime) >= 0.24 {
                         // Mỗi chữ chỉ bơm đúng 1 lần (inSyllable -> false ngay), đồng thời khóa trần maxUnackedSilenceInjections
                         // để tạp âm chỗ ồn không bao giờ bơm dồn x8 gây nghẽn hàng đợi Apple!
@@ -928,8 +929,8 @@ public class SpeechRecognitionService: ObservableObject {
                         syllableDurationSec = 0.0
                         syllablePeakRms = 0.0
                         valleyDurationSec = 0.0
-                    } else if (!peakStrongEnough || syllableDurationSec < 0.090) && valleyDurationSec >= 0.060 {
-                        // Tiếng lách cách / tạp âm ngắn < 90ms -> xả sạch, không bơm im lặng
+                    } else if (!peakStrongEnough || syllableDurationSec < 0.110) && valleyDurationSec >= 0.065 {
+                        // Tiếng lách cách / tạp âm ngắn < 110ms -> xả sạch, không bơm im lặng
                         inSyllable = false
                         syllableDurationSec = 0.0
                         syllablePeakRms = 0.0

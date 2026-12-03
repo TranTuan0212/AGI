@@ -62,8 +62,14 @@ public class GameViewModel: ObservableObject {
     // Voice Recognition - Realtime Confirmed Cards Snapshot
     @Published public var voiceService = SpeechRecognitionService()
     @Published public var voiceBannerText: String? = nil
+    private struct SegmentMirrorSlot {
+        let rank: Rank
+        let isHidden: Bool
+        let isSuppressed: Bool
+    }
     public private(set) var confirmedVoiceCards: [Card] = []
     public private(set) var currentSegmentConfirmedCards: [Card] = []
+    private var currentSegmentMirrorCards: [SegmentMirrorSlot] = []
     private var pendingTenCard: ParsedVoiceCard? = nil
     private var pendingTenWorkItem: DispatchWorkItem? = nil
     private var processedVoiceCardsCount: Int = 0
@@ -274,6 +280,7 @@ public class GameViewModel: ObservableObject {
         actionHistory.removeAll()
         confirmedVoiceCards.removeAll()
         currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
         pendingTenWorkItem?.cancel()
         pendingTenWorkItem = nil
         pendingTenCard = nil
@@ -316,6 +323,7 @@ public class GameViewModel: ObservableObject {
         selectedPlayerIndex = 0
         confirmedVoiceCards.removeAll()
         currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
         pendingTenWorkItem?.cancel()
         pendingTenWorkItem = nil
         pendingTenCard = nil
@@ -349,6 +357,7 @@ public class GameViewModel: ObservableObject {
 
         confirmedVoiceCards.removeAll()
         currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
         pendingTenWorkItem?.cancel()
         pendingTenWorkItem = nil
         pendingTenCard = nil
@@ -798,6 +807,11 @@ public class GameViewModel: ObservableObject {
         voiceService.requestAuthorization { [weak self] authorized in
             guard let self = self else { return }
             if authorized {
+                self.currentSegmentConfirmedCards.removeAll()
+                self.currentSegmentMirrorCards.removeAll()
+                self.currentVoiceSegmentID = 0
+                self.lastProcessedTokenIndex = -1
+                self.lastProcessedVoiceText = ""
                 self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
                 self.voiceService.startRecording(
                     onResult: { [weak self] spokenText, segmentID in
@@ -840,6 +854,7 @@ public class GameViewModel: ObservableObject {
             flushPendingVoiceCards()
             currentVoiceSegmentID = segmentID
             currentSegmentConfirmedCards.removeAll()
+            currentSegmentMirrorCards.removeAll()
             lastProcessedTokenIndex = -1
             lastProcessedVoiceText = ""
         }
@@ -870,53 +885,69 @@ public class GameViewModel: ObservableObject {
         guard !parsedCards.isEmpty else { return }
 
         // BỘ LỌC REALTIME SONG SONG VỚI APPLE
-        // So khớp trực tiếp chuỗi lá bài của Apple với Bản đối chiếu thời gian thực của segment hiện tại (currentSegmentConfirmedCards).
-        // Mọi sửa đổi hồi tố của Apple ("nắm năm" -> "5 5", "hai" -> "2 2 2") đều bị hấp thụ/lọc sạch!
-        var confirmedIdx = 0
+        // So khớp 1-1 chuỗi lá bài của Apple với currentSegmentMirrorCards (gồm cả lá đã chia lẫn lá trùng đã bị antiDup chặn).
+        // Lá nào đã báo [CHẶN NHẢY ĐÚP] sẽ bị khóa chết đúng vị trí đó -> sang từ tiếp theo tuyệt đối không bao giờ nhảy lại thành 2 con!
+        var mirrorIdx = 0
         var compressedTensCount = 0
+        var vanishedSuppressedIndices: [Int] = []
         var newCardsToPlace: [ParsedVoiceCard] = []
         
         var i = 0
         while i < parsedCards.count {
             let candidate = parsedCards[i]
             
-            if confirmedIdx < currentSegmentConfirmedCards.count {
-                let confirmedCard = currentSegmentConfirmedCards[confirmedIdx]
-                let matchesConfirmed = (!candidate.isHidden && candidate.rank == confirmedCard.rank) || (candidate.isHidden && confirmedCard.isHidden)
+            if mirrorIdx < currentSegmentMirrorCards.count {
+                let mirrorSlot = currentSegmentMirrorCards[mirrorIdx]
+                let matchesMirror = (!candidate.isHidden && !mirrorSlot.isHidden && candidate.rank == mirrorSlot.rank) ||
+                                    (candidate.isHidden && mirrorSlot.isHidden)
                 
-                if matchesConfirmed &&
-                   candidate.isCompoundTensLead &&
-                   confirmedIdx + 1 < currentSegmentConfirmedCards.count &&
-                   !currentSegmentConfirmedCards[confirmedIdx + 1].isHidden &&
-                   currentSegmentConfirmedCards[confirmedIdx + 1].rank == .ten {
+                if mirrorSlot.isSuppressed {
+                    if matchesMirror {
+                        // Apple vẫn giữ nguyên từ trùng đã bị chặn -> hấp thụ vĩnh viễn, không bao giờ chia lại!
+                        mirrorIdx += 1
+                        i += 1
+                    } else {
+                        // Apple tự xóa bóng ma đã bị chặn trước đó -> gỡ slot chặn để không nuốt lá mới kế tiếp!
+                        vanishedSuppressedIndices.append(mirrorIdx)
+                        mirrorIdx += 1
+                    }
+                } else if matchesMirror &&
+                          candidate.isCompoundTensLead &&
+                          mirrorIdx + 1 < currentSegmentMirrorCards.count &&
+                          !currentSegmentMirrorCards[mirrorIdx + 1].isSuppressed &&
+                          !currentSegmentMirrorCards[mirrorIdx + 1].isHidden &&
+                          currentSegmentMirrorCards[mirrorIdx + 1].rank == .ten {
                     // Apple tự gộp 3 lá [X(2..9), 10, Y] thành số ghép 2 chữ số "XY" (vd: "Năm 10 bảy" -> "57" -> ["5__tens__", "7"])
                     // Chữ số hàng chục X đại diện cho CẢ 2 lá đã chốt [X, 10] -> hấp thụ cả 2 lá để lá Y phía sau lên ngay 0ms!
-                    confirmedIdx += 2
+                    mirrorIdx += 2
                     compressedTensCount += 1
                     i += 1
-                } else if matchesConfirmed {
-                    confirmedIdx += 1
+                } else if matchesMirror {
+                    mirrorIdx += 1
                     i += 1
-                } else if confirmedIdx + 1 < currentSegmentConfirmedCards.count &&
+                } else if mirrorIdx + 1 < currentSegmentMirrorCards.count &&
+                          !currentSegmentMirrorCards[mirrorIdx + 1].isSuppressed &&
                           !candidate.isHidden &&
-                          ((candidate.rank == .queen && currentSegmentConfirmedCards[confirmedIdx].rank == .ace && currentSegmentConfirmedCards[confirmedIdx + 1].rank == .two) ||
-                           (candidate.rank == .jack && currentSegmentConfirmedCards[confirmedIdx].rank == .ace && currentSegmentConfirmedCards[confirmedIdx + 1].rank == .ace) ||
-                           (candidate.rank == .king && currentSegmentConfirmedCards[confirmedIdx].rank == .ace && currentSegmentConfirmedCards[confirmedIdx + 1].rank == .three)) {
+                          !mirrorSlot.isHidden &&
+                          !currentSegmentMirrorCards[mirrorIdx + 1].isHidden &&
+                          ((candidate.rank == .queen && mirrorSlot.rank == .ace && currentSegmentMirrorCards[mirrorIdx + 1].rank == .two) ||
+                           (candidate.rank == .jack && mirrorSlot.rank == .ace && currentSegmentMirrorCards[mirrorIdx + 1].rank == .ace) ||
+                           (candidate.rank == .king && mirrorSlot.rank == .ace && currentSegmentMirrorCards[mirrorIdx + 1].rank == .three)) {
                     // Apple tự động gộp 2 số đã chốt trong quá khứ thành 1 số (ví dụ: [1, 2] -> 12/Q, [1, 1] -> 11/J, [1, 3] -> 13/K)
                     // Token này đại diện cho CẢ 2 LÁ đã chốt trong bản đối chiếu -> Hấp thụ cả 2 lá quá khứ!
-                    confirmedIdx += 2
+                    mirrorIdx += 2
                     lastProcessedTokenIndex = candidate.tokenIndex
                     i += 1
                 } else {
                     // Apple sửa đổi từ cũ trong quá khứ -> Theo quy tắc: sau khi Apple sửa đều vô hiệu, giữ nguyên bản đối chiếu
-                    confirmedIdx += 1
+                    mirrorIdx += 1
                     i += 1
                 }
             } else {
-                // Đã đối chiếu xong toàn bộ các lá trong bản đối chiếu.
+                // Đã đối chiếu xong toàn bộ các lá (kể cả các vị trí bị chặn) trong bản đối chiếu.
                 // Các lá còn lại ở đuôi stream là lá MỚI THẬT SỰ xuất hiện theo thời gian thực!
-                // Chỉ nhận khi tokenIndex nằm sau vùng từ vựng đã xử lý (đã hiệu chỉnh khi Apple nén [X, 10] -> X__tens__)
-                let adjustedThreshold = compressedTensCount > 0 ? (lastProcessedTokenIndex - compressedTensCount) : lastProcessedTokenIndex
+                let totalShrink = compressedTensCount + vanishedSuppressedIndices.count
+                let adjustedThreshold = totalShrink > 0 ? (lastProcessedTokenIndex - totalShrink) : lastProcessedTokenIndex
                 if candidate.tokenIndex > adjustedThreshold {
                     newCardsToPlace.append(candidate)
                 }
@@ -924,8 +955,19 @@ public class GameViewModel: ObservableObject {
             }
         }
         
-        if compressedTensCount > 0 {
-            lastProcessedTokenIndex = max(-1, lastProcessedTokenIndex - compressedTensCount)
+        // Nếu các slot bị chặn nằm ở cuối cùng vừa bị Apple tự xóa sạch (vd "Năm năm" -> "Năm"), dọn sạch chúng
+        while mirrorIdx < currentSegmentMirrorCards.count && currentSegmentMirrorCards[mirrorIdx].isSuppressed {
+            vanishedSuppressedIndices.append(mirrorIdx)
+            mirrorIdx += 1
+        }
+        
+        for removeIdx in vanishedSuppressedIndices.reversed() {
+            currentSegmentMirrorCards.remove(at: removeIdx)
+        }
+        
+        let totalShrink = compressedTensCount + vanishedSuppressedIndices.count
+        if totalShrink > 0 {
+            lastProcessedTokenIndex = max(-1, lastProcessedTokenIndex - totalShrink)
         }
         
         // Huỷ bỏ hẹn giờ cũ nếu còn
@@ -939,7 +981,7 @@ public class GameViewModel: ObservableObject {
 
         // Chia bài tức thì 0ms cho mọi lá bài — đồng thời chống nhảy đúp khi đọc nhắc lại cùng 1 số
         // (nếu AI sửa hồi tố gom cả lần 1 + lần 2 thành 2 số trùng nhau trong cùng 1 gói hoặc dội sát < 0.35s
-        // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá!)
+        // mà người dùng KHÔNG đọc "đôi / sám / tứ quý" -> chỉ chốt 1 lá và khóa chết vị trí trùng trong bản đối chiếu!)
         let antiDupWindow: CFAbsoluteTime = 0.35
         var placedTenAsLastCard = false
         for item in newCardsToPlace {
@@ -948,6 +990,7 @@ public class GameViewModel: ObservableObject {
                                (!item.isHidden && !lastPlacedVoiceWasHidden && item.rank == lastPlacedVoiceRank)
             if !item.wasMultiplied && isSameAsLast && (now - lastVoiceCardPlacedTime) < antiDupWindow {
                 lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
+                currentSegmentMirrorCards.append(SegmentMirrorSlot(rank: item.rank, isHidden: item.isHidden, isSuppressed: true))
                 voiceService.appendActionLog("  🛡️ [CHẶN NHẢY ĐÚP] Bỏ qua trùng tức thì: \(item.isHidden ? "Không/Ẩn" : item.rank.displaySymbol)")
                 continue
             }
@@ -988,6 +1031,7 @@ public class GameViewModel: ObservableObject {
         if actionHistory.count > countBefore, let lastAction = actionHistory.last {
             confirmedVoiceCards.append(lastAction.card)
             currentSegmentConfirmedCards.append(lastAction.card)
+            currentSegmentMirrorCards.append(SegmentMirrorSlot(rank: lastAction.card.rank, isHidden: lastAction.card.isHidden, isSuppressed: false))
             lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
             lastVoiceCardPlacedTime = CFAbsoluteTimeGetCurrent()
             lastPlacedVoiceWasHidden = item.isHidden
