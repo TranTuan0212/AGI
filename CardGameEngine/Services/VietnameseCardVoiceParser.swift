@@ -362,6 +362,8 @@ public struct VietnameseCardVoiceParser {
         var normalized = cleaned
             .replacingOccurrences(of: "tứ quý", with: "tu_quy")
             .replacingOccurrences(of: "tu quy", with: "tu_quy")
+            .replacingOccurrences(of: "tứ __pause__ quý", with: "tu_quy")
+            .replacingOccurrences(of: "tu __pause__ quy", with: "tu_quy")
             .replacingOccurrences(of: "hai con", with: "đôi")
             .replacingOccurrences(of: "hai lá", with: "đôi")
             .replacingOccurrences(of: "ba con", with: "sám")
@@ -377,7 +379,7 @@ public struct VietnameseCardVoiceParser {
             .replacingOccurrences(of: "\\b(mười|muoi)\\s+(một|mot|mốt|1)\\b", with: "10 1", options: .regularExpression)
             .replacingOccurrences(of: "\\b(mười|muoi)\\s+(hai|2)\\b", with: "10 2", options: .regularExpression)
             .replacingOccurrences(of: "\\b(mười|muoi)\\s+(ba|3)\\b", with: "10 3", options: .regularExpression)
-            .replacingOccurrences(of: "\\b10\\s+mươi\\b", with: "10", options: .regularExpression)
+            .replacingOccurrences(of: "\\b10\\s+(?:__pause__\\s+)?mươi\\b", with: "10", options: .regularExpression)
         
         normalized = normalized
             .replacingOccurrences(of: "bỏ bài", with: "__hidden__")
@@ -429,8 +431,9 @@ public struct VietnameseCardVoiceParser {
         let tokens = normalized.split(separator: " ").map { String($0) }
         var result: [ParsedVoiceCard] = []
         var i = 0
+        var wordTokenIndex = 0
         var multiplier = 1
-        var hadPauseSinceLastCard = false
+        var consecutivePauses = 0
         
         func isHiddenToken(_ t: String) -> Bool {
             return t == "__hidden__" || t == "bỏ" || t == "bo" ||
@@ -445,20 +448,25 @@ public struct VietnameseCardVoiceParser {
             let token = tokens[i]
             
             if token == "__pause__" {
-                hadPauseSinceLastCard = true
-                multiplier = 1
+                consecutivePauses += 1
+                if consecutivePauses >= 2 {
+                    multiplier = 1
+                }
                 i += 1
                 continue
             }
+            
+            consecutivePauses = 0
+            let currentWordIndex = wordTokenIndex
             
             // Check hidden card ("bỏ", "úp", "ốp", "ấp", "0", "không")
             if isHiddenToken(token) {
                 let countToAppend = multiplier
                 multiplier = 1
-                hadPauseSinceLastCard = false
                 for _ in 0..<countToAppend {
-                    result.append(ParsedVoiceCard(isHidden: true, wasMultiplied: countToAppend > 1, tokenIndex: i))
+                    result.append(ParsedVoiceCard(isHidden: true, wasMultiplied: countToAppend > 1, tokenIndex: currentWordIndex))
                 }
+                wordTokenIndex += 1
                 i += 1
                 continue
             }
@@ -466,60 +474,75 @@ public struct VietnameseCardVoiceParser {
             // Check quantity
             if token == "tu_quy" {
                 multiplier = 4
+                wordTokenIndex += 1
                 i += 1
                 continue
             } else if token == "đôi" || token == "doi" {
                 multiplier = 2
+                wordTokenIndex += 1
                 i += 1
                 continue
             } else if token == "sám" || token == "sam" || token == "xám" || token == "xam" {
                 multiplier = 3
+                wordTokenIndex += 1
                 i += 1
                 continue
             }
             
             // Skip filler words
             if fillerWords.contains(token) {
+                wordTokenIndex += 1
                 i += 1
                 continue
             }
             
-            // If token is "cây" and the next token is another rank or hidden, treat "cây" as classifier
-            if (token == "cây" || token == "cay") && i + 1 < tokens.count && (activeRankMap[tokens[i + 1]] != nil || isHiddenToken(tokens[i + 1])) {
-                i += 1
-                continue
+            // If token is "cây" and the next non-pause token is another rank or hidden, treat "cây" as classifier
+            if token == "cây" || token == "cay" {
+                var peekIdx = i + 1
+                if peekIdx < tokens.count && tokens[peekIdx] == "__pause__" {
+                    peekIdx += 1
+                }
+                if peekIdx < tokens.count && (activeRankMap[tokens[peekIdx]] != nil || isHiddenToken(tokens[peekIdx])) {
+                    wordTokenIndex += 1
+                    i += 1
+                    continue
+                }
             }
             
             // Check if token matches a rank (strip compound tens marker if present)
             let isCompoundTensLead = token.hasSuffix("__tens__")
             let baseToken = isCompoundTensLead ? String(token.dropLast("__tens__".count)) : token
             if let rank = activeRankMap[baseToken] {
-                let tokenStart = i
                 var detectedSuit: Suit? = nil
                 
-                // Lookahead for suit
+                // Lookahead for suit (bỏ qua 1 dấu phẩy "__pause__" nếu Apple vừa chèn giữa số và chất)
                 if i + 1 < tokens.count {
                     let nextToken = tokens[i + 1]
                     if let suit = suitMap[nextToken] {
                         detectedSuit = suit
+                        wordTokenIndex += 1
                         i += 1 // consume suit token
+                    } else if nextToken == "__pause__", i + 2 < tokens.count, let suit = suitMap[tokens[i + 2]] {
+                        detectedSuit = suit
+                        wordTokenIndex += 1
+                        i += 2 // consume pause + suit token
                     }
                 }
                 
                 let countToAppend = multiplier
                 multiplier = 1
-                hadPauseSinceLastCard = false
                 for _ in 0..<countToAppend {
                     result.append(ParsedVoiceCard(
                         rank: rank,
                         suit: detectedSuit,
                         wasMultiplied: countToAppend > 1,
-                        tokenIndex: tokenStart,
+                        tokenIndex: currentWordIndex,
                         isCompoundTensLead: isCompoundTensLead
                     ))
                 }
             }
             
+            wordTokenIndex += 1
             i += 1
         }
         
