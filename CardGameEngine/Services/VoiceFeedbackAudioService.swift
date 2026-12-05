@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 import UIKit
 
-/// Chế độ âm thanh phản hồi ngay sau khi nhận thành công một lá bài bằng giọng nói
+/// Chế độ âm thanh phản hồi ngay sau khi nhập/nhận thành công một lá bài (bấm tay, giọng nói hoặc remote)
 public enum VoiceFeedbackMode: Int, CaseIterable, Identifiable {
     case off = 0
     case ting = 1
@@ -14,25 +14,26 @@ public enum VoiceFeedbackMode: Int, CaseIterable, Identifiable {
         switch self {
         case .off: return "🔇 Tắt"
         case .ting: return "🔔 Ting"
-        case .speakCard: return "🗣️ Đọc số"
+        case .speakCard: return "🗣️ Đọc lá bài"
         }
     }
     
     public var descriptionVN: String {
         switch self {
         case .off:
-            return "Không phát âm thanh phản hồi khi nhận lá bài."
+            return "Không phát âm thanh khi nhập từng lá bài."
         case .ting:
-            return "Phát tiếng \"Ting\" ngắn gọn 0ms ngay khi nhận mỗi lá và \"Ting-Ting\" khi chia đủ bài. An toàn tuyệt đối, không dội mic kể cả loa ngoài."
+            return "Phát tiếng \"Ting\" ngắn gọn 0ms khi nhập mỗi lá và \"Ting-Ting\" khi chia đủ bài. An toàn tuyệt đối, không dội mic kể cả loa ngoài."
         case .speakCard:
-            return "Đọc lại tên lá vừa nhận bằng giọng Việt (Át, Hai... Bồi, Đầm, Già, Không). Khuyên dùng khi đeo tai nghe để tránh dội loa vào mic."
+            return "Đọc tên lá bài tương ứng (có chất đọc đủ vd: \"Năm cơ\", không chất chỉ đọc \"Năm\", bài ẩn đọc \"Không\") cho cả bấm tay và giọng nói."
         }
     }
 }
 
-/// Service phát tiếng "Ting" (tổng hợp WAV trong RAM bằng AVAudioPlayer) và đọc lại tên lá (AVSpeechSynthesizer)
-/// chạy chung trên AVAudioSession đang mở (.playAndRecord / .voiceChat) để không làm gián đoạn mic,
-/// kêu rõ cả khi iPhone gạt nút Im lặng và phát thẳng vào tai nghe Bluetooth/AirPods.
+/// Service phát tiếng "Ting" (tổng hợp WAV trong RAM bằng AVAudioPlayer), đọc tên lá bài (có/không chất)
+/// và đọc to bảng kết quả (2 nhà lớn nhất, mỗi nhà 2 lần kèm lý do thắng) bằng AVSpeechSynthesizer tiếng Việt.
+/// Chạy chung trên AVAudioSession đang mở (.playAndRecord / .voiceChat) khi mic bật, và dùng .playback khi mic tắt
+/// để luôn kêu to rõ ngay cả khi iPhone gạt nút Im lặng.
 public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDelegate {
     public static let shared = VoiceFeedbackAudioService()
     
@@ -76,16 +77,21 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
-    /// Phát phản hồi ngay khi nhận thành công 1 lá bài từ giọng nói (Apple Speech hoặc AI Tự Train)
+    /// Phát phản hồi ngay khi chốt thành công 1 lá bài (áp dụng thống nhất cho bấm tay, giữ vuốt chất, giọng nói và remote)
+    /// - `includeSuit`: `true` nếu lá có chất (!card.isRankOnly && !card.isHidden) -> đọc "Năm cơ", `false` -> đọc "Năm"
+    /// - `willAnnounceResults`: `true` nếu ngay sau lá này sẽ đọc to bảng kết quả (tránh đọc thêm ", xong" dư thừa)
     public func playCardConfirmed(
         card: Card,
-        includeSuit: Bool = false,
+        includeSuit: Bool,
         isRoundComplete: Bool = false,
+        willAnnounceResults: Bool = false,
+        isMicActive: Bool = false,
         mode: VoiceFeedbackMode
     ) {
         guard mode != .off else { return }
         
         let execute = {
+            self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
             switch mode {
             case .off:
                 break
@@ -98,8 +104,9 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
                     self.impactGenerator.impactOccurred()
                 }
             case .speakCard:
-                let phrase = self.spokenText(for: card, includeSuit: includeSuit, isRoundComplete: isRoundComplete)
-                self.speakVietnamese(phrase)
+                let appendDoneSuffix = isRoundComplete && !willAnnounceResults
+                let phrase = self.spokenText(for: card, includeSuit: includeSuit, appendDoneSuffix: appendDoneSuffix)
+                self.speakVietnamese(phrase, rate: 0.56, interruptCurrent: true, preDelay: 0.0)
                 if isRoundComplete {
                     self.notifyGenerator.notificationOccurred(.success)
                 } else {
@@ -115,17 +122,35 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
-    /// Phát thử âm thanh trong màn hình Cài đặt (chỉ kích hoạt session .playback nếu mic đang TẮT)
+    /// Đọc to 2 nhà lớn nhất (mỗi nhà đọc 2 lần) kèm lý do thắng khi hiện bảng kết quả
+    public func announceTopTwoResults(
+        players: [Player],
+        gameType: GameType,
+        isMicActive: Bool = false,
+        interruptCurrent: Bool = false,
+        preDelay: TimeInterval = 0.24
+    ) {
+        let script = Self.buildTopTwoResultSpeech(players: players, gameType: gameType)
+        guard !script.isEmpty else { return }
+        
+        let execute = {
+            self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
+            self.speakVietnamese(script, rate: 0.51, interruptCurrent: interruptCurrent, preDelay: preDelay)
+        }
+        
+        if Thread.isMainThread {
+            execute()
+        } else {
+            DispatchQueue.main.async(execute: execute)
+        }
+    }
+    
+    /// Phát thử âm thanh lá bài trong màn hình Cài đặt
     public func playPreview(mode: VoiceFeedbackMode, isMicActive: Bool) {
         guard mode != .off else { return }
         
         let execute = {
-            if !isMicActive {
-                let session = AVAudioSession.sharedInstance()
-                try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-                try? session.setActive(true)
-            }
-            
+            self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
             switch mode {
             case .off:
                 break
@@ -133,7 +158,7 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
                 self.playSingleTingChime()
                 self.impactGenerator.impactOccurred()
             case .speakCard:
-                self.speakVietnamese("Năm, Bồi, Đầm")
+                self.speakVietnamese("Năm cơ, Át, Bồi rô", rate: 0.55, interruptCurrent: true, preDelay: 0.0)
                 self.impactGenerator.impactOccurred()
             }
         }
@@ -145,7 +170,22 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
-    /// Dừng ngay giọng đọc TTS nếu đang đọc dở (ví dụ khi reset ván hoặc tắt mic)
+    /// Phát thử giọng đọc bảng kết quả (2 nhà lớn nhất, mỗi nhà 2 lần + lý do thắng)
+    public func playResultAnnouncementPreview(isMicActive: Bool) {
+        let execute = {
+            self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
+            let sample = "Nhà lớn nhất: Tụ 2, Tụ 2, thắng với Liêng Đầm, Già, Át, Át rô. Nhà lớn nhì: Tụ 1, Tụ 1, với 9 điểm, Già rô."
+            self.speakVietnamese(sample, rate: 0.51, interruptCurrent: true, preDelay: 0.0)
+            self.impactGenerator.impactOccurred()
+        }
+        if Thread.isMainThread {
+            execute()
+        } else {
+            DispatchQueue.main.async(execute: execute)
+        }
+    }
+    
+    /// Dừng ngay giọng đọc TTS nếu đang đọc dở (ví dụ khi đóng bảng kết quả, reset ván hoặc tắt âm)
     public func stopSpeakingIfNeeded() {
         let execute = {
             self.activeUtteranceID = nil
@@ -178,7 +218,120 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         return false
     }
     
+    // MARK: - Result Speech Formatting (Top 2 Players x2 + Win Reason)
+    public static func buildTopTwoResultSpeech(players: [Player], gameType: GameType) -> String {
+        let ranked = players
+            .filter { $0.rankOrder != nil && !$0.cards.contains(where: { $0.isHidden }) }
+            .sorted {
+                let r0 = $0.rankOrder ?? 999
+                let r1 = $1.rankOrder ?? 999
+                if r0 != r1 { return r0 < r1 }
+                return $0.score > $1.score
+            }
+        
+        guard !ranked.isEmpty else {
+            return "Không xác định được nhà thắng vì có lá bài ẩn."
+        }
+        
+        let first = ranked[0]
+        let reason1 = buildWinReason(for: first, gameType: gameType)
+        
+        if ranked.count >= 2 {
+            let second = ranked[1]
+            let reason2 = buildWinReason(for: second, gameType: gameType)
+            if first.rankOrder == second.rankOrder {
+                return "Đồng hạng nhất: \(first.name), \(first.name), và \(second.name), \(second.name), cùng \(reason1)."
+            } else {
+                return "Nhà lớn nhất: \(first.name), \(first.name), thắng với \(reason1). Nhà lớn nhì: \(second.name), \(second.name), với \(reason2)."
+            }
+        } else {
+            return "Nhà lớn nhất: \(first.name), \(first.name), với \(reason1)."
+        }
+    }
+    
+    private static func buildWinReason(for player: Player, gameType: GameType) -> String {
+        let cleanTitle = normalizeVietnameseResultForSpeech(player.resultTitle)
+        if gameType == .binh9 && !player.isLung && player.resultDetail.contains("Chi 1:") {
+            let cleanDetail = normalizeVietnameseResultForSpeech(player.resultDetail)
+            if cleanTitle.isEmpty {
+                return cleanDetail
+            }
+            return "\(cleanTitle), \(cleanDetail)"
+        }
+        if !cleanTitle.isEmpty {
+            return cleanTitle
+        }
+        let cleanDetail = normalizeVietnameseResultForSpeech(player.resultDetail)
+        return cleanDetail.isEmpty ? "bài lớn hơn" : cleanDetail
+    }
+    
+    /// Chuẩn hóa chuỗi kết quả hiển thị (emoji, ký hiệu chất ♥♦♣♠, chữ cái lá bài A/J/Q/K, đơn vị 21đ) sang tiếng Việt đọc mượt
+    public static func normalizeVietnameseResultForSpeech(_ raw: String) -> String {
+        var s = raw
+        
+        // 1. Bỏ emoji & ký hiệu trang trí
+        let stripSymbols = ["🔥", "⚡", "👑", "⭐", "🏆", "🎉", "💀", "⚠️", "⚠", "❌", "✅", "🌟", "➔", "•", "[", "]"]
+        for sym in stripSymbols {
+            s = s.replacingOccurrences(of: sym, with: " ")
+        }
+        
+        // 2. Chuyển cụm chất bài đặc biệt & ký hiệu chất sang tiếng Việt
+        s = s.replacingOccurrences(of: "Chuồn (Tép)", with: "chuồn")
+        s = s.replacingOccurrences(of: "(Bù/Tịt)", with: "bù")
+        s = s.replacingOccurrences(of: "Móm / Cháy", with: "Móm cháy")
+        s = s.replacingOccurrences(of: "♥", with: " cơ")
+        s = s.replacingOccurrences(of: "♦", with: " rô")
+        s = s.replacingOccurrences(of: "♣", with: " chuồn")
+        s = s.replacingOccurrences(of: "♠", with: " bích")
+        
+        // 3. Chuyển "21đ" -> "21 điểm", "2/2 nhà" -> "2 trên 2 nhà"
+        s = s.replacingOccurrences(
+            of: "(\\d+)đ(?![A-Za-zÀ-ỹ])",
+            with: "$1 điểm",
+            options: .regularExpression
+        )
+        s = s.replacingOccurrences(
+            of: "(\\d+)/(\\d+)\\s*nhà",
+            with: "$1 trên $2 nhà",
+            options: .regularExpression
+        )
+        
+        // 4. Đổi chữ cái đại diện lá bài đứng độc lập (chỉ chữ IN HOA đứng riêng để không chạm từ tiếng Việt)
+        s = s.replacingOccurrences(of: "(?<![A-Za-zÀ-ỹ])A(?![A-Za-zÀ-ỹ])", with: "Át", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<![A-Za-zÀ-ỹ])J(?![A-Za-zÀ-ỹ])", with: "Bồi", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<![A-Za-zÀ-ỹ])Q(?![A-Za-zÀ-ỹ])", with: "Đầm", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(?<![A-Za-zÀ-ỹ])K(?![A-Za-zÀ-ỹ])", with: "Già", options: .regularExpression)
+        
+        // 5. Dọn từ tiếng Anh/dấu nối sang ngữ điệu tiếng Việt tự nhiên
+        s = s.replacingOccurrences(of: "Kicker", with: "lá lẻ")
+        s = s.replacingOccurrences(of: "&", with: " và ")
+        s = s.replacingOccurrences(of: "|", with: ", ")
+        s = s.replacingOccurrences(of: " - ", with: ", ")
+        s = s.replacingOccurrences(of: "-", with: " ")
+        s = s.replacingOccurrences(of: "/", with: " ")
+        s = s.replacingOccurrences(of: "(", with: ", ")
+        s = s.replacingOccurrences(of: ")", with: " ")
+        s = s.replacingOccurrences(of: ":", with: " ")
+        
+        // 6. Rút gọn dấu phẩy & khoảng trắng thừa
+        s = s.replacingOccurrences(of: "\\s*,\\s*", with: ", ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "(,\\s*){2,}", with: ", ", options: .regularExpression)
+        s = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: " ,.;"))
+    }
+    
     // MARK: - Internal Playback Helpers
+    private func ensurePlaybackSessionIfIdle(isMicActive: Bool) {
+        guard !isMicActive else { return }
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback && session.category != .playAndRecord {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        } else if session.category == .playback {
+            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        }
+        try? session.setActive(true)
+    }
+    
     private func playSingleTingChime() {
         guard !tingPlayers.isEmpty else { return }
         let player = tingPlayers[tingPoolIndex]
@@ -198,18 +351,23 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         player.play()
     }
     
-    private func speakVietnamese(_ text: String) {
+    private func speakVietnamese(
+        _ text: String,
+        rate: Float,
+        interruptCurrent: Bool,
+        preDelay: TimeInterval
+    ) {
         guard !text.isEmpty else { return }
-        if synthesizer.isSpeaking {
+        if interruptCurrent && synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
         
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = vietnameseVoice ?? AVSpeechSynthesisVoice(language: "vi-VN")
-        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, 0.56))
+        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, rate))
         utterance.pitchMultiplier = 1.02
         utterance.volume = 1.0
-        utterance.preUtteranceDelay = 0.0
+        utterance.preUtteranceDelay = preDelay
         utterance.postUtteranceDelay = 0.0
         
         activeUtteranceID = ObjectIdentifier(utterance)
@@ -224,7 +382,7 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         synthesizer.speak(utterance)
     }
     
-    private func spokenText(for card: Card, includeSuit: Bool, isRoundComplete: Bool) -> String {
+    private func spokenText(for card: Card, includeSuit: Bool, appendDoneSuffix: Bool) -> String {
         let base: String
         if card.isHidden {
             base = "Không"
@@ -260,7 +418,7 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
             }
         }
         
-        return isRoundComplete ? "\(base), xong" : base
+        return appendDoneSuffix ? "\(base), xong" : base
     }
     
     // MARK: - AVSpeechSynthesizerDelegate

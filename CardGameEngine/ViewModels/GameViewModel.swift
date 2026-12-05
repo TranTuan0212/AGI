@@ -27,7 +27,7 @@ public class GameViewModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(suitPreset.rawValue, forKey: "saved_suit_preset")
             if hasCalculatedResults {
-                calculateResults()
+                calculateResults(announceAudio: false)
             }
         }
     }
@@ -75,11 +75,21 @@ public class GameViewModel: ObservableObject {
         }
     }
     
-    // Âm thanh phản hồi khi nhận thành công lá bài bằng giọng nói (Mặc định: Tiếng Ting)
+    // Âm thanh phản hồi khi nhập/nhận lá bài (Mặc định: Đọc tên lá có/không chất tương ứng)
     @Published public var voiceFeedbackMode: VoiceFeedbackMode {
         didSet {
             UserDefaults.standard.set(voiceFeedbackMode.rawValue, forKey: "voice_feedback_mode")
             if voiceFeedbackMode == .off {
+                VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
+            }
+        }
+    }
+    
+    // Đọc to 2 nhà lớn nhất (mỗi nhà 2 lần) + lý do thắng khi hiện bảng kết quả (Mặc định: BẬT)
+    @Published public var announceResultsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(announceResultsEnabled, forKey: "announce_results_enabled")
+            if !announceResultsEnabled {
                 VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
             }
         }
@@ -111,7 +121,7 @@ public class GameViewModel: ObservableObject {
         didSet {
             UserDefaults.standard.set(isRankOnlyMode, forKey: "isRankOnlyMode")
             if isReadyToCalculate {
-                calculateResults()
+                calculateResults(announceAudio: false)
             }
         }
     }
@@ -220,7 +230,12 @@ public class GameViewModel: ObservableObject {
            let savedFeedback = VoiceFeedbackMode(rawValue: UserDefaults.standard.integer(forKey: "voice_feedback_mode")) {
             self.voiceFeedbackMode = savedFeedback
         } else {
-            self.voiceFeedbackMode = .ting
+            self.voiceFeedbackMode = .speakCard
+        }
+        if UserDefaults.standard.object(forKey: "announce_results_enabled") != nil {
+            self.announceResultsEnabled = UserDefaults.standard.bool(forKey: "announce_results_enabled")
+        } else {
+            self.announceResultsEnabled = true
         }
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
@@ -442,6 +457,29 @@ public class GameViewModel: ObservableObject {
         return nil
     }
     
+    private func triggerCardEnteredFeedback(card: Card) {
+        let willShowResults = isReadyToCalculate && gameType != .xiTo2
+        VoiceFeedbackAudioService.shared.playCardConfirmed(
+            card: card,
+            includeSuit: (!card.isRankOnly && !card.isHidden),
+            isRoundComplete: isReadyToCalculate,
+            willAnnounceResults: willShowResults && announceResultsEnabled,
+            isMicActive: isAnyVoiceRecording,
+            mode: voiceFeedbackMode
+        )
+    }
+    
+    public func replayResultAnnouncement() {
+        guard hasCalculatedResults else { return }
+        VoiceFeedbackAudioService.shared.announceTopTwoResults(
+            players: players,
+            gameType: gameType,
+            isMicActive: isAnyVoiceRecording,
+            interruptCurrent: true,
+            preDelay: 0.0
+        )
+    }
+    
     // Handle card click
     public func onCardTapped(_ card: Card) {
         // If already selected, do NOT remove from keypad! (Users must tap the card on the player's mat to remove)
@@ -449,6 +487,7 @@ public class GameViewModel: ObservableObject {
             return
         }
         
+        let historyCountBefore = actionHistory.count
         let commTargetCount = gameType.communityCardsCount
         let allPlayersFull = !players.isEmpty && players.indices.allSatisfy { players[$0].cards.count >= targetCards(for: $0) }
         
@@ -456,6 +495,9 @@ public class GameViewModel: ObservableObject {
             communityCards.append(card)
             actionHistory.append((card: card, target: "COMMUNITY"))
             isSelectingCommunity = communityCards.count < commTargetCount
+            if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
+                triggerCardEnteredFeedback(card: added)
+            }
             if isReadyToCalculate {
                 calculateResults()
             }
@@ -540,6 +582,10 @@ public class GameViewModel: ObservableObject {
             }
         }
         
+        if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
+            triggerCardEnteredFeedback(card: added)
+        }
+        
         // Auto-calculate immediately when all cards are dealt (no need to press "So bài")
         if isReadyToCalculate {
             calculateResults()
@@ -558,6 +604,7 @@ public class GameViewModel: ObservableObject {
     public func onRankTapped(_ rank: Rank) {
         clearResultsState()
         
+        let historyCountBefore = actionHistory.count
         let cardId = "rank_\(rank.rawValue)_\(UUID().uuidString)"
         let card = Card(rank: rank, suit: .spades, customId: cardId, isRankOnly: true)
         let commTargetCount = gameType.communityCardsCount
@@ -567,6 +614,9 @@ public class GameViewModel: ObservableObject {
             communityCards.append(card)
             actionHistory.append((card: card, target: "COMMUNITY"))
             isSelectingCommunity = communityCards.count < commTargetCount
+            if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
+                triggerCardEnteredFeedback(card: added)
+            }
             if isReadyToCalculate {
                 calculateResults()
             }
@@ -632,6 +682,10 @@ public class GameViewModel: ObservableObject {
                     isSelectingCommunity = communityCards.count < commTargetCount
                 }
             }
+        }
+        
+        if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
+            triggerCardEnteredFeedback(card: added)
         }
         
         if isReadyToCalculate {
@@ -643,6 +697,7 @@ public class GameViewModel: ObservableObject {
     public func onHiddenCardTapped() {
         clearResultsState()
         
+        let historyCountBefore = actionHistory.count
         let cardId = "hidden_\(UUID().uuidString)"
         let card = Card(rank: .two, suit: .spades, customId: cardId, isHidden: true)
         let commTargetCount = gameType.communityCardsCount
@@ -652,6 +707,9 @@ public class GameViewModel: ObservableObject {
             communityCards.append(card)
             actionHistory.append((card: card, target: "COMMUNITY"))
             isSelectingCommunity = communityCards.count < commTargetCount
+            if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
+                triggerCardEnteredFeedback(card: added)
+            }
             if isReadyToCalculate {
                 calculateResults()
             }
@@ -717,6 +775,10 @@ public class GameViewModel: ObservableObject {
                     isSelectingCommunity = communityCards.count < commTargetCount
                 }
             }
+        }
+        
+        if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
+            triggerCardEnteredFeedback(card: added)
         }
         
         if isReadyToCalculate {
@@ -1193,8 +1255,6 @@ public class GameViewModel: ObservableObject {
         let countBefore = actionHistory.count
         if item.isHidden {
             onHiddenCardTapped()
-        } else if isRankOnlyActive || item.suit == nil {
-            onRankTapped(item.rank)
         } else if let suit = item.suit {
             let card = Card(rank: item.rank, suit: suit)
             if cardOwner(card) == nil {
@@ -1202,6 +1262,8 @@ public class GameViewModel: ObservableObject {
             } else {
                 onRankTapped(item.rank)
             }
+        } else {
+            onRankTapped(item.rank)
         }
 
         if actionHistory.count > countBefore, let lastAction = actionHistory.last {
@@ -1212,18 +1274,14 @@ public class GameViewModel: ObservableObject {
             lastVoiceCardPlacedTime = CFAbsoluteTimeGetCurrent()
             lastPlacedVoiceWasHidden = item.isHidden
             lastPlacedVoiceRank = item.isHidden ? nil : item.rank
-            voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.isHidden ? "Ẩn" : lastAction.card.rank.displaySymbol) vào \(lastAction.target)")
-            
-            // Phát phản hồi âm thanh ("Ting" / "Ting-Ting" hoặc đọc lại tên lá vừa nhận)
-            VoiceFeedbackAudioService.shared.playCardConfirmed(
-                card: lastAction.card,
-                includeSuit: (!isRankOnlyActive && item.suit != nil),
-                isRoundComplete: isReadyToCalculate,
-                mode: voiceFeedbackMode
-            )
+            let suitSuffix = (!lastAction.card.isHidden && !lastAction.card.isRankOnly) ? lastAction.card.suit.rawValue : ""
+            voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.isHidden ? "Ẩn" : (lastAction.card.rank.displaySymbol + suitSuffix)) vào \(lastAction.target)")
             
             // Hiển thị trực tiếp luồng bài đã chốt trên banner (tối đa 8 lá gần nhất) để không bị mất chữ khi tách ngữ cảnh sau lá 10
-            let cardsFlow = confirmedVoiceCards.suffix(8).map { $0.isHidden ? "Ẩn" : $0.rank.displaySymbol }.joined(separator: " ➔ ")
+            let cardsFlow = confirmedVoiceCards.suffix(8).map {
+                if $0.isHidden { return "Ẩn" }
+                return $0.isRankOnly ? $0.rank.displaySymbol : "\($0.rank.displaySymbol)\($0.suit.rawValue)"
+            }.joined(separator: " ➔ ")
             self.voiceBannerText = "🎙️ Đã nhận: \(cardsFlow)"
             
             // Đồng bộ tức thì sang Web Live (tự xếp hàng & kết nối lại nếu socket vừa rớt)
@@ -1337,7 +1395,7 @@ public class GameViewModel: ObservableObject {
     }
     
     // Calculate Winner & Results
-    public func calculateResults() {
+    public func calculateResults(announceAudio: Bool = true) {
         guard isReadyToCalculate else { return }
         
         switch gameType {
@@ -1376,6 +1434,17 @@ public class GameViewModel: ObservableObject {
         
         // Ghi lại lịch sử ván đấu (Match History)
         recordMatchToHistory()
+        
+        // Đọc to 2 nhà lớn nhất (mỗi nhà 2 lần) + lý do thắng ngay khi ra bảng kết quả
+        if announceAudio && announceResultsEnabled {
+            VoiceFeedbackAudioService.shared.announceTopTwoResults(
+                players: players,
+                gameType: gameType,
+                isMicActive: isAnyVoiceRecording,
+                interruptCurrent: false,
+                preDelay: 0.24
+            )
+        }
     }
     
     private func recordMatchToHistory() {

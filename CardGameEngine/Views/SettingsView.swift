@@ -96,6 +96,79 @@ public struct SettingsView: View {
                     }
                 }
                 
+                Section(header: Text("🔊 Âm Thanh Đọc Bài & Kết Quả")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Khi nhập lá bài (tay & giọng nói)")
+                                .font(.subheadline)
+                            Spacer()
+                            if viewModel.voiceFeedbackMode != .off {
+                                Button(action: {
+                                    VoiceFeedbackAudioService.shared.playPreview(
+                                        mode: viewModel.voiceFeedbackMode,
+                                        isMicActive: viewModel.isAnyVoiceRecording || isTrainingRecording
+                                    )
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                        Text("Nghe thử")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.blue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                        
+                        Picker("Phản hồi khi nhập bài", selection: $viewModel.voiceFeedbackMode) {
+                            ForEach(VoiceFeedbackMode.allCases) { mode in
+                                Text(mode.shortTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        
+                        Text(viewModel.voiceFeedbackMode.descriptionVN)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Đọc to 2 nhà lớn nhất khi ra kết quả", isOn: $viewModel.announceResultsEnabled)
+                        
+                        HStack {
+                            Text("Mỗi nhà đọc 2 lần kèm lý do thắng (áp dụng mọi loại bài).")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            if viewModel.announceResultsEnabled {
+                                Button(action: {
+                                    VoiceFeedbackAudioService.shared.playResultAnnouncementPreview(
+                                        isMicActive: viewModel.isAnyVoiceRecording || isTrainingRecording
+                                    )
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                        Text("Thử KQ")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                
                 if licenseService.isVoiceUnlocked {
                     Section(header: Text("Chế Độ Giọng Nói (Voice Mode)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
@@ -153,47 +226,6 @@ public struct SettingsView: View {
                             .font(.subheadline)
                             .foregroundColor(.blue)
                     }
-                    
-                    // Âm thanh phản hồi khi nhận số: Tắt / Tiếng Ting / Đọc lại số
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Phản hồi khi nhận bài")
-                                .font(.subheadline)
-                            Spacer()
-                            if viewModel.voiceFeedbackMode != .off {
-                                Button(action: {
-                                    VoiceFeedbackAudioService.shared.playPreview(
-                                        mode: viewModel.voiceFeedbackMode,
-                                        isMicActive: viewModel.isAnyVoiceRecording || isTrainingRecording
-                                    )
-                                }) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "speaker.wave.2.fill")
-                                        Text("Nghe thử")
-                                    }
-                                    .font(.caption.bold())
-                                    .foregroundColor(.blue)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Color.blue.opacity(0.12))
-                                    .cornerRadius(8)
-                                }
-                                .buttonStyle(PlainButtonStyle())
-                            }
-                        }
-                        
-                        Picker("Phản hồi khi nhận bài", selection: $viewModel.voiceFeedbackMode) {
-                            ForEach(VoiceFeedbackMode.allCases) { mode in
-                                Text(mode.shortTitle).tag(mode)
-                            }
-                        }
-                        .pickerStyle(SegmentedPickerStyle())
-                        
-                        Text(viewModel.voiceFeedbackMode.descriptionVN)
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 2)
                     
                     // Mẹo đọc chống Apple ghép số
                     VStack(alignment: .leading, spacing: 6) {

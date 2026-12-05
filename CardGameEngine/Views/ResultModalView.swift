@@ -84,6 +84,7 @@ public struct ResultModalView: View {
                         let btnSize = viewModel.floatingCloseButtonSize
                         
                         Button(action: {
+                            VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
                             viewModel.isShowResultModal = false
                             if viewModel.isVoiceMode {
                                 viewModel.resetTable()
@@ -122,8 +123,22 @@ public struct ResultModalView: View {
             .navigationTitle("Kết Quả So Bài")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(action: {
+                        viewModel.replayResultAnnouncement()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "speaker.wave.2.fill")
+                                .font(.system(size: 14, weight: .bold))
+                            Text("Đọc lại")
+                                .font(.system(size: 13, weight: .bold))
+                        }
+                        .foregroundColor(.blue)
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button(action: {
+                        VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
                         viewModel.isShowResultModal = false
                         if viewModel.isVoiceMode {
                             viewModel.resetTable()
@@ -138,6 +153,9 @@ public struct ResultModalView: View {
                         .foregroundColor(.red)
                     }
                 }
+            }
+            .onDisappear {
+                VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
             }
         }
     }
