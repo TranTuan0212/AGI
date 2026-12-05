@@ -202,41 +202,37 @@ public final class PersonalVoiceAIService: ObservableObject {
     private let legacyStorageFileNameV2 = "personal_voice_ai_templates_v2.json"
     private let legacyStorageFileNameV1 = "personal_voice_ai_templates_v1.json"
     
-    // Hardware Audio Engine & Endpoint State
+    // Hardware Audio Engine & Resample State (bảo vệ bằng audioLock)
     private var audioEngine: AVAudioEngine?
     private var isTapInstalled: Bool = false
     private let audioLock = NSLock()
     private var isAcceptingAudio: Bool = false
     private var sessionID: UUID = UUID()
     private var lastRmsUpdateTime: CFTimeInterval = 0
-    
-    // Bộ cắt âm tiết thích ứng phòng có quạt + vòng đệm nền 400ms để đo phổ tiếng quạt trực tiếp
     private var resampleRemainder48k: [Float] = []
-    private var pendingResampled16k: [Float] = []
-    private var preRollSamples: [Float] = []
-    private let preRollLimit: Int = 1120          // 70ms @ 16kHz giữ trọn phụ âm đầu
-    private var recentNoiseSamples: [Float] = []
-    private let recentNoiseLimit: Int = 6400      // 400ms @ 16kHz tiếng nền / tiếng quạt ngay trước khi nói
-    private var noiseFloorRms: Float = 0.0018
-    private var recentRmsWindow: [Float] = []      // cửa sổ trượt 600ms (60 khung) đo nền quạt ổn định (p15)
-    private var floorUpdateTick: Int = 0
-    private var startupFramesCount: Int = 0
-    private var inSpeech: Bool = false
-    private var waitingSilenceAfterLongSpeech: Bool = false
-    private var longSilenceFramesCount: Int = 0
-    private var consecutiveSpeechFrames: Int = 0
-    private var quietFramesInSpeech: Int = 0
-    private var utteranceSamples: [Float] = []
-    private var utterancePeakRms: Float = 0.0
-    private var activeSilenceFramesToEnd: Int = 8 // 80ms cho live, 130ms cho train
     private var isSpeakerTTSMuted: Bool = false
     private var speakerTTSMuteUntil: CFTimeInterval = 0
     
-    // Processing queue tách biệt hoàn toàn khỏi CoreAudio tap (chỉ xử lý Silero VAD & DSP trên hàng đợi tuần tự này)
+    // Processing queue tuần tự tách biệt khỏi CoreAudio tap: toàn bộ Silero VAD Streaming & DSP chạy ở đây (0 tranh chấp lock)
     private let processingQueue = DispatchQueue(label: "com.trantuan.personalVoiceAI.dsp", qos: .userInitiated)
     #if canImport(SherpaOnnx)
     private var sileroVad: SherpaOnnxVoiceActivityDetectorWrapper? = nil
     #endif
+    private var sileroPending512: [Float] = []
+    private var noiseDelayChunks: [[Float]] = [] // đệm trễ 128ms (4 gói 512) để phần đầu từ nói KHÔNG bao giờ lọt vào phổ nền quạt
+    private var recentNoiseSamples: [Float] = []
+    private let recentNoiseLimit: Int = 6400 // 400ms @ 16kHz nền yên tĩnh do Silero xác nhận (!isSpeechDetected)
+    
+    // Bộ cắt Energy dự phòng (CHỈ dùng khi thu ô thứ 15 🛡️ Bỏ qua hoặc nếu máy thiếu file silero_vad.onnx)
+    private var fallbackPending16k: [Float] = []
+    private var fallbackPreRoll: [Float] = []
+    private var fallbackUtterance: [Float] = []
+    private var fallbackNoiseFloor: Float = 0.0020
+    private var fallbackInSpeech: Bool = false
+    private var fallbackConsecSpeech: Int = 0
+    private var fallbackQuietFrames: Int = 0
+    private var fallbackPeakRms: Float = 0.0
+    private var activeSilenceFramesToEnd: Int = 8 // cho nhánh fallback / reject class
     
     // Callbacks hiện tại
     private var currentTrainingLabel: PersonalVoiceCardLabel? = nil
@@ -383,13 +379,15 @@ public final class PersonalVoiceAIService: ObservableObject {
                 return
             }
             let created: SherpaOnnxVoiceActivityDetectorWrapper = autoreleasepool {
+                // Silero VAD Neural chạy luồng trực tiếp (streaming) quyết định 100% lúc bắt đầu/kết thúc tiếng nói!
+                // Ngưỡng 0.35: bắt nhạy cả giọng nói nhỏ/xa mic (tiếng gõ/đập bài chạy luồng liên tục chỉ đạt 0.04–0.06)
                 let sileroConfig = sherpaOnnxSileroVadModelConfig(
                     model: vadPath,
-                    threshold: 0.40,
-                    minSilenceDuration: 0.12,
-                    minSpeechDuration: 0.055,
+                    threshold: 0.35,
+                    minSilenceDuration: 0.14,
+                    minSpeechDuration: 0.064,
                     windowSize: 512,
-                    maxSpeechDuration: 5.0
+                    maxSpeechDuration: 6.0
                 )
                 var vadConfig = sherpaOnnxVadModelConfig(
                     sileroVad: sileroConfig,
@@ -398,7 +396,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                     provider: "cpu",
                     debug: 0
                 )
-                return SherpaOnnxVoiceActivityDetectorWrapper(config: &vadConfig, buffer_size_in_seconds: 10.0)
+                return SherpaOnnxVoiceActivityDetectorWrapper(config: &vadConfig, buffer_size_in_seconds: 15.0)
             }
             self.sileroVad = created
             DispatchQueue.main.async {
@@ -423,45 +421,24 @@ public final class PersonalVoiceAIService: ObservableObject {
         #endif
     }
     
-    /// Chạy mạng nơ-ron Silero VAD (luôn gọi trên processingQueue) để xác nhận đúng là TIẾNG NGƯỜI NÓI THẬT (~3ms)
-    private func verifyHumanSpeechWithSileroVAD(_ samples: [Float]) -> Bool {
+    /// Làm sạch toàn bộ trạng thái Silero VAD Streaming & bộ đệm nền trên processingQueue
+    private func resetStreamingVadStateOnQueue(clearNoiseProfile: Bool) {
+        sileroPending512.removeAll(keepingCapacity: true)
+        noiseDelayChunks.removeAll(keepingCapacity: true)
+        if clearNoiseProfile {
+            recentNoiseSamples.removeAll(keepingCapacity: true)
+        }
+        fallbackPending16k.removeAll(keepingCapacity: true)
+        fallbackPreRoll.removeAll(keepingCapacity: true)
+        fallbackUtterance.removeAll(keepingCapacity: true)
+        fallbackNoiseFloor = 0.0020
+        fallbackInSpeech = false
+        fallbackConsecSpeech = 0
+        fallbackQuietFrames = 0
+        fallbackPeakRms = 0.0
         #if canImport(SherpaOnnx)
-        guard let vad = self.sileroVad else { return true }
-        guard !samples.isEmpty else { return false }
-        
-        // Chuẩn hóa nhẹ bản sao về mức RMS chuẩn 0.08 (tối đa 25x) để Silero nhận cực nhạy cả giọng nhỏ hoặc nói xa mic
-        var sumSq: Float = 0
-        vDSP_svesq(samples, 1, &sumSq, vDSP_Length(samples.count))
-        let rms = sqrt(sumSq / Float(samples.count))
-        let gain: Float = rms > 1e-4 ? min(25.0, 0.08 / rms) : 1.0
-        
-        let prePad = 2048   // 128ms yên lặng đầu giúp RNN khởi tạo sạch
-        let postPad = 4096  // 256ms yên lặng cuối giúp chốt segment sạch
-        var padded = [Float](repeating: 0, count: prePad + samples.count + postPad)
-        for i in 0..<samples.count {
-            let v = samples[i] * gain
-            padded[prePad + i] = max(-0.95, min(0.95, v))
-        }
-        
-        vad.reset()
-        vad.clear()
-        let chunk = 512
-        var idx = 0
-        while idx + chunk <= padded.count {
-            let slice = Array(padded[idx..<(idx + chunk)])
-            vad.acceptWaveform(samples: slice)
-            idx += chunk
-        }
-        vad.flush()
-        let hasHumanSpeech = !vad.isEmpty()
-        while !vad.isEmpty() {
-            vad.pop()
-        }
-        vad.reset()
-        vad.clear()
-        return hasHumanSpeech
-        #else
-        return true
+        sileroVad?.reset()
+        sileroVad?.clear()
         #endif
     }
     
@@ -681,11 +658,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         switch sensitivity {
         case .strict:
-            return min(0.36, max(0.18, intra * 1.25))
+            return min(0.38, max(0.26, intra * 1.45))
         case .balanced:
-            return min(0.42, max(0.22, intra * 1.42))
+            return min(0.46, max(0.32, intra * 1.65))
         case .sensitive:
-            return min(0.52, max(0.28, intra * 1.68))
+            return min(0.56, max(0.38, intra * 1.95))
         }
     }
     
@@ -832,26 +809,21 @@ public final class PersonalVoiceAIService: ObservableObject {
         startAudioEngineInternal()
     }
     
-    /// Chặn tạm thời bộ phát hiện âm tiết khi TTS đang phát ra loa ngoài (không phải tai nghe) để tránh dội mic 100%
+    /// Chặn tạm thời luồng âm thanh khi TTS đang phát ra loa ngoài (không phải tai nghe) để tránh dội mic 100%
     public func setTTSPlaybackActive(_ active: Bool) {
         audioLock.lock()
         isSpeakerTTSMuted = active
         if active {
-            pendingResampled16k.removeAll(keepingCapacity: true)
-            preRollSamples.removeAll(keepingCapacity: true)
-            utteranceSamples.removeAll(keepingCapacity: true)
-            recentRmsWindow.removeAll(keepingCapacity: true)
-            floorUpdateTick = 0
-            inSpeech = false
-            waitingSilenceAfterLongSpeech = false
-            longSilenceFramesCount = 0
-            consecutiveSpeechFrames = 0
-            quietFramesInSpeech = 0
-            utterancePeakRms = 0.0
+            resampleRemainder48k.removeAll(keepingCapacity: true)
         } else {
             speakerTTSMuteUntil = CACurrentMediaTime() + 0.14
         }
         audioLock.unlock()
+        if active {
+            processingQueue.async { [weak self] in
+                self?.resetStreamingVadStateOnQueue(clearNoiseProfile: false)
+            }
+        }
     }
     
     public func stopRecording() {
@@ -860,22 +832,14 @@ public final class PersonalVoiceAIService: ObservableObject {
         isSpeakerTTSMuted = false
         speakerTTSMuteUntil = 0
         resampleRemainder48k.removeAll(keepingCapacity: false)
-        pendingResampled16k.removeAll(keepingCapacity: false)
-        preRollSamples.removeAll(keepingCapacity: false)
-        recentNoiseSamples.removeAll(keepingCapacity: false)
-        utteranceSamples.removeAll(keepingCapacity: false)
-        recentRmsWindow.removeAll(keepingCapacity: false)
-        floorUpdateTick = 0
-        inSpeech = false
-        waitingSilenceAfterLongSpeech = false
-        longSilenceFramesCount = 0
-        consecutiveSpeechFrames = 0
-        quietFramesInSpeech = 0
-        utterancePeakRms = 0.0
         audioLock.unlock()
         
         let deadSession = UUID()
         sessionID = deadSession
+        
+        processingQueue.async { [weak self] in
+            self?.resetStreamingVadStateOnQueue(clearNoiseProfile: true)
+        }
         
         let syncCb = self.onExternalStatusSync
         let devName = self.currentInputDeviceName
@@ -925,7 +889,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         do {
             // Dùng mode: .default mở toàn bộ pre-amp micro iPhone (nhạy hơn 4x–8x so với .voiceChat khi đặt máy trên bàn),
-            // kết hợp Silero VAD Neural (629 KB) gác cửa chặn tiếng gõ/tạp âm/quạt!
+            // giao toàn quyền cắt tiếng & chặn gõ/tạp âm/quạt cho mạng nơ-ron Silero VAD Streaming!
             try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
             try? audioSession.setPreferredIOBufferDuration(0.005)
@@ -961,22 +925,12 @@ public final class PersonalVoiceAIService: ObservableObject {
             isSpeakerTTSMuted = false
             speakerTTSMuteUntil = 0
             resampleRemainder48k.removeAll(keepingCapacity: true)
-            pendingResampled16k.removeAll(keepingCapacity: true)
-            preRollSamples.removeAll(keepingCapacity: true)
-            recentNoiseSamples.removeAll(keepingCapacity: true)
-            utteranceSamples.removeAll(keepingCapacity: true)
-            recentRmsWindow.removeAll(keepingCapacity: true)
-            floorUpdateTick = 0
-            noiseFloorRms = 0.0020
-            startupFramesCount = 0
-            inSpeech = false
-            waitingSilenceAfterLongSpeech = false
-            longSilenceFramesCount = 0
-            consecutiveSpeechFrames = 0
-            quietFramesInSpeech = 0
-            utterancePeakRms = 0.0
             isAcceptingAudio = true
             audioLock.unlock()
+            
+            processingQueue.async { [weak self] in
+                self?.resetStreamingVadStateOnQueue(clearNoiseProfile: true)
+            }
             
             inputNode.installTap(onBus: 0, bufferSize: 512, format: format) { [weak self] buffer, _ in
                 guard let self = self else { return }
@@ -991,10 +945,10 @@ public final class PersonalVoiceAIService: ObservableObject {
             let syncCb = self.onExternalStatusSync
             DispatchQueue.main.async {
                 self.isRecording = true
-                self.clarityStatus = "⚪ Đang đo nền & chờ tiếng..."
+                self.clarityStatus = "🧠 Silero Neural đang nghe..."
                 self.clarityColor = "gray"
             }
-            syncCb?(true, 0.0, "⚪ Đang đo nền & chờ tiếng...", "gray", devName)
+            syncCb?(true, 0.0, "🧠 Silero Neural đang nghe...", "gray", devName)
             
         } catch {
             let msg = "Lỗi khởi động mic AI Tự Train: \(error.localizedDescription)"
@@ -1003,7 +957,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    // MARK: - Real-Time Tap Resampling, Fan-Adaptive Noise Tracking & Long-Sentence Rejection
+    // MARK: - Real-Time Audio Tap -> Resample 16kHz -> Pure Streaming Silero VAD Neural
     private func handleAudioTapBuffer(_ buffer: AVAudioPCMBuffer, session: UUID) {
         guard let channelData = buffer.floatChannelData?[0] else { return }
         let frameLength = Int(buffer.frameLength)
@@ -1041,8 +995,6 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         let rawInput = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
-        var completedUtterances: [([Float], [Float], Float, Float)] = []
-        var rejectedLongSentencePeak: Float? = nil
         
         audioLock.lock()
         guard isAcceptingAudio, self.sessionID == session else {
@@ -1083,233 +1035,287 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             samples16k = out
         }
+        audioLock.unlock()
         
-        pendingResampled16k.append(contentsOf: samples16k)
-        let isCurrentlyTraining = (self.currentTrainingLabel != nil)
-        let isTrainingReject = (self.currentTrainingLabel?.isRejectClass == true)
+        guard !samples16k.isEmpty else { return }
+        processingQueue.async { [weak self] in
+            guard let self = self, self.sessionID == session else { return }
+            self.processIncomingAudio16k(samples16k, session: session)
+        }
+    }
+    
+    /// Toàn quyền điều phối luồng 16kHz bởi Mạng Nơ-Ron Silero VAD Streaming (không bị Energy VAD thủ công chặn đầu vào!)
+    private func processIncomingAudio16k(_ samples16k: [Float], session: UUID) {
+        guard self.sessionID == session else { return }
+        let isRejectTrain = (self.currentTrainingLabel?.isRejectClass == true)
         
-        // Xử lý từng lát 10ms (160 mẫu @ 16kHz)
-        while pendingResampled16k.count >= hopSize {
-            let slice = Array(pendingResampled16k.prefix(hopSize))
-            pendingResampled16k.removeFirst(hopSize)
+        // Chỉ dùng nhánh Energy đơn giản khi thu ô thứ 15 `🛡️ Mẫu Bỏ Qua` (để thu được tiếng gõ/tạp âm) hoặc khi thiếu file Silero
+        if isRejectTrain || !isSileroVadLoadedOnQueue {
+            feedFallbackEnergyVAD(samples16k, session: session, isRejectClass: isRejectTrain)
+            return
+        }
+        
+        #if canImport(SherpaOnnx)
+        guard let vad = self.sileroVad else { return }
+        sileroPending512.append(contentsOf: samples16k)
+        
+        while sileroPending512.count >= 512 {
+            let chunk = Array(sileroPending512.prefix(512))
+            sileroPending512.removeFirst(512)
+            
+            vad.acceptWaveform(samples: chunk)
+            if !vad.isSpeechDetected() {
+                // Đưa vào hàng đợi trễ 128ms (4 gói; 64ms lúc mới mở mic) trước khi nạp vào phổ nền quạt -> không bao giờ dính phụ âm đầu!
+                let delayLimit = recentNoiseSamples.count < frameSize ? 2 : 4
+                noiseDelayChunks.append(chunk)
+                if noiseDelayChunks.count > delayLimit {
+                    let pureNoiseChunk = noiseDelayChunks.removeFirst()
+                    recentNoiseSamples.append(contentsOf: pureNoiseChunk)
+                    if recentNoiseSamples.count > recentNoiseLimit {
+                        recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
+                    }
+                }
+            } else {
+                // Silero vừa phát hiện tiếng người -> bỏ ngay 4 gói đệm gần nhất (vốn là phần khởi đầu của từ nói)
+                noiseDelayChunks.removeAll(keepingCapacity: true)
+            }
+            
+            while !vad.isEmpty() {
+                let segment = vad.front()
+                vad.pop()
+                guard self.sessionID == session else { return }
+                let segSamples = segment.samples
+                if segSamples.count >= frameSize {
+                    handleSileroSpeechSegment(segSamples, recentNoise: recentNoiseSamples, session: session)
+                }
+            }
+        }
+        #endif
+    }
+    
+    /// Nhánh Energy VAD gọn nhẹ (chỉ dùng cho ô thứ 15 `🛡️ Mẫu Bỏ Qua` hoặc dự phòng nếu thiếu file `silero_vad.onnx`)
+    private func feedFallbackEnergyVAD(_ samples16k: [Float], session: UUID, isRejectClass: Bool) {
+        fallbackPending16k.append(contentsOf: samples16k)
+        let preLimit = 1120
+        while fallbackPending16k.count >= hopSize {
+            let slice = Array(fallbackPending16k.prefix(hopSize))
+            fallbackPending16k.removeFirst(hopSize)
             
             var sq: Float = 0
             for s in slice { sq += s * s }
             let rms = sqrt(sq / Float(hopSize))
+            let startTh = max(Float(0.0025), fallbackNoiseFloor * 2.0)
             
-            // Theo dõi cửa sổ trượt 600ms (p15/p85): tự khóa đúng nền phòng / nền quạt chạy đều (tối đa 0.035 cho mode .default)
-            // nhưng KHÔNG bao giờ đẩy nền lên khi người dùng đọc nhắc lại nhiều lần (giọng người luôn có khe tụt p15 thấp & p85/p15 >= 2.2)
-            recentRmsWindow.append(rms)
-            if recentRmsWindow.count > 60 {
-                recentRmsWindow.removeFirst()
-            }
-            floorUpdateTick += 1
-            if floorUpdateTick >= 10 && recentRmsWindow.count >= 25 {
-                floorUpdateTick = 0
-                let sortedWin = recentRmsWindow.sorted()
-                let p15 = sortedWin[Int(Float(sortedWin.count - 1) * 0.15)]
-                let p85 = sortedWin[Int(Float(sortedWin.count - 1) * 0.85)]
-                if p15 > noiseFloorRms && p15 <= 0.035 && (p85 / max(p15, 1e-5)) < 2.2 {
-                    noiseFloorRms = min(0.035, noiseFloorRms * 0.45 + p15 * 0.55)
-                } else if p15 < noiseFloorRms {
-                    noiseFloorRms = max(0.0003, noiseFloorRms * 0.70 + p15 * 0.30)
+            if !fallbackInSpeech {
+                fallbackPreRoll.append(contentsOf: slice)
+                if fallbackPreRoll.count > preLimit {
+                    fallbackPreRoll.removeFirst(fallbackPreRoll.count - preLimit)
                 }
-            }
-            
-            // 60ms đầu khi mở mic: đo nhanh nền phòng (<= 0.025); nếu bạn nói ngay (> 0.025) thì nhận luôn không nuốt từ đầu!
-            if startupFramesCount < 6 {
-                if rms < 0.0250 {
-                    startupFramesCount += 1
-                    if startupFramesCount == 1 {
-                        noiseFloorRms = min(0.025, max(0.0003, rms))
-                    } else {
-                        noiseFloorRms = min(0.025, max(0.0003, noiseFloorRms * 0.75 + rms * 0.25))
+                if rms >= startTh {
+                    fallbackConsecSpeech += 1
+                    if fallbackConsecSpeech >= 2 {
+                        fallbackInSpeech = true
+                        fallbackQuietFrames = 0
+                        fallbackPeakRms = rms
+                        fallbackUtterance = fallbackPreRoll
+                        fallbackPreRoll.removeAll(keepingCapacity: true)
+                    }
+                } else {
+                    fallbackConsecSpeech = 0
+                    if rms < fallbackNoiseFloor {
+                        fallbackNoiseFloor = max(0.0003, fallbackNoiseFloor * 0.88 + rms * 0.12)
+                    } else if rms < max(Float(0.005), fallbackNoiseFloor * 1.45) {
+                        fallbackNoiseFloor = min(0.030, fallbackNoiseFloor * 0.96 + rms * 0.04)
                     }
                     recentNoiseSamples.append(contentsOf: slice)
                     if recentNoiseSamples.count > recentNoiseLimit {
                         recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
                     }
-                    preRollSamples.append(contentsOf: slice)
-                    if preRollSamples.count > preRollLimit {
-                        preRollSamples.removeFirst(preRollSamples.count - preRollLimit)
-                    }
-                    continue
-                } else {
-                    startupFramesCount = 6
-                }
-            }
-            
-            let startThresh = max(Float(0.0018), noiseFloorRms * 1.75)
-            
-            // Khiên 1: Sau khi hủy 1 câu nói chuyện dài liên tục (>= 0.92s), chờ im lặng nhẹ 120ms rồi mở lại (tự mở khóa cả dưới quạt mạnh nhờ p15!)
-            if waitingSilenceAfterLongSpeech {
-                if rms < max(noiseFloorRms * 1.55, Float(0.0045)) {
-                    longSilenceFramesCount += 1
-                    if rms < max(Float(0.0040), noiseFloorRms * 1.40) {
-                        recentNoiseSamples.append(contentsOf: slice)
-                        if recentNoiseSamples.count > recentNoiseLimit {
-                            recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
-                        }
-                    }
-                    if longSilenceFramesCount >= 12 {
-                        waitingSilenceAfterLongSpeech = false
-                        longSilenceFramesCount = 0
-                        preRollSamples.removeAll(keepingCapacity: true)
-                    }
-                } else {
-                    longSilenceFramesCount = 0
-                }
-                continue
-            }
-            
-            if !inSpeech {
-                preRollSamples.append(contentsOf: slice)
-                if preRollSamples.count > preRollLimit {
-                    preRollSamples.removeFirst(preRollSamples.count - preRollLimit)
-                }
-                if rms >= startThresh {
-                    consecutiveSpeechFrames += 1
-                    if consecutiveSpeechFrames >= 2 {
-                        inSpeech = true
-                        quietFramesInSpeech = 0
-                        utterancePeakRms = rms
-                        utteranceSamples = preRollSamples
-                        preRollSamples.removeAll(keepingCapacity: true)
-                    }
-                } else {
-                    consecutiveSpeechFrames = 0
-                    // Cập nhật nền phòng an toàn, kẹp trần 0.035 phù hợp pre-amp cao của mode .default
-                    if rms < noiseFloorRms {
-                        noiseFloorRms = max(0.0003, noiseFloorRms * 0.88 + rms * 0.12)
-                    } else if rms < max(Float(0.0040), noiseFloorRms * 1.40) {
-                        noiseFloorRms = min(0.035, noiseFloorRms * 0.96 + rms * 0.04)
-                    }
-                    // Chỉ nạp khung thực sự yên tĩnh vào vòng đệm đo phổ quạt (tránh lọt tiếng thở / đuôi chữ)
-                    if rms < max(Float(0.0040), noiseFloorRms * 1.40) {
-                        recentNoiseSamples.append(contentsOf: slice)
-                        if recentNoiseSamples.count > recentNoiseLimit {
-                            recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
-                        }
-                    }
                 }
             } else {
-                utteranceSamples.append(contentsOf: slice)
-                if rms > utterancePeakRms {
-                    utterancePeakRms = rms
-                }
-                
-                let endThresh = max(noiseFloorRms * 1.38, min(utterancePeakRms * 0.14, Float(0.010)))
-                if rms < endThresh {
-                    quietFramesInSpeech += 1
-                } else {
-                    quietFramesInSpeech = 0
-                }
-                
-                // Trần độ dài rộng rãi 0.92s cho Live (đọc chậm/kéo hơi không bị cắt oan), chỉ hủy câu nói dài liên tục thật sự
-                let maxSec: Double = isCurrentlyTraining ? 0.95 : 0.92
-                let maxSamples = Int(targetSampleRate * maxSec)
-                let hitMaxLength = utteranceSamples.count >= maxSamples
-                
-                if hitMaxLength && !isTrainingReject {
-                    // Khiên 1: Câu nói chuyện dài liên tục (>= 0.92s) -> hủy bỏ không đoán số
-                    rejectedLongSentencePeak = utterancePeakRms
-                    utteranceSamples.removeAll(keepingCapacity: true)
-                    inSpeech = false
-                    consecutiveSpeechFrames = 0
-                    quietFramesInSpeech = 0
-                    utterancePeakRms = 0.0
-                    waitingSilenceAfterLongSpeech = true
-                    longSilenceFramesCount = 0
-                } else if quietFramesInSpeech >= activeSilenceFramesToEnd || (hitMaxLength && isTrainingReject) {
-                    let captured = utteranceSamples
-                    let peak = utterancePeakRms
-                    let floor = noiseFloorRms
-                    let noiseSnap = recentNoiseSamples
-                    
-                    utteranceSamples.removeAll(keepingCapacity: true)
-                    inSpeech = false
-                    consecutiveSpeechFrames = 0
-                    quietFramesInSpeech = 0
-                    utterancePeakRms = 0.0
-                    
-                    let minStrongPeak = max(Float(0.0028), floor * 1.90)
-                    if captured.count >= Int(targetSampleRate * 0.09) && peak >= minStrongPeak {
-                        completedUtterances.append((captured, noiseSnap, peak, floor))
+                fallbackUtterance.append(contentsOf: slice)
+                if rms > fallbackPeakRms { fallbackPeakRms = rms }
+                let endTh = max(fallbackNoiseFloor * 1.45, min(fallbackPeakRms * 0.16, Float(0.012)))
+                if rms < endTh { fallbackQuietFrames += 1 } else { fallbackQuietFrames = 0 }
+                let maxSamples = Int(targetSampleRate * 1.15)
+                if fallbackQuietFrames >= activeSilenceFramesToEnd || fallbackUtterance.count >= maxSamples {
+                    let captured = fallbackUtterance
+                    let peak = fallbackPeakRms
+                    fallbackUtterance.removeAll(keepingCapacity: true)
+                    fallbackInSpeech = false
+                    fallbackConsecSpeech = 0
+                    fallbackQuietFrames = 0
+                    fallbackPeakRms = 0.0
+                    if captured.count >= Int(targetSampleRate * 0.08) && peak >= max(Float(0.0030), fallbackNoiseFloor * 2.0) {
+                        processFinalUtterancePiece(captured, recentNoise: recentNoiseSamples, peakRms: peak, isRejectClass: isRejectClass, session: session)
                     }
                 }
-            }
-        }
-        audioLock.unlock()
-        
-        if let longPeak = rejectedLongSentencePeak {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.sessionID == session else { return }
-                if self.currentTrainingLabel != nil {
-                    self.onTrainingSampleCaptured?(false, "Đoạn nói quá dài — hãy chỉ đọc 1 từ ngắn cho lá bài.")
-                } else {
-                    self.onRejectedNoise?(1.0, longPeak, "Câu nói dài / gió liên tục")
-                }
-            }
-        }
-        
-        for (pcm, noiseSnap, peak, floor) in completedUtterances {
-            processingQueue.async { [weak self] in
-                guard let self = self, self.sessionID == session else { return }
-                self.processCompletedUtterance(pcm, recentNoise: noiseSnap, peakRms: peak, noiseFloor: floor, session: session)
             }
         }
     }
     
-    // MARK: - Utterance Trimming, Silero VAD Neural Gate, Anti-Knock Physics & 29-Dim Cosine DTW
-    private func processCompletedUtterance(
-        _ rawSamples: [Float],
+    /// Xử lý đoạn giọng nói người thật do Silero VAD Streaming cắt ra:
+    /// - Ở chế độ Live: nếu người dùng đọc nối tiếp nhanh (vd "5 ... 10 ... 7") khiến Silero gom chung, tự tách theo khe lặng >= 80ms;
+    ///   còn 1 số kéo hơi liên tục như "sáuuu" không có khe lặng giữa từ nên giữ nguyên trọn vẹn 1 lá!
+    private func handleSileroSpeechSegment(_ segSamples: [Float], recentNoise: [Float], session: UUID) {
+        let pureNoiseRms: Float
+        if recentNoise.count >= frameSize {
+            var sq: Float = 0
+            vDSP_svesq(recentNoise, 1, &sq, vDSP_Length(recentNoise.count))
+            pureNoiseRms = sqrt(sq / Float(recentNoise.count))
+        } else {
+            pureNoiseRms = 0.0008
+        }
+        
+        let pieces: [[Float]] = (currentTrainingLabel != nil) ? [segSamples] : splitSegmentBySilentValleys(segSamples, noiseFloor: pureNoiseRms)
+        for piece in pieces {
+            guard self.sessionID == session else { return }
+            guard let trim = trimSileroPiece(piece, noiseFloor: pureNoiseRms, allowRelaxed: false) else {
+                if currentTrainingLabel != nil {
+                    DispatchQueue.main.async {
+                        self.onTrainingSampleCaptured?(false, "Đoạn nói quá ngắn (<50ms) hoặc quá dài (>1.45s) — hãy đọc gọn 1 lá bài.")
+                    }
+                } else {
+                    // Tính peakRms để ghi nhật ký nếu là câu nói chuyện dài liên tục (> 1.45s)
+                    let durSec = Float(piece.count) / Float(targetSampleRate)
+                    if durSec > 1.45 {
+                        var sumSq: Float = 0
+                        vDSP_svesq(piece, 1, &sumSq, vDSP_Length(piece.count))
+                        let r = sqrt(sumSq / Float(max(1, piece.count)))
+                        DispatchQueue.main.async {
+                            guard self.sessionID == session else { return }
+                            self.onRejectedNoise?(1.0, r, String(format: "Câu nói chuyện dài (%.2fs)", durSec))
+                        }
+                    }
+                }
+                continue
+            }
+            processFinalUtterancePiece(trim.samples, recentNoise: recentNoise, peakRms: trim.peakRms, isRejectClass: false, session: session)
+        }
+    }
+    
+    /// Tách các lá bài đọc liền hơi trong cùng 1 đoạn Silero CHỈ KHI có khe lặng thật >= 80ms (< max(nền*1.45, 14% đỉnh))
+    private func splitSegmentBySilentValleys(_ samples: [Float], noiseFloor: Float) -> [[Float]] {
+        let win = hopSize // 10ms
+        let nf = samples.count / win
+        guard nf >= 30 else { return [samples] } // < 300ms chắc chắn chỉ là 1 âm tiết
+        
+        var frameRms = [Float](repeating: 0, count: nf)
+        var peak: Float = 0
+        for f in 0..<nf {
+            let start = f * win
+            var sq: Float = 0
+            for i in start..<(start + win) {
+                let s = samples[i]
+                sq += s * s
+            }
+            let r = sqrt(sq / Float(win))
+            frameRms[f] = r
+            if r > peak { peak = r }
+        }
+        guard peak > 1e-4 else { return [] }
+        
+        let valleyThresh = max(noiseFloor * 1.45, max(peak * 0.14, Float(0.0012)))
+        var splitPoints: [Int] = []
+        var valleyStart: Int? = nil
+        var seenSpeech = false
+        
+        for f in 0..<nf {
+            if frameRms[f] >= valleyThresh {
+                if let vs = valleyStart, seenSpeech {
+                    let valleyLen = f - vs
+                    if valleyLen >= 8 { // >= 80ms khe lặng thật giữa 2 lá bài
+                        splitPoints.append((vs + f) / 2)
+                    }
+                }
+                valleyStart = nil
+                seenSpeech = true
+            } else {
+                if seenSpeech && valleyStart == nil {
+                    valleyStart = f
+                }
+            }
+        }
+        
+        guard !splitPoints.isEmpty else { return [samples] }
+        
+        var pieces: [[Float]] = []
+        var prevFrame = 0
+        for sp in splitPoints {
+            if sp - prevFrame >= 6 {
+                let s0 = max(0, prevFrame * win)
+                let s1 = min(samples.count, sp * win)
+                pieces.append(Array(samples[s0..<s1]))
+            }
+            prevFrame = sp
+        }
+        if nf - prevFrame >= 6 {
+            let s0 = max(0, prevFrame * win)
+            pieces.append(Array(samples[s0..<samples.count]))
+        }
+        return pieces.isEmpty ? [samples] : pieces
+    }
+    
+    /// Cắt gọn phần đệm thừa đầu/đuôi trên đoạn giọng đã được Silero xác nhận (nhận thoải mái số kéo hơi tới 1.45s!)
+    private func trimSileroPiece(_ samples: [Float], noiseFloor: Float, allowRelaxed: Bool) -> (samples: [Float], peakRms: Float)? {
+        let win = hopSize // 10ms
+        let numFrames = samples.count / win
+        guard numFrames >= 5 else { return nil }
+        
+        var frameRms = [Float](repeating: 0, count: numFrames)
+        var maxRms: Float = 0
+        for f in 0..<numFrames {
+            let start = f * win
+            var sq: Float = 0
+            for i in start..<(start + win) {
+                let s = samples[i]
+                sq += s * s
+            }
+            let r = sqrt(sq / Float(win))
+            frameRms[f] = r
+            if r > maxRms { maxRms = r }
+        }
+        guard maxRms > 0.0006 else { return nil }
+        
+        let thresh = max(noiseFloor * 1.40, max(maxRms * 0.10, Float(0.0006)))
+        var firstActive: Int? = nil
+        var lastActive: Int? = nil
+        for f in 0..<numFrames {
+            if frameRms[f] >= thresh {
+                if firstActive == nil { firstActive = f }
+                lastActive = f
+            }
+        }
+        guard let first = firstActive, let last = lastActive else { return nil }
+        let coreFrames = last - first + 1
+        let minCore = allowRelaxed ? 4 : 5 // >= 50ms
+        guard coreFrames >= minCore else { return nil }
+        if !allowRelaxed && coreFrames > 145 {
+            return nil // > 1.45s nói liên tục không khe lặng -> câu nói chuyện nhiều từ
+        }
+        
+        let startIdx = max(0, (first - 3) * win)
+        let endIdx = min(samples.count, (last + 4) * win)
+        return (Array(samples[startIdx..<endIdx]), maxRms)
+    }
+    
+    // MARK: - Feature Extraction, Template Save & 4-Layer OOV Classification
+    private func processFinalUtterancePiece(
+        _ rawPiece: [Float],
         recentNoise: [Float],
         peakRms: Float,
-        noiseFloor: Float,
+        isRejectClass: Bool,
         session: UUID
     ) {
-        let isRejectTrain = (currentTrainingLabel?.isRejectClass == true)
-        guard let trimRes = trimSilence(rawSamples, peakRms: peakRms, noiseFloor: noiseFloor, allowRelaxed: isRejectTrain) else {
-            if currentTrainingLabel != nil {
-                DispatchQueue.main.async {
-                    self.onTrainingSampleCaptured?(false, "Âm quá ngắn hoặc quá dài — hãy đọc gọn 1 âm tiết rõ ràng.")
-                }
-            }
-            return
-        }
-        let trimmed = trimRes.samples
-        
-        // Khiên Vật Lý Chống Tiếng Gõ (1): tiếng gõ bàn/cạch/xào bài chỉ bùng < 50ms rồi tắt ngay, giọng người giữ thân âm >= 50ms
-        if !isRejectTrain && trimRes.sustained25Frames < 5 {
-            if currentTrainingLabel != nil {
-                DispatchQueue.main.async {
-                    self.onTrainingSampleCaptured?(false, "⚠️ Âm quá ngắn/giống tiếng gõ — hãy đọc rõ âm tiết hơn!")
-                }
-            } else {
-                DispatchQueue.main.async {
-                    guard self.sessionID == session else { return }
-                    self.onRejectedNoise?(1.0, peakRms, "Tiếng gõ / xung ngắn (<50ms)")
-                }
-            }
-            return
+        let trimmed: [Float]
+        if isRejectClass {
+            guard let t = trimSileroPiece(rawPiece, noiseFloor: 0.0008, allowRelaxed: true) else { return }
+            trimmed = t.samples
+        } else {
+            trimmed = rawPiece
         }
         
-        // Khiên Mạng Nơ-Ron Silero VAD (629 KB): xác nhận đúng là TIẾNG NGƯỜI NÓI THẬT (~3ms), chặn triệt để tiếng gõ bàn/xào bài/quạt
-        if !isRejectTrain && !verifyHumanSpeechWithSileroVAD(trimmed) {
-            if currentTrainingLabel != nil {
-                DispatchQueue.main.async {
-                    self.onTrainingSampleCaptured?(false, "🛡️ Silero AI chặn: giống tiếng gõ/tạp âm, không phải tiếng người — hãy đọc rõ lại!")
-                }
-            } else {
-                DispatchQueue.main.async {
-                    guard self.sessionID == session else { return }
-                    self.onRejectedNoise?(1.0, peakRms, "Silero Neural chặn: không phải tiếng người")
-                }
-            }
-            return
-        }
-        
-        // Đo phổ tiếng quạt / tiếng nền theo bách phân vị 25% (tránh 1 nhịp thở làm sai lệch phổ nền)
+        // Đo phổ tiếng quạt / tiếng nền theo trung vị (p50) từ các khung !isSpeechDetected do Silero lọc sẵn
         let liveNoiseMel: [Float]? = (recentNoise.count >= frameSize) ? computePercentileNoiseMelPower(from: recentNoise) : nil
         
         guard let feat = extractRawFeaturesV3(from: trimmed, noiseMel: liveNoiseMel) else {
@@ -1323,7 +1329,6 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         // Nhánh 1: Đang ở chế độ Train mẫu (14 lá bài hoặc ô thứ 15 Bỏ qua)
         if let label = currentTrainingLabel {
-            // Khi Silero VAD Neural đã chạy và xác nhận tiếng người -> tin tuyệt đối vào Silero, KHÔNG chặn ngược bằng ngưỡng thủ công!
             if !label.isRejectClass && !isSileroVadLoadedOnQueue && feat.voicedCoreFrames < 1 {
                 DispatchQueue.main.async {
                     self.onTrainingSampleCaptured?(false, "⚠️ Nghe giống tạp âm/gió hơn là giọng nói — hãy đọc rõ lại!")
@@ -1427,62 +1432,6 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         return out
-    }
-    
-    /// Cắt gọn phần im lặng thừa đầu/đuôi & đo độ rộng thân âm bền vững (>=25% đỉnh) để tách tiếng gõ xung ngắn khỏi giọng nói
-    private func trimSilence(
-        _ samples: [Float],
-        peakRms: Float,
-        noiseFloor: Float,
-        allowRelaxed: Bool
-    ) -> (samples: [Float], coreFrames: Int, sustained25Frames: Int)? {
-        let win = hopSize // 10ms
-        let numFrames = samples.count / win
-        guard numFrames >= 6 else { return nil }
-        
-        var frameRms = [Float](repeating: 0, count: numFrames)
-        var maxRms: Float = 0
-        for f in 0..<numFrames {
-            let start = f * win
-            var sq: Float = 0
-            for i in start..<(start + win) {
-                let s = samples[i]
-                sq += s * s
-            }
-            let r = sqrt(sq / Float(win))
-            frameRms[f] = r
-            if r > maxRms { maxRms = r }
-        }
-        let refPeak = max(peakRms, maxRms)
-        let thresh = max(noiseFloor * 1.45, refPeak * 0.08)
-        let bodyThresh = refPeak * 0.25
-        
-        var firstActive: Int? = nil
-        var lastActive: Int? = nil
-        var sustained25 = 0
-        
-        for f in 0..<numFrames {
-            let r = frameRms[f]
-            if r >= thresh {
-                if firstActive == nil { firstActive = f }
-                lastActive = f
-            }
-            if r >= bodyThresh {
-                sustained25 += 1
-            }
-        }
-        
-        guard let first = firstActive, let last = lastActive else { return nil }
-        let coreFrames = last - first + 1
-        let minCore = allowRelaxed ? 4 : 7 // >= 70ms cho âm tiết thật (tiếng gõ thường 20–60ms)
-        guard coreFrames >= minCore else { return nil }
-        if !allowRelaxed && coreFrames > 78 {
-            return nil // lõi > 780ms -> cụm nhiều từ nói chuyện ngoài lề
-        }
-        
-        let startIdx = max(0, (first - 3) * win)
-        let endIdx = min(samples.count, (last + 4) * win)
-        return (Array(samples[startIdx..<endIdx]), coreFrames, sustained25)
     }
     
     /// Tính phổ công suất 26 băng Mel của tiếng quạt nền theo bách phân vị 25% (tránh 1 tiếng thở/đuôi chữ làm phồng phổ nền)
@@ -1845,7 +1794,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             dists.reserveCapacity(list.count)
             for tpl in list {
                 let ratio = Float(max(frameCount, tpl.frameCount)) / Float(max(1, min(frameCount, tpl.frameCount)))
-                if ratio > 2.6 { continue }
+                if ratio > 3.0 { continue }
                 let d = computeCosineDTWDistance(a: queryUnit, countA: frameCount, b: tpl.unitVectors, countB: tpl.frameCount)
                 dists.append(d)
             }
@@ -1885,8 +1834,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // Khiên 4a: Khoảng cách vượt ngưỡng SNR-Adaptive -> lời nói ngoài / tạp âm
-        if best.score > maxDist {
-            return (false, nil, 0, best.score, String(format: "Ngoài bộ train (d=%.2f > %.2f)", best.score, maxDist))
+        // (Nếu lá đứng nhất bỏ xa lá đứng nhì >= 0.09 rõ rệt -> thưởng nhẹ +0.05 để số đọc kéo hơi như 'sáuuu' không bị loại oan)
+        let clearWinnerBonus: Float = (cardScores.count >= 2 && margin >= 0.09) ? 0.05 : 0.0
+        let finalMaxDist = min(0.68, maxDist + clearWinnerBonus)
+        if best.score > finalMaxDist {
+            return (false, nil, 0, best.score, String(format: "Ngoài bộ train (d=%.2f > %.2f)", best.score, finalMaxDist))
         }
         
         // Khiên 4b: Cổng tách biệt Top-1 / Top-2 (Margin Gate) -> chặn lời nói ngoài mơ hồ giữa nhiều lá
