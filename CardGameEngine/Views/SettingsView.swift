@@ -163,7 +163,7 @@ public struct SettingsView: View {
                 }
                 
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("Chế Độ Giọng Nói (AI Tự Train v3)")) {
+                    Section(header: Text("Chế Độ Giọng Nói (AI Tự Train + Silero Neural)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
                     
                     Button(action: {
@@ -217,7 +217,7 @@ public struct SettingsView: View {
                             .foregroundColor(.blue)
                     }
                     
-                    Text("Đang chạy 100% 🧠 AI Tự Train Offline v3 (đã tắt Apple Speech): tự trừ phổ tiếng quạt nền, chặn gió tạt/câu nói dài và chỉ nhận đúng từ trong bộ train.")
+                    Text("Đang chạy 100% 🧠 AI Tự Train + Màng lọc nơ-ron Silero VAD (629 KB): chỉ mở cổng cho giọng người nói thật, chặn tiếng gõ bàn/xào bài/quạt và đã tắt hoàn toàn Apple Speech.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

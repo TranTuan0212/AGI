@@ -30,7 +30,7 @@ public struct PersonalVoiceTrainingView: View {
                     // 1. Thẻ tổng quan tiến độ Train
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("AI Giọng Nói Riêng v3 (Chống Quạt)", systemImage: "brain.head.profile")
+                            Label("AI Giọng Nói + Silero Neural", systemImage: "brain.head.profile")
                                 .font(.headline)
                                 .foregroundColor(.purple)
                             Spacer()
@@ -51,7 +51,7 @@ public struct PersonalVoiceTrainingView: View {
                             .font(.caption2.bold())
                             .foregroundColor(.purple)
                         
-                        Text("💡 Thu 4–5 mẫu/lá đúng tốc độ nói thật. Bản v3 tự trừ phổ tiếng quạt nền, chặn gió tạt/câu nói chuyện dài và chỉ nhận đúng từ trong bộ train.")
+                        Text("💡 Mạng nơ-ron Silero VAD (629 KB) đứng gác cửa chặn tiếng gõ bàn, xào bài & quạt ngay từ đầu vào (chỉ mở cổng cho giọng người nói thật), sau đó AI Tự Train đối chiếu đúng 14 lá bạn đã thu.")
                             .font(.caption)
                             .foregroundColor(.primary.opacity(0.85))
                             .padding(8)
