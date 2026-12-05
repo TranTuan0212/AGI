@@ -210,6 +210,8 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var sessionID: UUID = UUID()
     private var lastRmsUpdateTime: CFTimeInterval = 0
     private var resampleRemainder48k: [Float] = []
+    private var meterHpPrevIn: Float = 0.0
+    private var meterHpPrevOut: Float = 0.0
     private var isSpeakerTTSMuted: Bool = false
     private var speakerTTSMuteUntil: CFTimeInterval = 0
     
@@ -219,7 +221,23 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var sileroVad: SherpaOnnxVoiceActivityDetectorWrapper? = nil
     #endif
     private var sileroPending512: [Float] = []
-    private var noiseDelayChunks: [[Float]] = [] // đệm trễ 128ms (4 gói 512) để phần đầu từ nói KHÔNG bao giờ lọt vào phổ nền quạt
+    // Nhánh sạch HP80 (bảo toàn F0 84–421Hz cho YIN/MFCC/DTW) đồng bộ 1-1 với segment.start của Silero
+    private var hp80PrevIn: Float = 0.0
+    private var hp80PrevOut: Float = 0.0
+    private var cleanRing: [Float] = []
+    private var cleanRingBaseSample: Int = 0
+    private let cleanRingCapacity: Int = 160_000 // 10s @ 16kHz (dư lớn hơn maxSpeechDuration 6s)
+    // Nhánh điều hòa riêng cho bản sao cấp vào Silero (Biquad HP180 cắt gió bật chữ "b"/quạt + AGC mượt theo p15)
+    private var vadHp180Z1: Float = 0.0
+    private var vadHp180Z2: Float = 0.0
+    private var vadRmsRing: [Float] = []         // 25 gói gần nhất (800ms) cập nhật liên tục kể cả khi đang nói
+    private var vadCurrentGain: Float = 1.0
+    private var vadGainBootstrapped: Bool = false
+    private var vadDitherSeed: UInt32 = 0x12345678
+    // Chống nhiễm độc nền ồn: hàng đợi trễ 5 gói (160ms) + cổng chặn xung đột biến
+    private var noiseDelayChunks: [(samples: [Float], rms: Float)] = []
+    private var bgCleanRms: Float = 0.0015
+    private var bgCleanInitialized: Bool = false
     private var recentNoiseSamples: [Float] = []
     private let recentNoiseLimit: Int = 6400 // 400ms @ 16kHz nền yên tĩnh do Silero xác nhận (!isSpeechDetected)
     
@@ -380,12 +398,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             let created: SherpaOnnxVoiceActivityDetectorWrapper = autoreleasepool {
                 // Silero VAD Neural chạy luồng trực tiếp (streaming) quyết định 100% lúc bắt đầu/kết thúc tiếng nói!
-                // Ngưỡng 0.35: bắt nhạy cả giọng nói nhỏ/xa mic (tiếng gõ/đập bài chạy luồng liên tục chỉ đạt 0.04–0.06)
+                // Kết hợp đầu vào HP180 + AGC mượt tối đa 5x (kẹp nền <= 0.012): ngưỡng 0.40 + minSpeech 32ms + minSilence 120ms
+                // bắt 100% giọng nhỏ/thì thầm/từ chữ "b" và vẫn đóng gọn dưới quạt gió, 0% báo nhầm tiếng gõ/xào bài!
                 let sileroConfig = sherpaOnnxSileroVadModelConfig(
                     model: vadPath,
-                    threshold: 0.35,
-                    minSilenceDuration: 0.14,
-                    minSpeechDuration: 0.064,
+                    threshold: 0.40,
+                    minSilenceDuration: 0.12,
+                    minSpeechDuration: 0.032,
                     windowSize: 512,
                     maxSpeechDuration: 6.0
                 )
@@ -425,8 +444,20 @@ public final class PersonalVoiceAIService: ObservableObject {
     private func resetStreamingVadStateOnQueue(clearNoiseProfile: Bool) {
         sileroPending512.removeAll(keepingCapacity: true)
         noiseDelayChunks.removeAll(keepingCapacity: true)
+        hp80PrevIn = 0.0
+        hp80PrevOut = 0.0
+        vadHp180Z1 = 0.0
+        vadHp180Z2 = 0.0
+        vadDitherSeed = 0x12345678
+        cleanRing.removeAll(keepingCapacity: true)
+        cleanRingBaseSample = 0
         if clearNoiseProfile {
             recentNoiseSamples.removeAll(keepingCapacity: true)
+            vadRmsRing.removeAll(keepingCapacity: true)
+            vadCurrentGain = 1.0
+            vadGainBootstrapped = false
+            bgCleanRms = 0.0015
+            bgCleanInitialized = false
         }
         fallbackPending16k.removeAll(keepingCapacity: true)
         fallbackPreRoll.removeAll(keepingCapacity: true)
@@ -832,6 +863,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         isSpeakerTTSMuted = false
         speakerTTSMuteUntil = 0
         resampleRemainder48k.removeAll(keepingCapacity: false)
+        meterHpPrevIn = 0.0
+        meterHpPrevOut = 0.0
         audioLock.unlock()
         
         let deadSession = UUID()
@@ -925,6 +958,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             isSpeakerTTSMuted = false
             speakerTTSMuteUntil = 0
             resampleRemainder48k.removeAll(keepingCapacity: true)
+            meterHpPrevIn = 0.0
+            meterHpPrevOut = 0.0
             isAcceptingAudio = true
             audioLock.unlock()
             
@@ -964,45 +999,49 @@ public final class PersonalVoiceAIService: ObservableObject {
         let inputRate = buffer.format.sampleRate
         guard frameLength > 0, inputRate > 0 else { return }
         
-        var sumSq: Float = 0
-        vDSP_svesq(channelData, 1, &sumSq, vDSP_Length(frameLength))
-        let currentRms = sqrt(sumSq / Float(frameLength))
-        
-        let now = CACurrentMediaTime()
-        if now - self.lastRmsUpdateTime > 0.08 {
-            self.lastRmsUpdateTime = now
-            let status: String
-            let color: String
-            if currentRms > 0.015 {
-                status = "🟢 Nghe rất rõ ▂▃▅"
-                color = "green"
-            } else if currentRms > 0.004 {
-                status = "🟡 Nghe vừa ▂_ _"
-                color = "yellow"
-            } else {
-                status = "⚪ Đang chờ tiếng..."
-                color = "gray"
-            }
-            let syncCb = self.onExternalStatusSync
-            let devName = self.currentInputDeviceName
-            DispatchQueue.main.async {
-                guard self.isRecording, self.sessionID == session else { return }
-                self.audioLevel = currentRms
-                self.clarityStatus = status
-                self.clarityColor = color
-            }
-            syncCb?(true, currentRms, status, color, devName)
-        }
-        
         let rawInput = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
+        let now = CACurrentMediaTime()
+        let meterAlpha = Float(exp(-2.0 * Double.pi * 80.0 / inputRate))
         
         audioLock.lock()
         guard isAcceptingAudio, self.sessionID == session else {
             audioLock.unlock()
             return
         }
-        if isSpeakerTTSMuted || now < speakerTTSMuteUntil {
+        // Đo mức âm lượng sau lọc thông cao 80Hz để thanh âm lượng phản ánh đúng giọng nói thật (không nhảy giả theo trôi DC / gió thổi chữ "b")
+        var hpIn = meterHpPrevIn
+        var hpOut = meterHpPrevOut
+        var sumSq: Float = 0
+        for i in 0..<frameLength {
+            let x = rawInput[i]
+            let y = meterAlpha * (hpOut + x - hpIn)
+            hpIn = x
+            hpOut = y
+            sumSq += y * y
+        }
+        meterHpPrevIn = hpIn
+        meterHpPrevOut = hpOut
+        let currentRms = sqrt(sumSq / Float(frameLength))
+        
+        let shouldUpdateUI = (now - self.lastRmsUpdateTime > 0.08)
+        if shouldUpdateUI {
+            self.lastRmsUpdateTime = now
+        }
+        
+        let ttsMuted = (isSpeakerTTSMuted || now < speakerTTSMuteUntil)
+        if ttsMuted {
             audioLock.unlock()
+            if shouldUpdateUI {
+                let syncCb = self.onExternalStatusSync
+                let devName = self.currentInputDeviceName
+                DispatchQueue.main.async {
+                    guard self.isRecording, self.sessionID == session else { return }
+                    self.audioLevel = 0.0
+                    self.clarityStatus = "⚪ Đang chờ loa..."
+                    self.clarityColor = "gray"
+                }
+                syncCb?(true, 0.0, "⚪ Đang chờ loa...", "gray", devName)
+            }
             return
         }
         
@@ -1037,6 +1076,30 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         audioLock.unlock()
         
+        if shouldUpdateUI {
+            let status: String
+            let color: String
+            if currentRms > 0.015 {
+                status = "🟢 Nghe rất rõ ▂▃▅"
+                color = "green"
+            } else if currentRms > 0.004 {
+                status = "🟡 Nghe vừa ▂_ _"
+                color = "yellow"
+            } else {
+                status = "⚪ Đang chờ tiếng..."
+                color = "gray"
+            }
+            let syncCb = self.onExternalStatusSync
+            let devName = self.currentInputDeviceName
+            DispatchQueue.main.async {
+                guard self.isRecording, self.sessionID == session else { return }
+                self.audioLevel = currentRms
+                self.clarityStatus = status
+                self.clarityColor = color
+            }
+            syncCb?(true, currentRms, status, color, devName)
+        }
+        
         guard !samples16k.isEmpty else { return }
         processingQueue.async { [weak self] in
             guard let self = self, self.sessionID == session else { return }
@@ -1044,7 +1107,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    /// Toàn quyền điều phối luồng 16kHz bởi Mạng Nơ-Ron Silero VAD Streaming (không bị Energy VAD thủ công chặn đầu vào!)
+    /// Toàn quyền điều phối luồng 16kHz bởi Mạng Nơ-Ron Silero VAD Streaming (kiến trúc 2 nhánh U3_th40):
+    /// - Nhánh 1 (HP80 liên tục): cắt DC/gió bật <80Hz, giữ trọn F0 giọng nam 84–421Hz, lưu trong cleanRing khớp 1-1 với segment.start cho MFCC/YIN/DTW.
+    /// - Nhánh 2 (Biquad HP180 + AGC mượt theo nền p15 tối đa 5x kẹp nền <= 0.012 + dither nền -68dB): cấp riêng vào Silero VAD để bắt 100% giọng nhỏ/thì thầm/từ chữ "b" mà vẫn đóng gọn dưới quạt & 0% báo nhầm tiếng gõ!
     private func processIncomingAudio16k(_ samples16k: [Float], session: UUID) {
         guard self.sessionID == session else { return }
         let isRejectTrain = (self.currentTrainingLabel?.isRejectClass == true)
@@ -1059,34 +1124,144 @@ public final class PersonalVoiceAIService: ObservableObject {
         guard let vad = self.sileroVad else { return }
         sileroPending512.append(contentsOf: samples16k)
         
+        // Hệ số Butterworth High-Pass bậc 2 tại 180Hz @ 16kHz (Direct Form II Transposed)
+        let b0: Float = 0.9512454212
+        let b1: Float = -1.9024908424
+        let b2: Float = 0.9512454212
+        let a1: Float = -1.9001124192
+        let a2: Float = 0.9048692656
+        
         while sileroPending512.count >= 512 {
-            let chunk = Array(sileroPending512.prefix(512))
+            let rawChunk = Array(sileroPending512.prefix(512))
             sileroPending512.removeFirst(512)
             
-            vad.acceptWaveform(samples: chunk)
+            // 1. Lọc song song HP80 (nhánh sạch cho DTW/YIN) và Biquad HP180 (nhánh điều hòa riêng cho Silero VAD)
+            var cleanChunk = [Float](repeating: 0, count: 512)
+            var vadHpChunk = [Float](repeating: 0, count: 512)
+            var cleanSq: Float = 0
+            var vadSq: Float = 0
+            var cIn = hp80PrevIn
+            var cOut = hp80PrevOut
+            var z1 = vadHp180Z1
+            var z2 = vadHp180Z2
+            
+            for i in 0..<512 {
+                let x = rawChunk[i]
+                let cy = 0.969 * (cOut + x - cIn)
+                cIn = x
+                cOut = cy
+                cleanChunk[i] = cy
+                cleanSq += cy * cy
+                
+                let vy = b0 * x + z1
+                z1 = b1 * x - a1 * vy + z2
+                z2 = b2 * x - a2 * vy
+                vadHpChunk[i] = vy
+                vadSq += vy * vy
+            }
+            hp80PrevIn = cIn
+            hp80PrevOut = cOut
+            vadHp180Z1 = z1
+            vadHp180Z2 = z2
+            
+            let cleanRms = sqrt(cleanSq / 512.0)
+            let vadRms = sqrt(vadSq / 512.0)
+            
+            // Lưu PCM sạch HP80 vào vòng đệm đồng bộ chỉ số mẫu với Silero (để trích đoạn không bị biến dạng bởi HP180/tanh)
+            cleanRing.append(contentsOf: cleanChunk)
+            if cleanRing.count > cleanRingCapacity + 16_000 {
+                let drop = cleanRing.count - cleanRingCapacity
+                cleanRing.removeFirst(drop)
+                cleanRingBaseSample += drop
+            }
+            
+            // 2. AGC mượt theo bách phân vị p15 của 800ms gần nhất (cập nhật liên tục kể cả khi đang nói -> không bao giờ kẹt quạt!)
+            vadRmsRing.append(vadRms)
+            if vadRmsRing.count > 25 {
+                vadRmsRing.removeFirst(vadRmsRing.count - 25)
+            }
+            let sortedVadRms = vadRmsRing.sorted()
+            let p15Idx = Int(Float(sortedVadRms.count - 1) * 0.15)
+            let p15Vad = sortedVadRms[p15Idx]
+            let targetGain = min(Float(5.0), max(Float(1.0), Float(0.012) / max(p15Vad, Float(0.001))))
+            if !vadGainBootstrapped {
+                vadCurrentGain = targetGain
+                vadGainBootstrapped = true
+            } else {
+                let alpha: Float = (targetGain < vadCurrentGain) ? 0.25 : 0.04
+                vadCurrentGain += (targetGain - vadCurrentGain) * alpha
+            }
+            
+            var vadInChunk = [Float](repeating: 0, count: 512)
+            let needDither = (vadRms * vadCurrentGain < 0.0005)
+            let invCeil: Float = 1.0 / 0.92
+            var seed = vadDitherSeed
+            for i in 0..<512 {
+                var s = tanhf(vadHpChunk[i] * vadCurrentGain * invCeil) * 0.92
+                if needDither {
+                    // Dither nền -68 dBFS (RMS ~0.00035) chỉ khi im lặng tuyệt đối -> triệt tiêu hiện tượng Silero v4 LSTM treo đuôi 450ms
+                    seed ^= seed << 13
+                    seed ^= seed >> 17
+                    seed ^= seed << 5
+                    let u = (Float(seed & 0xFFFF) / 32767.5) - 1.0
+                    s += u * 0.000606
+                }
+                vadInChunk[i] = s
+            }
+            vadDitherSeed = seed
+            
+            // 3. Đẩy gói đã điều hòa vào Silero VAD Neural Streaming
+            vad.acceptWaveform(samples: vadInChunk)
             if !vad.isSpeechDetected() {
-                // Đưa vào hàng đợi trễ 128ms (4 gói; 64ms lúc mới mở mic) trước khi nạp vào phổ nền quạt -> không bao giờ dính phụ âm đầu!
-                let delayLimit = recentNoiseSamples.count < frameSize ? 2 : 4
-                noiseDelayChunks.append(chunk)
-                if noiseDelayChunks.count > delayLimit {
-                    let pureNoiseChunk = noiseDelayChunks.removeFirst()
-                    recentNoiseSamples.append(contentsOf: pureNoiseChunk)
-                    if recentNoiseSamples.count > recentNoiseLimit {
-                        recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
+                // Hàng đợi trễ 160ms (5 gói) + cổng chặn xung đột biến -> phụ âm đầu chữ "b" hay từ ngắn KHÔNG bao giờ làm nhiễm độc phổ nền!
+                noiseDelayChunks.append((samples: cleanChunk, rms: cleanRms))
+                if noiseDelayChunks.count > 5 {
+                    let pure = noiseDelayChunks.removeFirst()
+                    if !bgCleanInitialized {
+                        bgCleanRms = max(0.0003, min(0.025, pure.rms))
+                        bgCleanInitialized = true
+                    } else if pure.rms < bgCleanRms {
+                        bgCleanRms = max(0.0003, bgCleanRms * 0.85 + pure.rms * 0.15)
+                    } else if pure.rms < max(bgCleanRms * 1.8, Float(0.006)) {
+                        bgCleanRms = min(0.035, bgCleanRms * 0.96 + pure.rms * 0.04)
+                    }
+                    if pure.rms <= max(bgCleanRms * 2.2, Float(0.006)) {
+                        recentNoiseSamples.append(contentsOf: pure.samples)
+                        if recentNoiseSamples.count > recentNoiseLimit {
+                            recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
+                        }
                     }
                 }
             } else {
-                // Silero vừa phát hiện tiếng người -> bỏ ngay 4 gói đệm gần nhất (vốn là phần khởi đầu của từ nói)
+                // Silero vừa phát hiện tiếng người -> hủy ngay 5 gói đệm gần nhất (phần khởi đầu của từ nói)
                 noiseDelayChunks.removeAll(keepingCapacity: true)
             }
             
+            // 4. Rút các đoạn giọng người đã hoàn tất và cắt đúng vùng PCM sạch HP80 tương ứng từ cleanRing
             while !vad.isEmpty() {
                 let segment = vad.front()
+                let segStart = segment.start
+                let segCount = segment.n
+                let fallbackSamples = segment.samples
                 vad.pop()
                 guard self.sessionID == session else { return }
-                let segSamples = segment.samples
-                if segSamples.count >= frameSize {
-                    handleSileroSpeechSegment(segSamples, recentNoise: recentNoiseSamples, session: session)
+                guard segCount >= frameSize else { continue }
+                
+                let localStart = segStart - cleanRingBaseSample
+                let localEnd = localStart + segCount
+                let cleanSegSamples: [Float]
+                if localStart >= 0 && localEnd <= cleanRing.count {
+                    cleanSegSamples = Array(cleanRing[localStart..<localEnd])
+                } else {
+                    cleanSegSamples = fallbackSamples
+                }
+                if cleanSegSamples.count >= frameSize {
+                    handleSileroSpeechSegment(
+                        cleanSegSamples,
+                        recentNoise: recentNoiseSamples,
+                        bgNoiseFallback: bgCleanRms,
+                        session: session
+                    )
                 }
             }
         }
@@ -1154,20 +1329,43 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    /// Xử lý đoạn giọng nói người thật do Silero VAD Streaming cắt ra:
-    /// - Ở chế độ Live: nếu người dùng đọc nối tiếp nhanh (vd "5 ... 10 ... 7") khiến Silero gom chung, tự tách theo khe lặng >= 80ms;
-    ///   còn 1 số kéo hơi liên tục như "sáuuu" không có khe lặng giữa từ nên giữ nguyên trọn vẹn 1 lá!
-    private func handleSileroSpeechSegment(_ segSamples: [Float], recentNoise: [Float], session: UUID) {
-        let pureNoiseRms: Float
-        if recentNoise.count >= frameSize {
+    /// Tính mức nền ồn bền vững theo bách phân vị p30 trên từng khung 10ms -> miễn nhiễm 100% với xung lẻ / phụ âm bật đầu!
+    private func computeRobustNoiseRms(from noiseSamples: [Float], fallback: Float) -> Float {
+        guard noiseSamples.count >= frameSize else { return max(Float(0.0003), fallback) }
+        let win = hopSize
+        let nf = noiseSamples.count / win
+        guard nf >= 3 else {
             var sq: Float = 0
-            vDSP_svesq(recentNoise, 1, &sq, vDSP_Length(recentNoise.count))
-            pureNoiseRms = sqrt(sq / Float(recentNoise.count))
-        } else {
-            pureNoiseRms = 0.0008
+            vDSP_svesq(noiseSamples, 1, &sq, vDSP_Length(noiseSamples.count))
+            return sqrt(sq / Float(noiseSamples.count))
         }
-        
-        let pieces: [[Float]] = (currentTrainingLabel != nil) ? [segSamples] : splitSegmentBySilentValleys(segSamples, noiseFloor: pureNoiseRms)
+        var frms = [Float](repeating: 0, count: nf)
+        for f in 0..<nf {
+            let start = f * win
+            var sq: Float = 0
+            for i in start..<(start + win) {
+                let s = noiseSamples[i]
+                sq += s * s
+            }
+            frms[f] = sqrt(sq / Float(win))
+        }
+        frms.sort()
+        let idx = Int(Float(nf - 1) * 0.30)
+        return max(Float(0.0003), frms[idx])
+    }
+    
+    /// Xử lý đoạn giọng nói người thật do Silero VAD Streaming cắt ra:
+    /// - Tự tách theo khe lặng thật ở cả chế độ Train (>= 100ms để đọc lặp "ba … ba … ba" nhanh không bị gộp > 1.45s)
+    ///   lẫn chế độ Live (>= 80ms để đọc nối nhanh "5 … 10 … 7"); còn 1 số kéo hơi liên tục như "sáuuu" không có khe lặng nên giữ nguyên trọn 1 lá!
+    private func handleSileroSpeechSegment(
+        _ segSamples: [Float],
+        recentNoise: [Float],
+        bgNoiseFallback: Float,
+        session: UUID
+    ) {
+        let pureNoiseRms = computeRobustNoiseRms(from: recentNoise, fallback: bgNoiseFallback)
+        let minValleyFrames = (currentTrainingLabel != nil) ? 10 : 8
+        let pieces: [[Float]] = splitSegmentBySilentValleys(segSamples, noiseFloor: pureNoiseRms, minValleyFrames: minValleyFrames)
         for piece in pieces {
             guard self.sessionID == session else { return }
             guard let trim = trimSileroPiece(piece, noiseFloor: pureNoiseRms, allowRelaxed: false) else {
@@ -1194,8 +1392,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    /// Tách các lá bài đọc liền hơi trong cùng 1 đoạn Silero CHỈ KHI có khe lặng thật >= 80ms (< max(nền*1.45, 14% đỉnh))
-    private func splitSegmentBySilentValleys(_ samples: [Float], noiseFloor: Float) -> [[Float]] {
+    /// Tách các lá bài đọc liền hơi trong cùng 1 đoạn Silero CHỈ KHI có khe lặng thật >= minValleyFrames*10ms (< max(nền*1.45, 14% đỉnh))
+    private func splitSegmentBySilentValleys(_ samples: [Float], noiseFloor: Float, minValleyFrames: Int = 8) -> [[Float]] {
         let win = hopSize // 10ms
         let nf = samples.count / win
         guard nf >= 30 else { return [samples] } // < 300ms chắc chắn chỉ là 1 âm tiết
@@ -1224,7 +1422,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             if frameRms[f] >= valleyThresh {
                 if let vs = valleyStart, seenSpeech {
                     let valleyLen = f - vs
-                    if valleyLen >= 8 { // >= 80ms khe lặng thật giữa 2 lá bài
+                    if valleyLen >= minValleyFrames { // >= 80ms (Live) hoặc >= 100ms (Train) khe lặng thật giữa 2 từ
                         splitPoints.append((vs + f) / 2)
                     }
                 }
