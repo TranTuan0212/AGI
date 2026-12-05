@@ -31,11 +31,15 @@ public enum VoiceFeedbackMode: Int, CaseIterable, Identifiable {
 }
 
 /// Service phát tiếng "Ting" (tổng hợp WAV trong RAM bằng AVAudioPlayer), đọc tên lá bài (có/không chất)
-/// và đọc to bảng kết quả (2 nhà lớn nhất, mỗi nhà 2 lần kèm lý do thắng) bằng AVSpeechSynthesizer tiếng Việt.
-/// Chạy chung trên AVAudioSession đang mở (.playAndRecord / .voiceChat) khi mic bật, và dùng .playback khi mic tắt
+/// và đọc to bảng kết quả (đọc xoay vòng 2 lượt qua 2 nhà lớn nhất kèm lý do thắng) bằng AVSpeechSynthesizer tiếng Việt.
+/// Chạy chung trên AVAudioSession đang mở (.playAndRecord / .voiceChat) khi mic bật, và chuyển sang .playback khi mic tắt
 /// để luôn kêu to rõ ngay cả khi iPhone gạt nút Im lặng.
 public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDelegate {
     public static let shared = VoiceFeedbackAudioService()
+    
+    /// Tốc độ đọc chậm rãi, rõ ràng trên giọng tiếng Việt iOS
+    private static let cardSpeechRate: Float = 0.48
+    private static let resultSpeechRate: Float = 0.43
     
     /// Thông báo trạng thái TTS đang phát qua loa ngoài (không phải tai nghe) để AI Tự Train tự chặn dội âm
     public var onSpeakerTTSStateChanged: ((Bool) -> Void)? = nil
@@ -49,6 +53,18 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
     
     private let impactGenerator = UIImpactFeedbackGenerator(style: .light)
     private let notifyGenerator = UINotificationFeedbackGenerator()
+    
+    // Thread-safe flag để SpeechRecognitionService.stopRecording() KHÔNG tắt AVAudioSession khi TTS đang chờ/đang đọc
+    private let stateLock = NSLock()
+    private var _isSpeechActiveOrScheduled: Bool = false
+    public var isSpeakingOrPending: Bool {
+        stateLock.lock()
+        let active = _isSpeechActiveOrScheduled
+        stateLock.unlock()
+        return active
+    }
+    
+    private var pendingSpeakWorkItem: DispatchWorkItem? = nil
     private var isSpeakerTTSActive: Bool = false
     private var activeUtteranceID: ObjectIdentifier? = nil
     
@@ -56,7 +72,7 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         self.vietnameseVoice = AVSpeechSynthesisVoice(language: "vi-VN")
         super.init()
         
-        // Giữ nguyên AVAudioSession của ứng dụng (.playAndRecord / .voiceChat), KHÔNG chiếm quyền hay ngắt mic
+        // Giữ nguyên AVAudioSession của ứng dụng (.playAndRecord / .playback), KHÔNG để iOS tự tắt session giữa chừng
         self.synthesizer.usesApplicationAudioSession = true
         self.synthesizer.delegate = self
         
@@ -77,9 +93,15 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
+    private func setSpeechBusyFlag(_ busy: Bool) {
+        stateLock.lock()
+        _isSpeechActiveOrScheduled = busy
+        stateLock.unlock()
+    }
+    
     /// Phát phản hồi ngay khi chốt thành công 1 lá bài (áp dụng thống nhất cho bấm tay, giữ vuốt chất, giọng nói và remote)
     /// - `includeSuit`: `true` nếu lá có chất (!card.isRankOnly && !card.isHidden) -> đọc "Năm cơ", `false` -> đọc "Năm"
-    /// - `willAnnounceResults`: `true` nếu ngay sau lá này sẽ đọc to bảng kết quả (tránh đọc thêm ", xong" dư thừa)
+    /// - `willAnnounceResults`: `true` nếu ngay sau lá này sẽ đọc to bảng kết quả (ở chế độ `.speakCard` sẽ gộp thẳng vào câu đọc kết quả thành 1 utterance duy nhất để tránh iOS nuốt câu thứ 2!)
     public func playCardConfirmed(
         card: Card,
         includeSuit: Bool,
@@ -89,6 +111,14 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         mode: VoiceFeedbackMode
     ) {
         guard mode != .off else { return }
+        
+        if mode == .speakCard && willAnnounceResults {
+            // Đánh dấu ngay đang chuẩn bị đọc kết quả để stopRecording() không tắt AVAudioSession
+            setSpeechBusyFlag(true)
+            let haptic = { self.notifyGenerator.notificationOccurred(.success) }
+            if Thread.isMainThread { haptic() } else { DispatchQueue.main.async(execute: haptic) }
+            return
+        }
         
         let execute = {
             self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
@@ -104,9 +134,13 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
                     self.impactGenerator.impactOccurred()
                 }
             case .speakCard:
-                let appendDoneSuffix = isRoundComplete && !willAnnounceResults
-                let phrase = self.spokenText(for: card, includeSuit: includeSuit, appendDoneSuffix: appendDoneSuffix)
-                self.speakVietnamese(phrase, rate: 0.56, interruptCurrent: true, preDelay: 0.0)
+                let phrase = self.spokenText(for: card, includeSuit: includeSuit, appendDoneSuffix: isRoundComplete)
+                self.scheduleSpeakVietnamese(
+                    phrase,
+                    rate: Self.cardSpeechRate,
+                    delaySec: 0.0,
+                    isMicActiveProvider: { isMicActive }
+                )
                 if isRoundComplete {
                     self.notifyGenerator.notificationOccurred(.success)
                 } else {
@@ -122,20 +156,37 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
-    /// Đọc to 2 nhà lớn nhất (mỗi nhà đọc 2 lần) kèm lý do thắng khi hiện bảng kết quả
+    /// Đọc to 2 nhà lớn nhất xoay vòng 2 lượt kèm lý do thắng khi hiện bảng kết quả
+    /// Gộp `leadingCard` (nếu có) thành ĐÚNG 1 AVSpeechUtterance duy nhất (preUtteranceDelay = 0) để không bao giờ bị iOS nuốt câu!
     public func announceTopTwoResults(
         players: [Player],
         gameType: GameType,
-        isMicActive: Bool = false,
-        interruptCurrent: Bool = false,
-        preDelay: TimeInterval = 0.24
+        leadingCard: Card? = nil,
+        delaySec: TimeInterval = 0.18,
+        isMicActiveProvider: @escaping () -> Bool = { false }
     ) {
-        let script = Self.buildTopTwoResultSpeech(players: players, gameType: gameType)
-        guard !script.isEmpty else { return }
+        let resultScript = Self.buildTopTwoResultSpeech(players: players, gameType: gameType)
+        guard !resultScript.isEmpty else { return }
+        
+        let fullScript: String
+        if let card = leadingCard {
+            let includeSuit = (!card.isRankOnly && !card.isHidden)
+            let cardName = self.spokenText(for: card, includeSuit: includeSuit, appendDoneSuffix: false)
+            fullScript = "\(cardName). \(resultScript)"
+        } else {
+            fullScript = resultScript
+        }
+        
+        // Đánh dấu ngay lập tức (đồng bộ trước khi hàm trả về) để stopRecording() không gọi setActive(false)
+        setSpeechBusyFlag(true)
         
         let execute = {
-            self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
-            self.speakVietnamese(script, rate: 0.52, interruptCurrent: interruptCurrent, preDelay: preDelay)
+            self.scheduleSpeakVietnamese(
+                fullScript,
+                rate: Self.resultSpeechRate,
+                delaySec: delaySec,
+                isMicActiveProvider: isMicActiveProvider
+            )
         }
         
         if Thread.isMainThread {
@@ -158,7 +209,12 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
                 self.playSingleTingChime()
                 self.impactGenerator.impactOccurred()
             case .speakCard:
-                self.speakVietnamese("Năm cơ, Át, Bồi rô", rate: 0.55, interruptCurrent: true, preDelay: 0.0)
+                self.scheduleSpeakVietnamese(
+                    "Năm cơ, Át, Bồi rô",
+                    rate: Self.cardSpeechRate,
+                    delaySec: 0.0,
+                    isMicActiveProvider: { isMicActive }
+                )
                 self.impactGenerator.impactOccurred()
             }
         }
@@ -172,10 +228,15 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
     
     /// Phát thử giọng đọc bảng kết quả (đọc vòng tròn 2 lượt qua 2 nhà lớn nhất + lý do thắng)
     public func playResultAnnouncementPreview(isMicActive: Bool) {
+        setSpeechBusyFlag(true)
         let execute = {
-            self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
             let round = "Nhất Tụ 2, Liêng Đầm Già Át, Át rô. Nhì Tụ 1, 9 điểm, Già rô."
-            self.speakVietnamese("\(round) \(round)", rate: 0.52, interruptCurrent: true, preDelay: 0.0)
+            self.scheduleSpeakVietnamese(
+                "\(round) \(round)",
+                rate: Self.resultSpeechRate,
+                delaySec: 0.0,
+                isMicActiveProvider: { isMicActive }
+            )
             self.impactGenerator.impactOccurred()
         }
         if Thread.isMainThread {
@@ -185,9 +246,12 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
-    /// Dừng ngay giọng đọc TTS nếu đang đọc dở (ví dụ khi đóng bảng kết quả, reset ván hoặc tắt âm)
+    /// Dừng ngay giọng đọc TTS (và hủy mọi lịch đọc đang chờ) khi đóng bảng kết quả, reset ván hoặc tắt âm
     public func stopSpeakingIfNeeded() {
+        setSpeechBusyFlag(false)
         let execute = {
+            self.pendingSpeakWorkItem?.cancel()
+            self.pendingSpeakWorkItem = nil
             self.activeUtteranceID = nil
             if self.synthesizer.isSpeaking {
                 self.synthesizer.stopSpeaking(at: .immediate)
@@ -218,7 +282,7 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         return false
     }
     
-    // MARK: - Result Speech Formatting (Top 2 Players x2 + Win Reason)
+    // MARK: - Result Speech Formatting (Top 2 Players Round-Robin x2 + Win Reason)
     public static func buildTopTwoResultSpeech(players: [Player], gameType: GameType) -> String {
         let ranked = players
             .filter { $0.rankOrder != nil && !$0.cards.contains(where: { $0.isHidden }) }
@@ -327,11 +391,8 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
     private func ensurePlaybackSessionIfIdle(isMicActive: Bool) {
         guard !isMicActive else { return }
         let session = AVAudioSession.sharedInstance()
-        if session.category != .playback && session.category != .playAndRecord {
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        } else if session.category == .playback {
-            try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-        }
+        // Luôn chuyển hẳn sang .playback (âm lượng loa ngoài tối đa, kêu kể cả khi gạt Im lặng) khi mic không thu
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
     }
     
@@ -354,35 +415,66 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         player.play()
     }
     
-    private func speakVietnamese(
+    /// Lên lịch đọc ĐÚNG 1 AVSpeechUtterance duy nhất (luôn preUtteranceDelay = 0.0).
+    /// Nếu đang có câu cũ đang đọc dở -> gọi stopSpeaking(at: .immediate) rồi chờ tối thiểu 70ms cho XPC iOS dọn sạch
+    /// để không bao giờ bị lỗi iOS 16–26 nuốt mất câu mới!
+    private func scheduleSpeakVietnamese(
         _ text: String,
         rate: Float,
-        interruptCurrent: Bool,
-        preDelay: TimeInterval
+        delaySec: TimeInterval,
+        isMicActiveProvider: @escaping () -> Bool
     ) {
-        guard !text.isEmpty else { return }
-        if interruptCurrent && synthesizer.isSpeaking {
+        guard !text.isEmpty else {
+            setSpeechBusyFlag(false)
+            return
+        }
+        
+        pendingSpeakWorkItem?.cancel()
+        pendingSpeakWorkItem = nil
+        
+        var effectiveDelay = max(0.0, delaySec)
+        if synthesizer.isSpeaking {
+            activeUtteranceID = nil
             synthesizer.stopSpeaking(at: .immediate)
+            effectiveDelay = max(effectiveDelay, 0.07)
         }
         
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = vietnameseVoice ?? AVSpeechSynthesisVoice(language: "vi-VN")
-        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, rate))
-        utterance.pitchMultiplier = 1.02
-        utterance.volume = 1.0
-        utterance.preUtteranceDelay = preDelay
-        utterance.postUtteranceDelay = 0.0
+        setSpeechBusyFlag(true)
         
-        activeUtteranceID = ObjectIdentifier(utterance)
-        if !isUsingHeadphonesOrBluetoothOutput() {
-            isSpeakerTTSActive = true
-            onSpeakerTTSStateChanged?(true)
-        } else if isSpeakerTTSActive {
-            isSpeakerTTSActive = false
-            onSpeakerTTSStateChanged?(false)
+        let fireSpeak = { [weak self] in
+            guard let self = self else { return }
+            self.pendingSpeakWorkItem = nil
+            
+            let micActiveNow = isMicActiveProvider()
+            self.ensurePlaybackSessionIfIdle(isMicActive: micActiveNow)
+            
+            let utterance = AVSpeechUtterance(string: text)
+            utterance.voice = self.vietnameseVoice ?? AVSpeechSynthesisVoice(language: "vi-VN")
+            utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, rate))
+            utterance.pitchMultiplier = 1.0
+            utterance.volume = 1.0
+            utterance.preUtteranceDelay = 0.0
+            utterance.postUtteranceDelay = 0.0
+            
+            self.activeUtteranceID = ObjectIdentifier(utterance)
+            if micActiveNow && !self.isUsingHeadphonesOrBluetoothOutput() {
+                self.isSpeakerTTSActive = true
+                self.onSpeakerTTSStateChanged?(true)
+            } else if self.isSpeakerTTSActive {
+                self.isSpeakerTTSActive = false
+                self.onSpeakerTTSStateChanged?(false)
+            }
+            
+            self.synthesizer.speak(utterance)
         }
         
-        synthesizer.speak(utterance)
+        if effectiveDelay > 0.001 {
+            let item = DispatchWorkItem(block: fireSpeak)
+            pendingSpeakWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + effectiveDelay, execute: item)
+        } else {
+            fireSpeak()
+        }
     }
     
     private func spokenText(for card: Card, includeSuit: Bool, appendDoneSuffix: Bool) -> String {
@@ -428,6 +520,9 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         guard activeUtteranceID == ObjectIdentifier(utterance) else { return }
         activeUtteranceID = nil
+        if pendingSpeakWorkItem == nil {
+            setSpeechBusyFlag(false)
+        }
         if isSpeakerTTSActive {
             isSpeakerTTSActive = false
             onSpeakerTTSStateChanged?(false)
@@ -437,6 +532,9 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         guard activeUtteranceID == ObjectIdentifier(utterance) else { return }
         activeUtteranceID = nil
+        if pendingSpeakWorkItem == nil {
+            setSpeechBusyFlag(false)
+        }
         if isSpeakerTTSActive {
             isSpeakerTTSActive = false
             onSpeakerTTSStateChanged?(false)

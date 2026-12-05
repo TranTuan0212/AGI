@@ -457,13 +457,21 @@ public class GameViewModel: ObservableObject {
         return nil
     }
     
+    private var pendingLeadingCardForResult: Card? = nil
+    
     private func triggerCardEnteredFeedback(card: Card) {
         let willShowResults = isReadyToCalculate && gameType != .xiTo2
+        let willCombineWithResult = willShowResults && announceResultsEnabled
+        if willCombineWithResult && voiceFeedbackMode == .speakCard {
+            pendingLeadingCardForResult = card
+        } else {
+            pendingLeadingCardForResult = nil
+        }
         VoiceFeedbackAudioService.shared.playCardConfirmed(
             card: card,
             includeSuit: (!card.isRankOnly && !card.isHidden),
             isRoundComplete: isReadyToCalculate,
-            willAnnounceResults: willShowResults && announceResultsEnabled,
+            willAnnounceResults: willCombineWithResult,
             isMicActive: isAnyVoiceRecording,
             mode: voiceFeedbackMode
         )
@@ -474,9 +482,9 @@ public class GameViewModel: ObservableObject {
         VoiceFeedbackAudioService.shared.announceTopTwoResults(
             players: players,
             gameType: gameType,
-            isMicActive: isAnyVoiceRecording,
-            interruptCurrent: true,
-            preDelay: 0.0
+            leadingCard: nil,
+            delaySec: 0.0,
+            isMicActiveProvider: { [weak self] in self?.isAnyVoiceRecording ?? false }
         )
     }
     
@@ -1313,6 +1321,7 @@ public class GameViewModel: ObservableObject {
     
     // Clear calculated results when cards change
     private func clearResultsState() {
+        pendingLeadingCardForResult = nil
         hasCalculatedResults = false
         isShowResultModal = false
         showdownSummary = ""
@@ -1435,15 +1444,31 @@ public class GameViewModel: ObservableObject {
         // Ghi lại lịch sử ván đấu (Match History)
         recordMatchToHistory()
         
-        // Đọc to 2 nhà lớn nhất (mỗi nhà 2 lần) + lý do thắng ngay khi ra bảng kết quả
+        let leadingCard = pendingLeadingCardForResult
+        pendingLeadingCardForResult = nil
+        
+        // Đọc to xoay vòng 2 lượt qua 2 nhà lớn nhất + lý do thắng ngay khi ra bảng kết quả
+        // Lưu ý: gọi announceTopTwoResults TRƯỚC stopAllVoiceRecording() để gắn cờ isSpeakingOrPending = true,
+        // ngăn SpeechRecognitionService.stopRecording() gọi setActive(false) làm tắt tiếng giữa chừng!
         if announceAudio && announceResultsEnabled {
+            let delay: TimeInterval = (voiceFeedbackMode == .ting) ? 0.30 : 0.18
             VoiceFeedbackAudioService.shared.announceTopTwoResults(
                 players: players,
                 gameType: gameType,
-                isMicActive: isAnyVoiceRecording,
-                interruptCurrent: false,
-                preDelay: 0.24
+                leadingCard: (voiceFeedbackMode == .speakCard) ? leadingCard : nil,
+                delaySec: delay,
+                isMicActiveProvider: { [weak self] in self?.isAnyVoiceRecording ?? false }
             )
+        }
+        
+        if announceAudio && isAnyVoiceRecording {
+            stopAllVoiceRecording()
+            self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
+                }
+            }
         }
     }
     

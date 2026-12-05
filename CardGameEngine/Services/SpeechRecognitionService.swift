@@ -1070,8 +1070,8 @@ public class SpeechRecognitionService: ObservableObject {
                 taskToCancel?.cancel()
             }, nil)
             
-            // Step 5: Deactivate audio session to return hardware to normal state ONLY if no new session has started
-            if self?.sessionID == currentDeadSessionID {
+            // Step 5: Deactivate audio session ONLY if no new mic session started AND TTS feedback is not speaking/pending
+            if self?.sessionID == currentDeadSessionID && !VoiceFeedbackAudioService.shared.isSpeakingOrPending {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             }
         }
