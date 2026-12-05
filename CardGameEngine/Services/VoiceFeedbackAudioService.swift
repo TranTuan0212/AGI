@@ -135,7 +135,7 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         
         let execute = {
             self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
-            self.speakVietnamese(script, rate: 0.51, interruptCurrent: interruptCurrent, preDelay: preDelay)
+            self.speakVietnamese(script, rate: 0.52, interruptCurrent: interruptCurrent, preDelay: preDelay)
         }
         
         if Thread.isMainThread {
@@ -170,12 +170,12 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         }
     }
     
-    /// Phát thử giọng đọc bảng kết quả (2 nhà lớn nhất, mỗi nhà 2 lần + lý do thắng)
+    /// Phát thử giọng đọc bảng kết quả (đọc vòng tròn 2 lượt qua 2 nhà lớn nhất + lý do thắng)
     public func playResultAnnouncementPreview(isMicActive: Bool) {
         let execute = {
             self.ensurePlaybackSessionIfIdle(isMicActive: isMicActive)
-            let sample = "Nhà lớn nhất: Tụ 2, Tụ 2, thắng với Liêng Đầm, Già, Át, Át rô. Nhà lớn nhì: Tụ 1, Tụ 1, với 9 điểm, Già rô."
-            self.speakVietnamese(sample, rate: 0.51, interruptCurrent: true, preDelay: 0.0)
+            let round = "Nhất Tụ 2, Liêng Đầm Già Át, Át rô. Nhì Tụ 1, 9 điểm, Già rô."
+            self.speakVietnamese("\(round) \(round)", rate: 0.52, interruptCurrent: true, preDelay: 0.0)
             self.impactGenerator.impactOccurred()
         }
         if Thread.isMainThread {
@@ -239,13 +239,16 @@ public final class VoiceFeedbackAudioService: NSObject, AVSpeechSynthesizerDeleg
         if ranked.count >= 2 {
             let second = ranked[1]
             let reason2 = buildWinReason(for: second, gameType: gameType)
+            let oneLoop: String
             if first.rankOrder == second.rankOrder {
-                return "Đồng hạng nhất: \(first.name), \(first.name), và \(second.name), \(second.name), cùng \(reason1)."
+                oneLoop = "Hòa \(first.name) và \(second.name), cùng \(reason1)."
             } else {
-                return "Nhà lớn nhất: \(first.name), \(first.name), thắng với \(reason1). Nhà lớn nhì: \(second.name), \(second.name), với \(reason2)."
+                oneLoop = "Nhất \(first.name), \(reason1). Nhì \(second.name), \(reason2)."
             }
+            return "\(oneLoop) \(oneLoop)"
         } else {
-            return "Nhà lớn nhất: \(first.name), \(first.name), với \(reason1)."
+            let oneLoop = "Nhất \(first.name), \(reason1)."
+            return "\(oneLoop) \(oneLoop)"
         }
     }
     
