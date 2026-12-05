@@ -189,7 +189,6 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var melFilters: [[(bin: Int, weight: Float)]] = []
     private var dctMatrix: [[Float]] = []
     private var sqrtFeatureWeights: [Float] = []
-    private var invPreEmphGain: [Float] = []
     
     // Templates lưu trong RAM (bảo vệ bằng templateLock) & file JSON v3 trong Documents (tự migrate từ v2!)
     private let templateLock = NSLock()
@@ -323,12 +322,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             melFilters.append(entries)
         }
         
-        // 3. DCT-II Matrix (13 hệ số c1..c13 x 26 băng Mel) & hệ số hoàn nguyên pre-emphasis để đo Formant giọng người 500–3400Hz
-        invPreEmphGain = (0..<halfFFT).map { b in
-            let omega = 2.0 * Float.pi * Float(b) / Float(fftSize)
-            let gainSq = 1.9409 - 1.94 * cos(omega) // |1 - 0.97 e^(-j*omega)|^2
-            return 1.0 / max(1e-4, gainSq)
-        }
+        // 3. DCT-II Matrix (13 hệ số c1..c13 x 26 băng Mel)
         let scale = sqrt(2.0 / Float(numMelBands))
         dctMatrix = (1...numMFCC).map { k in
             (0..<numMelBands).map { n in
@@ -416,6 +410,15 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             #endif
         }
+    }
+    
+    /// Kiểm tra trên processingQueue xem Silero VAD Neural đã nạp thành công hay chưa
+    private var isSileroVadLoadedOnQueue: Bool {
+        #if canImport(SherpaOnnx)
+        return self.sileroVad != nil
+        #else
+        return false
+        #endif
     }
     
     /// Chạy mạng nơ-ron Silero VAD (luôn gọi trên processingQueue) để xác nhận đúng là TIẾNG NGƯỜI NÓI THẬT (~3ms)
@@ -1282,9 +1285,10 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         // Nhánh 1: Đang ở chế độ Train mẫu (14 lá bài hoặc ô thứ 15 Bỏ qua)
         if let label = currentTrainingLabel {
-            if !label.isRejectClass && (feat.midBandFormantRatio < 0.10 || feat.voicedCoreFrames < 2) {
+            // Khi Silero VAD Neural đã chạy và xác nhận tiếng người -> tin tuyệt đối vào Silero, KHÔNG chặn ngược bằng ngưỡng thủ công!
+            if !label.isRejectClass && !isSileroVadLoadedOnQueue && feat.voicedCoreFrames < 1 {
                 DispatchQueue.main.async {
-                    self.onTrainingSampleCaptured?(false, "⚠️ Thiếu đặc trưng giọng nói (giống tiếng gõ/gió) — hãy đọc rõ lại!")
+                    self.onTrainingSampleCaptured?(false, "⚠️ Nghe giống tạp âm/gió hơn là giọng nói — hãy đọc rõ lại!")
                 }
                 return
             }
@@ -1326,15 +1330,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // Nhánh 2: Nhận Diện Trực Tiếp (Live) — Khiên Vật Lý (2): kiểm tra Formant giọng người 500–3400Hz & lõi hữu thanh
-        if feat.midBandFormantRatio < 0.10 {
-            DispatchQueue.main.async {
-                guard self.sessionID == session else { return }
-                self.onRejectedNoise?(1.0, peakRms, String(format: "Tiếng gõ rỗng thiếu formant (mid=%.0f%%)", feat.midBandFormantRatio * 100))
-            }
-            return
-        }
-        if feat.voicedCoreFrames < 2 {
+        // Nhánh 2: Nhận Diện Trực Tiếp (Live) — chỉ dùng chốt hữu thanh dự phòng nếu thiết bị thiếu file Silero VAD
+        if !isSileroVadLoadedOnQueue && feat.voicedCoreFrames < 1 {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
                 self.onRejectedNoise?(1.0, peakRms, "Gió quạt / tạp âm vô thanh")
@@ -1510,7 +1507,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private func extractRawFeaturesV3(
         from rawSamples: [Float],
         noiseMel: [Float]?
-    ) -> (flatData: [Float], frameCount: Int, voicedCoreFrames: Int, midBandFormantRatio: Float, noiseFraction: Float)? {
+    ) -> (flatData: [Float], frameCount: Int, voicedCoreFrames: Int, noiseFraction: Float)? {
         guard rawSamples.count >= frameSize, let setup = fftSetup else { return nil }
         
         // 1. High-pass 80Hz (a = 0.969) riêng cho YIN Pitch để lọc DC / gió rền cực thấp mà vẫn giữ trọn F0 giọng nam
@@ -1529,7 +1526,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         let rawFrames = 1 + (rawSamples.count - frameSize) / hopSize
         guard rawFrames >= 5 else { return nil }
         
-        // Đo RMS từng khung lõi (dùng để chỉ xét Voicing & Formant trên các khung có năng lượng thật, bỏ 70ms đệm)
+        // Đo RMS từng khung lõi (dùng để chỉ xét Voicing dự phòng trên các khung có năng lượng thật, bỏ 70ms đệm)
         var frameRms = [Float](repeating: 0, count: rawFrames)
         var maxFrameRms: Float = 0
         for f in 0..<rawFrames {
@@ -1549,7 +1546,6 @@ public final class PersonalVoiceAIService: ObservableObject {
         var pitches = [Float](repeating: 0, count: rawFrames)
         var energies = [Float](repeating: 0, count: rawFrames)
         var voicedCoreCount = 0
-        var coreMidRatios: [Float] = []
         var totalRawMelPower: Float = 0
         
         let halfFFT = fftSize / 2
@@ -1580,15 +1576,6 @@ public final class PersonalVoiceAIService: ObservableObject {
                     vDSP_zvmags(&split, 1, &powerSpec, 1, vDSP_Length(halfFFT))
                     powerSpec[0] = rPtr[0] * rPtr[0]
                 }
-            }
-            
-            // Đo tỷ lệ Formant giọng người 500–3437Hz (bin 16..<110) trên 93–3437Hz (bin 3..<110) sau hoàn nguyên pre-emphasis
-            if isCoreFrame && invPreEmphGain.count == halfFFT {
-                var lowP: Float = 0
-                for b in 3..<12 { lowP += powerSpec[b] * invPreEmphGain[b] }
-                var midP: Float = 0
-                for b in 16..<110 { midP += powerSpec[b] * invPreEmphGain[b] }
-                coreMidRatios.append(midP / (lowP + midP + 1e-9))
             }
             
             var frameCleanSum: Float = 0
@@ -1698,9 +1685,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             flat[base + 28] = highLowRatios[srcF]
         }
         
-        coreMidRatios.sort()
-        let medMidRatio: Float = coreMidRatios.isEmpty ? 0 : coreMidRatios[coreMidRatios.count / 2]
-        return (flat, targetFrames, voicedCoreCount, medMidRatio, noiseFrac)
+        return (flat, targetFrames, voicedCoreCount, noiseFrac)
     }
     
     /// YIN CMNDF: vừa ước lượng cao độ F0 (84–421Hz) chống nhảy quãng tám, vừa trả về cờ hữu thanh tiếng người
