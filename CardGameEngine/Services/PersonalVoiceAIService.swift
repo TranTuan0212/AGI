@@ -102,18 +102,18 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
     /// Ngưỡng khoảng cách Cosine DTW dự phòng trong phòng yên tĩnh khi chưa đủ mẫu tự hiệu chỉnh
     public var maxAcceptedDistance: Float {
         switch self {
-        case .strict: return 0.30
-        case .balanced: return 0.38
-        case .sensitive: return 0.48
+        case .strict: return 0.28
+        case .balanced: return 0.34
+        case .sensitive: return 0.42
         }
     }
     
     /// Biên tách biệt tối thiểu giữa lá đứng nhất (d1) và lá đứng nhì (d2) để chặn lời nói ngoài mơ hồ
     public var minTopMargin: Float {
         switch self {
-        case .strict: return 0.032
-        case .balanced: return 0.020
-        case .sensitive: return 0.008
+        case .strict: return 0.035
+        case .balanced: return 0.024
+        case .sensitive: return 0.010
         }
     }
 }
@@ -218,6 +218,8 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var recentNoiseSamples: [Float] = []
     private let recentNoiseLimit: Int = 6400      // 400ms @ 16kHz tiếng nền / tiếng quạt ngay trước khi nói
     private var noiseFloorRms: Float = 0.0018
+    private var recentRmsWindow: [Float] = []      // cửa sổ trượt 600ms (60 khung) đo nền quạt ổn định (p15)
+    private var floorUpdateTick: Int = 0
     private var startupFramesCount: Int = 0
     private var inSpeech: Bool = false
     private var waitingSilenceAfterLongSpeech: Bool = false
@@ -679,19 +681,20 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         switch sensitivity {
         case .strict:
-            return min(0.42, max(0.20, intra * 1.45))
+            return min(0.36, max(0.18, intra * 1.25))
         case .balanced:
-            return min(0.52, max(0.26, intra * 1.75))
+            return min(0.42, max(0.22, intra * 1.42))
         case .sensitive:
-            return min(0.62, max(0.32, intra * 2.05))
+            return min(0.52, max(0.28, intra * 1.68))
         }
     }
     
     /// Ngưỡng Cosine DTW tự co giãn theo độ ồn thực tế của phòng (yên tĩnh chặt để chặn lời nói ngoài; có quạt tự bù SNR)
     private func effectiveThreshold(forNoiseFraction noiseFrac: Float) -> Float {
         let base = baseQuietThreshold()
-        let snrLift = min(Float(0.20), sqrt(max(0, noiseFrac)) * 0.45)
-        return min(0.68, base + snrLift)
+        // Chỉ bù SNR khi thực sự có tiếng quạt nền (noiseFrac > 0.015), phòng yên giữ nguyên ngưỡng chặt chặn OOV
+        let snrLift = min(Float(0.24), sqrt(max(0, noiseFrac - 0.015)) * 0.62)
+        return min(0.66, base + snrLift)
     }
     
     private func refreshCalibrationSummary() {
@@ -837,6 +840,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             pendingResampled16k.removeAll(keepingCapacity: true)
             preRollSamples.removeAll(keepingCapacity: true)
             utteranceSamples.removeAll(keepingCapacity: true)
+            recentRmsWindow.removeAll(keepingCapacity: true)
+            floorUpdateTick = 0
             inSpeech = false
             waitingSilenceAfterLongSpeech = false
             longSilenceFramesCount = 0
@@ -859,6 +864,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         preRollSamples.removeAll(keepingCapacity: false)
         recentNoiseSamples.removeAll(keepingCapacity: false)
         utteranceSamples.removeAll(keepingCapacity: false)
+        recentRmsWindow.removeAll(keepingCapacity: false)
+        floorUpdateTick = 0
         inSpeech = false
         waitingSilenceAfterLongSpeech = false
         longSilenceFramesCount = 0
@@ -954,6 +961,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             preRollSamples.removeAll(keepingCapacity: true)
             recentNoiseSamples.removeAll(keepingCapacity: true)
             utteranceSamples.removeAll(keepingCapacity: true)
+            recentRmsWindow.removeAll(keepingCapacity: true)
+            floorUpdateTick = 0
             noiseFloorRms = 0.0020
             startupFramesCount = 0
             inSpeech = false
@@ -1084,14 +1093,33 @@ public final class PersonalVoiceAIService: ObservableObject {
             for s in slice { sq += s * s }
             let rms = sqrt(sq / Float(hopSize))
             
-            // 60ms đầu yên tĩnh khi mở mic: đo nhanh nền phòng; nếu bạn nói ngay (rms >= 0.007) thì nhận luôn không nuốt từ đầu!
+            // Theo dõi cửa sổ trượt 600ms (p15/p85): tự khóa đúng nền quạt mạnh chạy đều (tối đa 0.016)
+            // nhưng KHÔNG bao giờ đẩy nền lên khi người dùng đọc nhắc lại nhiều lần (giọng người luôn có khe tụt p15 thấp & p85/p15 >= 2.2)
+            recentRmsWindow.append(rms)
+            if recentRmsWindow.count > 60 {
+                recentRmsWindow.removeFirst()
+            }
+            floorUpdateTick += 1
+            if floorUpdateTick >= 10 && recentRmsWindow.count >= 25 {
+                floorUpdateTick = 0
+                let sortedWin = recentRmsWindow.sorted()
+                let p15 = sortedWin[Int(Float(sortedWin.count - 1) * 0.15)]
+                let p85 = sortedWin[Int(Float(sortedWin.count - 1) * 0.85)]
+                if p15 > noiseFloorRms && p15 <= 0.016 && (p85 / max(p15, 1e-5)) < 2.2 {
+                    noiseFloorRms = min(0.016, noiseFloorRms * 0.45 + p15 * 0.55)
+                } else if p15 < noiseFloorRms {
+                    noiseFloorRms = max(0.0004, noiseFloorRms * 0.70 + p15 * 0.30)
+                }
+            }
+            
+            // 60ms đầu khi mở mic: đo nhanh nền phòng (kể cả quạt mạnh <= 0.012); nếu bạn nói ngay (> 0.012) thì nhận luôn không nuốt từ đầu!
             if startupFramesCount < 6 {
-                if rms < 0.0070 {
+                if rms < 0.0120 {
                     startupFramesCount += 1
                     if startupFramesCount == 1 {
-                        noiseFloorRms = min(0.010, max(0.0005, rms))
+                        noiseFloorRms = min(0.012, max(0.0005, rms))
                     } else {
-                        noiseFloorRms = min(0.010, max(0.0005, noiseFloorRms * 0.78 + rms * 0.22))
+                        noiseFloorRms = min(0.012, max(0.0005, noiseFloorRms * 0.75 + rms * 0.25))
                     }
                     recentNoiseSamples.append(contentsOf: slice)
                     if recentNoiseSamples.count > recentNoiseLimit {
@@ -1107,12 +1135,18 @@ public final class PersonalVoiceAIService: ObservableObject {
                 }
             }
             
-            let startThresh = max(Float(0.0040), noiseFloorRms * 2.15)
+            let startThresh = max(Float(0.0040), noiseFloorRms * 2.05)
             
-            // Khiên 1: Sau khi hủy 1 câu nói chuyện dài liên tục (>= 0.92s), chờ im lặng nhẹ 120ms rồi mở lại (KHÔNG bơm noiseFloorRms!)
+            // Khiên 1: Sau khi hủy 1 câu nói chuyện dài liên tục (>= 0.92s), chờ im lặng nhẹ 120ms rồi mở lại (tự mở khóa cả dưới quạt mạnh nhờ p15!)
             if waitingSilenceAfterLongSpeech {
-                if rms < max(noiseFloorRms * 1.9, Float(0.0060)) {
+                if rms < max(noiseFloorRms * 1.65, Float(0.0060)) {
                     longSilenceFramesCount += 1
+                    if rms < max(Float(0.0055), noiseFloorRms * 1.45) {
+                        recentNoiseSamples.append(contentsOf: slice)
+                        if recentNoiseSamples.count > recentNoiseLimit {
+                            recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
+                        }
+                    }
                     if longSilenceFramesCount >= 12 {
                         waitingSilenceAfterLongSpeech = false
                         longSilenceFramesCount = 0
@@ -1140,11 +1174,11 @@ public final class PersonalVoiceAIService: ObservableObject {
                     }
                 } else {
                     consecutiveSpeechFrames = 0
-                    // Cập nhật nền phòng an toàn, kẹp trần 0.012 chuẩn .voiceChat để không bao giờ gây điếc mic
+                    // Cập nhật nền phòng an toàn, kẹp trần 0.016 cho phòng có quạt mạnh mà không bị đẩy bởi giọng nói
                     if rms < noiseFloorRms {
                         noiseFloorRms = max(0.0004, noiseFloorRms * 0.88 + rms * 0.12)
-                    } else if rms < max(Float(0.0055), noiseFloorRms * 1.50) {
-                        noiseFloorRms = min(0.012, noiseFloorRms * 0.96 + rms * 0.04)
+                    } else if rms < max(Float(0.0055), noiseFloorRms * 1.45) {
+                        noiseFloorRms = min(0.016, noiseFloorRms * 0.96 + rms * 0.04)
                     }
                     // Chỉ nạp khung thực sự yên tĩnh vào vòng đệm đo phổ quạt (tránh lọt tiếng thở / đuôi chữ)
                     if rms < max(Float(0.0055), noiseFloorRms * 1.45) {
@@ -1160,7 +1194,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                     utterancePeakRms = rms
                 }
                 
-                let endThresh = max(noiseFloorRms * 1.65, min(utterancePeakRms * 0.13, Float(0.0055)))
+                let endThresh = max(noiseFloorRms * 1.50, min(utterancePeakRms * 0.13, Float(0.0055)))
                 if rms < endThresh {
                     quietFramesInSpeech += 1
                 } else {
@@ -1194,7 +1228,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                     quietFramesInSpeech = 0
                     utterancePeakRms = 0.0
                     
-                    let minStrongPeak = max(Float(0.0058), floor * 2.35)
+                    let minStrongPeak = max(Float(0.0058), floor * 2.15)
                     if captured.count >= Int(targetSampleRate * 0.09) && peak >= minStrongPeak {
                         completedUtterances.append((captured, noiseSnap, peak, floor))
                     }
@@ -1416,7 +1450,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             if r > maxRms { maxRms = r }
         }
         let refPeak = max(peakRms, maxRms)
-        let thresh = max(noiseFloor * 1.50, refPeak * 0.08)
+        let thresh = max(noiseFloor * 1.45, refPeak * 0.08)
         let bodyThresh = refPeak * 0.25
         
         var firstActive: Int? = nil
@@ -1490,12 +1524,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             f += 2
         }
         guard let sampleCount = bandValues.first?.count, sampleCount >= 1 else { return nil }
-        let p25Idx = min(sampleCount - 1, Int(Float(sampleCount - 1) * 0.25))
+        // Dùng trung vị (p50) của các khung nền yên để khử sạch phổ quạt mà vẫn miễn nhiễm hoàn toàn với tiếng động lẻ
+        let medIdx = sampleCount / 2
         var outMel = [Float](repeating: 0, count: numMelBands)
         for m in 0..<numMelBands {
             var sorted = bandValues[m]
             sorted.sort()
-            outMel[m] = sorted[p25Idx]
+            outMel[m] = sorted[medIdx]
         }
         return outMel
     }
@@ -1585,8 +1620,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                 totalRawMelPower += rawM
                 let cleanM: Float
                 if let nm = noiseMel {
-                    // Khử phổ tiếng quạt Wiener mềm (0.75 * nm, giữ sàn 12% bảo toàn sắc thái giọng nói thật)
-                    cleanM = max(rawM - 0.75 * nm[m], 0.12 * rawM)
+                    // Khử phổ tiếng quạt Wiener trên phổ trung vị sạch (0.92 * nm, sàn 5% giữ sắc thái giọng thật)
+                    cleanM = max(rawM - 0.92 * nm[m], 0.05 * rawM)
                 } else {
                     cleanM = rawM
                 }
@@ -1851,7 +1886,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // Khiên 4b: Cổng tách biệt Top-1 / Top-2 (Margin Gate) -> chặn lời nói ngoài mơ hồ giữa nhiều lá
-        let exactMatchFloor: Float = (intraP80 ?? 0.24) * 1.25
+        let exactMatchFloor: Float = (intraP80 ?? 0.22) * 1.12
         let minMargin = sensitivity.minTopMargin
         if cardScores.count >= 2 && best.score > exactMatchFloor && margin < minMargin {
             return (false, nil, 0, best.score, String(format: "Lời nói ngoài mơ hồ (biên %.2f < %.2f)", margin, minMargin))
