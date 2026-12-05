@@ -30,7 +30,7 @@ public struct PersonalVoiceTrainingView: View {
                     // 1. Thẻ tổng quan tiến độ Train
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("AI Giọng Nói Riêng v2 (Offline)", systemImage: "brain.head.profile")
+                            Label("AI Giọng Nói Riêng v3 (Chống Quạt)", systemImage: "brain.head.profile")
                                 .font(.headline)
                                 .foregroundColor(.purple)
                             Spacer()
@@ -43,7 +43,7 @@ public struct PersonalVoiceTrainingView: View {
                                 .cornerRadius(10)
                         }
                         
-                        Text("Tổng cộng \(aiService.totalSamplesCount) mẫu giọng đã học • Đầu vào: \(aiService.currentInputDeviceName)")
+                        Text("Tổng \(aiService.totalSamplesCount) mẫu bài • \(aiService.rejectSamplesCount) mẫu bỏ qua • \(aiService.currentInputDeviceName)")
                             .font(.caption)
                             .foregroundColor(.secondary)
                         
@@ -51,7 +51,7 @@ public struct PersonalVoiceTrainingView: View {
                             .font(.caption2.bold())
                             .foregroundColor(.purple)
                         
-                        Text("💡 Nên thu 4–5 mẫu/lá đúng với âm lượng & tốc độ tự nhiên khi chơi (ngắt nhẹ giữa mỗi lần). Bản v2 tự chuẩn hóa âm lượng, khử nhảy cao độ và tự hiệu chỉnh ngưỡng theo giọng bạn.")
+                        Text("💡 Thu 4–5 mẫu/lá đúng tốc độ nói thật. Bản v3 tự trừ phổ tiếng quạt nền, chặn gió tạt/câu nói chuyện dài và chỉ nhận đúng từ trong bộ train.")
                             .font(.caption)
                             .foregroundColor(.primary.opacity(0.85))
                             .padding(8)
@@ -89,7 +89,7 @@ public struct PersonalVoiceTrainingView: View {
                             .font(.subheadline.bold())
                         
                         LazyVGrid(columns: columns, spacing: 8) {
-                            ForEach(PersonalVoiceCardLabel.allCases) { label in
+                            ForEach(PersonalVoiceCardLabel.cardLabels) { label in
                                 let count = aiService.sampleCount(for: label)
                                 let isSelected = (selectedLabel == label)
                                 Button(action: {
@@ -123,6 +123,42 @@ public struct PersonalVoiceTrainingView: View {
                                 .buttonStyle(PlainButtonStyle())
                             }
                         }
+                        
+                        // Ô thứ 15 tùy chọn: Lớp Bỏ Qua (Tạp âm / Lời nói chuyện ngoài lề)
+                        let rejSelected = (selectedLabel == .reject)
+                        let rejCount = aiService.sampleCount(for: .reject)
+                        Button(action: {
+                            if aiService.isRecording && aiService.isTrainingMode {
+                                aiService.stopRecording()
+                            }
+                            selectedLabel = .reject
+                            feedbackText = "🛡️ Đang chọn lớp Bỏ qua (\(rejCount) mẫu). Bấm 'Bắt Đầu Thu Mẫu' rồi nói từ ngoài lề hoặc tạp âm cần chặn."
+                        }) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "shield.lefthalf.filled")
+                                    .foregroundColor(rejSelected ? .white : .orange)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("🛡️ Mẫu Bỏ Qua — Lời nói ngoài / Tạp âm (Tùy chọn)")
+                                        .font(.caption.bold())
+                                        .foregroundColor(rejSelected ? .white : .primary)
+                                    Text("Thu thêm 5–10 từ hay nói chuyện ở bàn ('chia đi', 'ừ', 'nhanh'...) để AI chủ động loại bỏ")
+                                        .font(.caption2)
+                                        .foregroundColor(rejSelected ? .white.opacity(0.85) : .secondary)
+                                }
+                                Spacer()
+                                Text("\(rejCount) mẫu")
+                                    .font(.caption.bold())
+                                    .foregroundColor(rejSelected ? .white : .orange)
+                            }
+                            .padding(10)
+                            .background(rejSelected ? Color.orange : Color.orange.opacity(0.10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(Color.orange.opacity(rejSelected ? 1.0 : 0.45), lineWidth: 1.5)
+                            )
+                            .cornerRadius(10)
+                        }
+                        .buttonStyle(PlainButtonStyle())
                     }
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground))
@@ -206,11 +242,12 @@ public struct PersonalVoiceTrainingView: View {
                             }
                         }
                         
-                        // Nút chuyển nhanh sang lá tiếp theo sau khi thu đủ mẫu
-                        if aiService.sampleCount(for: selectedLabel) >= 3,
-                           let idx = PersonalVoiceCardLabel.allCases.firstIndex(of: selectedLabel),
-                           idx + 1 < PersonalVoiceCardLabel.allCases.count {
-                            let nextLabel = PersonalVoiceCardLabel.allCases[idx + 1]
+                        // Nút chuyển nhanh sang lá tiếp theo sau khi thu đủ mẫu (chỉ duyệt 14 lá bài)
+                        if !selectedLabel.isRejectClass,
+                           aiService.sampleCount(for: selectedLabel) >= 3,
+                           let idx = PersonalVoiceCardLabel.cardLabels.firstIndex(of: selectedLabel),
+                           idx + 1 < PersonalVoiceCardLabel.cardLabels.count {
+                            let nextLabel = PersonalVoiceCardLabel.cardLabels[idx + 1]
                             Button(action: {
                                 let wasTraining = aiService.isRecording && aiService.isTrainingMode
                                 if wasTraining { aiService.stopRecording() }
@@ -292,20 +329,14 @@ public struct PersonalVoiceTrainingView: View {
                     .background(Color(.secondarySystemGroupedBackground))
                     .cornerRadius(12)
                     
-                    // 5. Bật nhanh chế độ AI Tự Train & nút xóa toàn bộ
-                    VStack(spacing: 10) {
-                        Toggle(isOn: $viewModel.usePersonalTrainedAI) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Sử dụng AI Tự Train khi chia bài")
-                                    .font(.subheadline.bold())
-                                Text(aiService.totalSamplesCount > 0 ? "Đang có \(aiService.trainedLabelsCount)/14 lá đã train" : "Cần thu mẫu trước khi bật")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        .disabled(aiService.totalSamplesCount == 0 && !viewModel.usePersonalTrainedAI)
-                        
-                        if aiService.totalSamplesCount > 0 {
+                    // 5. Xóa toàn bộ dữ liệu train (AI Tự Train luôn được dùng duy nhất)
+                    if aiService.totalSamplesCount > 0 || aiService.rejectSamplesCount > 0 {
+                        VStack(spacing: 8) {
+                            Text("Ứng dụng chỉ dùng AI Tự Train của bạn (đã tắt hoàn toàn Apple Speech).")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                            
                             Button(action: {
                                 showClearAllConfirm = true
                             }) {
@@ -315,10 +346,11 @@ public struct PersonalVoiceTrainingView: View {
                                     .padding(.vertical, 6)
                             }
                         }
+                        .frame(maxWidth: .infinity)
+                        .padding(12)
+                        .background(Color(.secondarySystemGroupedBackground))
+                        .cornerRadius(12)
                     }
-                    .padding(12)
-                    .background(Color(.secondarySystemGroupedBackground))
-                    .cornerRadius(12)
                 }
                 .padding()
             }
@@ -340,7 +372,6 @@ public struct PersonalVoiceTrainingView: View {
                     primaryButton: .destructive(Text("Xóa hết")) {
                         stopAllLocal()
                         aiService.clearAllTemplates()
-                        viewModel.usePersonalTrainedAI = false
                         testHistory.removeAll()
                         feedbackText = "Đã xóa sạch toàn bộ dữ liệu train."
                     },
@@ -424,8 +455,8 @@ public struct PersonalVoiceTrainingView: View {
                         let gen = UIImpactFeedbackGenerator(style: .light)
                         gen.impactOccurred()
                     },
-                    onRejectedNoise: { dist, _ in
-                        feedbackText = "🛡️ Bỏ qua tạp âm / chưa giống mẫu (d=\(String(format: "%.2f", dist)))"
+                    onRejectedNoise: { dist, _, reason in
+                        feedbackText = "🛡️ Đã chặn: \(reason) (d=\(String(format: "%.2f", dist)))"
                     },
                     onError: { err in
                         isTestingLive = false

@@ -64,16 +64,8 @@ public class GameViewModel: ObservableObject {
     @Published public var personalVoiceAI = PersonalVoiceAIService()
     @Published public var voiceBannerText: String? = nil
     
-    // Công tắc chọn chế độ nhận diện: Apple Speech (mặc định) vs AI Tự Train (Cá nhân 0% ghép số)
-    @Published public var usePersonalTrainedAI: Bool {
-        didSet {
-            UserDefaults.standard.set(usePersonalTrainedAI, forKey: "use_personal_trained_ai")
-            if oldValue != usePersonalTrainedAI && isAnyVoiceRecording {
-                stopAllVoiceRecording()
-                voiceBannerText = usePersonalTrainedAI ? "🧠 Đã chuyển sang AI Tự Train — chạm mic để nghe" : "🍎 Đã chuyển sang Apple Speech — chạm mic để nghe"
-            }
-        }
-    }
+    // Chỉ sử dụng AI Tự Train (đã tắt hoàn toàn Apple Speech)
+    public var usePersonalTrainedAI: Bool { true }
     
     // Âm thanh phản hồi khi nhập/nhận lá bài (Mặc định: Đọc tên lá có/không chất tương ứng)
     @Published public var voiceFeedbackMode: VoiceFeedbackMode {
@@ -224,8 +216,6 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         let savedVoice = UserDefaults.standard.bool(forKey: "isVoiceMode")
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
-        let savedPersonalAI = UserDefaults.standard.bool(forKey: "use_personal_trained_ai")
-        self.usePersonalTrainedAI = false
         if UserDefaults.standard.object(forKey: "voice_feedback_mode") != nil,
            let savedFeedback = VoiceFeedbackMode(rawValue: UserDefaults.standard.integer(forKey: "voice_feedback_mode")) {
             self.voiceFeedbackMode = savedFeedback
@@ -252,9 +242,6 @@ public class GameViewModel: ObservableObject {
             self.isLiveSyncEnabled = UserDefaults.standard.bool(forKey: "isLiveSyncEnabled")
         } else {
             self.isLiveSyncEnabled = true // Mặc định BẬT để sẵn sàng đồng bộ sang Web
-        }
-        if savedPersonalAI && self.personalVoiceAI.totalSamplesCount > 0 {
-            self.usePersonalTrainedAI = true
         }
         VoiceFeedbackAudioService.shared.onSpeakerTTSStateChanged = { [weak self] active in
             self?.personalVoiceAI.setTTSPlaybackActive(active)
@@ -304,11 +291,17 @@ public class GameViewModel: ObservableObject {
     }
     
     public func stopAllVoiceRecording() {
-        if personalVoiceAI.isRecording {
-            personalVoiceAI.stopRecording()
-        }
+        personalVoiceAI.stopRecording()
+        // Apple Speech đã tắt hoàn toàn: chỉ đồng bộ lại trạng thái UI của voiceService,
+        // KHÔNG gọi voiceService.stopRecording() để tránh luồng nền gọi AVAudioSession.setActive(false) làm tắt mic AI mới mở.
         if voiceService.isRecording {
-            voiceService.stopRecording(callEndAudio: false)
+            voiceService.syncExternalStatus(
+                isRecording: false,
+                audioLevel: 0.0,
+                clarityStatus: "⚪ Sẵn sàng",
+                clarityColor: "gray",
+                inputDeviceName: personalVoiceAI.currentInputDeviceName
+            )
         }
     }
     
@@ -918,84 +911,59 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startActiveVoiceEngine(errorDuration: Double) {
-        if usePersonalTrainedAI {
-            if personalVoiceAI.totalSamplesCount == 0 {
-                self.voiceBannerText = "⚠️ Chưa có mẫu giọng AI Tự Train — vào Cài đặt để train trước."
-                return
-            }
-            personalVoiceAI.requestMicrophonePermission { [weak self] granted in
-                guard let self = self else { return }
-                guard granted else {
-                    self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
-                    return
+        // Chỉ chạy duy nhất AI Tự Train v3 (đã tắt hoàn toàn Apple Speech)
+        if personalVoiceAI.totalSamplesCount == 0 {
+            self.voiceBannerText = "⚠️ Chưa thu mẫu AI Giọng Nói — vào Cài đặt → Train AI (14 Lá) trước."
+            DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
                 }
-                self.voiceBannerText = "🧠 AI Tự Train [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
-                self.personalVoiceAI.startLiveRecognition(
-                    onCardRecognized: { [weak self] label, confidence, distance in
-                        DispatchQueue.main.async {
-                            self?.handlePersonalAIRecognizedCard(label: label, confidence: confidence, distance: distance)
-                        }
-                    },
-                    onRejectedNoise: { [weak self] distance, peakRms in
-                        let note = String(format: "🛡️ [AI Tự Train bỏ qua tạp âm] d=%.2f rms=%.4f", distance, peakRms)
-                        self?.voiceService.appendActionLog(note)
-                    },
-                    onStatusChange: { [weak self] recording, level, status, color, devName in
-                        self?.voiceService.syncExternalStatus(
-                            isRecording: recording,
-                            audioLevel: level,
-                            clarityStatus: status,
-                            clarityColor: color,
-                            inputDeviceName: devName
-                        )
-                    },
-                    onError: { [weak self] errorMsg in
-                        DispatchQueue.main.async {
-                            guard let self = self else { return }
-                            self.voiceBannerText = errorMsg
-                            DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
-                                if self?.isAnyVoiceRecording == false {
-                                    self?.voiceBannerText = nil
-                                }
-                            }
-                        }
-                    }
-                )
             }
             return
         }
-
-        // Mặc định: Apple Speech thuần sạch
-        voiceService.requestAuthorization { [weak self] authorized in
+        personalVoiceAI.requestMicrophonePermission { [weak self] granted in
             guard let self = self else { return }
-            if authorized {
-                self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
-                self.voiceService.startRecording(
-                    onResult: { [weak self] spokenText, segmentID in
-                        DispatchQueue.main.async {
-                            guard let self = self else { return }
-                            self.processSpokenVoice(spokenText, segmentID: segmentID)
-                        }
-                    },
-                    onError: { [weak self] errorMsg in
-                        DispatchQueue.main.async {
-                            guard let self = self else { return }
-                            self.voiceBannerText = errorMsg
-                            DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
-                                if self?.isAnyVoiceRecording == false {
-                                    self?.voiceBannerText = nil
-                                }
+            guard granted else {
+                self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
+                return
+            }
+            self.voiceBannerText = "🧠 AI Tự Train [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+            self.personalVoiceAI.startLiveRecognition(
+                onCardRecognized: { [weak self] label, confidence, distance in
+                    DispatchQueue.main.async {
+                        self?.handlePersonalAIRecognizedCard(label: label, confidence: confidence, distance: distance)
+                    }
+                },
+                onRejectedNoise: { [weak self] distance, peakRms, reason in
+                    let note = String(format: "🛡️ [AI Chặn] %@ (d=%.2f rms=%.4f)", reason, distance, peakRms)
+                    self?.voiceService.appendActionLog(note)
+                },
+                onStatusChange: { [weak self] recording, level, status, color, devName in
+                    self?.voiceService.syncExternalStatus(
+                        isRecording: recording,
+                        audioLevel: level,
+                        clarityStatus: status,
+                        clarityColor: color,
+                        inputDeviceName: devName
+                    )
+                },
+                onError: { [weak self] errorMsg in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.voiceBannerText = errorMsg
+                        DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
+                            if self?.isAnyVoiceRecording == false {
+                                self?.voiceBannerText = nil
                             }
                         }
                     }
-                )
-            } else {
-                self.voiceBannerText = "Chưa cấp quyền microphone/nhận diện giọng nói."
-            }
+                }
+            )
         }
     }
 
     private func handlePersonalAIRecognizedCard(label: PersonalVoiceCardLabel, confidence: Int, distance: Float) {
+        guard !label.isRejectClass else { return }
         if isReadyToCalculate {
             if isAnyVoiceRecording {
                 stopAllVoiceRecording()

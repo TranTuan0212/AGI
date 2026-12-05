@@ -5,13 +5,6 @@ public struct SettingsView: View {
     @ObservedObject var viewModel: GameViewModel
     @Environment(\.presentationMode) var presentationMode
     
-    // Voice Keyword Training State for ALL 14 Cards (A..K + Ẩn)
-    @State private var selectedLabelForTraining: PersonalVoiceCardLabel = .jack
-    @State private var isTrainingRecording: Bool = false
-    @State private var trainedSpokenText: String = ""
-    @State private var manualCustomKeyword: String = ""
-    @State private var customKeywordsVersion: Int = 0
-    @State private var recordedTokens: [String] = []
     @State private var isLogCopied: Bool = false
     @State private var isShowingLicenseModal: Bool = false
     @State private var isShowingFloatingConfig: Bool = false
@@ -106,7 +99,7 @@ public struct SettingsView: View {
                                 Button(action: {
                                     VoiceFeedbackAudioService.shared.playPreview(
                                         mode: viewModel.voiceFeedbackMode,
-                                        isMicActive: viewModel.isAnyVoiceRecording || isTrainingRecording
+                                        isMicActive: viewModel.isAnyVoiceRecording
                                     )
                                 }) {
                                     HStack(spacing: 4) {
@@ -148,7 +141,7 @@ public struct SettingsView: View {
                             if viewModel.announceResultsEnabled {
                                 Button(action: {
                                     VoiceFeedbackAudioService.shared.playResultAnnouncementPreview(
-                                        isMicActive: viewModel.isAnyVoiceRecording || isTrainingRecording
+                                        isMicActive: viewModel.isAnyVoiceRecording
                                     )
                                 }) {
                                     HStack(spacing: 4) {
@@ -170,43 +163,24 @@ public struct SettingsView: View {
                 }
                 
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("Chế Độ Giọng Nói (Voice Mode)")) {
+                    Section(header: Text("Chế Độ Giọng Nói (AI Tự Train v3)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
-                    
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Bộ nhận diện giọng nói")
-                            .font(.subheadline)
-                        Picker("Bộ nhận diện giọng nói", selection: $viewModel.usePersonalTrainedAI) {
-                            Text("🍎 Apple Speech").tag(false)
-                            Text("🧠 AI Tự Train").tag(true)
-                        }
-                        .pickerStyle(SegmentedPickerStyle())
-                        .onChange(of: viewModel.usePersonalTrainedAI) { newValue in
-                            viewModel.stopAllVoiceRecording()
-                            if newValue && viewModel.personalVoiceAI.totalSamplesCount == 0 {
-                                viewModel.usePersonalTrainedAI = false
-                                isShowingPersonalAITraining = true
-                            }
-                        }
-                    }
-                    .padding(.vertical, 2)
                     
                     Button(action: {
                         viewModel.stopAllVoiceRecording()
-                        isTrainingRecording = false
                         isShowingPersonalAITraining = true
                     }) {
                         HStack {
                             Image(systemName: "brain.head.profile")
                                 .foregroundColor(.purple)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Train AI Giọng Nói Cá Nhân (14 Lá)")
+                                Text("Train AI Giọng Nói Cá Nhân (14 Lá + Chặn Ồn)")
                                     .fontWeight(.semibold)
                                     .foregroundColor(.primary)
                                 Text(
                                     viewModel.personalVoiceAI.totalSamplesCount > 0
-                                    ? "Đã học \(viewModel.personalVoiceAI.trainedLabelsCount)/14 lá • \(viewModel.personalVoiceAI.totalSamplesCount) mẫu giọng riêng"
-                                    : "Chưa thu mẫu — Thu 4–5 lần/lá, offline 0ms, không bao giờ ghép số"
+                                    ? "Đã học \(viewModel.personalVoiceAI.trainedLabelsCount)/14 lá • \(viewModel.personalVoiceAI.totalSamplesCount) mẫu • \(viewModel.personalVoiceAI.rejectSamplesCount) bỏ qua"
+                                    : "Chưa thu mẫu — Thu 4–5 lần/lá (đã tắt hoàn toàn Apple Speech)"
                                 )
                                 .font(.caption)
                                 .foregroundColor(viewModel.personalVoiceAI.trainedLabelsCount >= 13 ? .green : .secondary)
@@ -218,48 +192,34 @@ public struct SettingsView: View {
                         }
                     }
                     
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Mức lọc tiếng quạt & lời nói ngoài")
+                            .font(.subheadline)
+                        Picker("Mức lọc tiếng quạt & lời nói ngoài", selection: $viewModel.personalVoiceAI.sensitivity) {
+                            ForEach(PersonalAISensitivity.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        
+                        Text(viewModel.personalVoiceAI.calibrationSummary)
+                            .font(.caption2.bold())
+                            .foregroundColor(.purple)
+                    }
+                    .padding(.vertical, 2)
+                    
                     HStack {
                         Text("Thiết bị thu âm")
                         Spacer()
 
-                        Text(viewModel.voiceService.currentInputDeviceName)
+                        Text(viewModel.personalVoiceAI.currentInputDeviceName)
                             .font(.subheadline)
                             .foregroundColor(.blue)
                     }
                     
-                    // Mẹo đọc chống Apple ghép số
-                    VStack(alignment: .leading, spacing: 6) {
-                        Label("Mẹo đọc chống Apple ghép số & nhảy đúp", systemImage: "lightbulb.fill")
-                            .font(.caption.bold())
-                            .foregroundColor(.orange)
-                        
-                        Text("Apple Speech chỉ ghép số (vd: 1-5 ➔ 15, 7-10 ➔ 70) khi đọc toàn số. Hãy thay bằng từ bài sẵn có:")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                        
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("• Lá A: đọc \"Xì\" hoặc \"Át\" (tránh đọc \"Một\")")
-                            Text("• Lá 2: đọc \"Heo\" (tránh đọc \"Hai\")")
-                            Text("• Lá 4: đọc \"Tư\" (tránh đọc \"Bốn\")")
-                            Text("• Lá 10: đọc \"Chục\" (tránh đọc \"Mười\")")
-                            Text("• J / Q / K / Ẩn: \"Bồi\" / \"Đầm\" / \"Già\" / \"Không\"")
-                        }
-                        .font(.caption2.bold())
-                        .foregroundColor(.primary)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.09))
-                    .cornerRadius(10)
-                    .padding(.vertical, 2)
-                    
-                    Text(
-                        viewModel.usePersonalTrainedAI
-                        ? "Đang dùng 🧠 AI Tự Train Offline: phân loại từng âm tiết độc lập theo giọng riêng của bạn, không qua bộ ghép số Apple."
-                        : "Đang dùng 🍎 Apple Speech nguyên bản (không tự reset ngắt quãng) kèm khóa ngữ cảnh sau lá 10."
-                    )
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    Text("Đang chạy 100% 🧠 AI Tự Train Offline v3 (đã tắt Apple Speech): tự trừ phổ tiếng quạt nền, chặn gió tạt/câu nói dài và chỉ nhận đúng từ trong bộ train.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
                 
                 Section(header: Text("🎯 Nút Đóng Thứ 2 (Bảng Điểm)")) {
@@ -286,171 +246,6 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                }
-                
-                Section(header: Text("🎙️ Học Từ Khóa Riêng Cho Apple Speech (14 Lá)")) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Chọn lá bài cần thêm từ khóa (\(selectedLabelForTraining.displaySymbol) — gợi ý: \(selectedLabelForTraining.antiITNTip)):")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                        
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(PersonalVoiceCardLabel.allCases) { label in
-                                    let isSelected = (selectedLabelForTraining == label)
-                                    let kwCount = customKeywordCount(for: label)
-                                    Button(action: {
-                                        selectedLabelForTraining = label
-                                    }) {
-                                        VStack(spacing: 1) {
-                                            Text(label.displaySymbol)
-                                                .font(.subheadline.bold())
-                                                .foregroundColor(isSelected ? .white : .primary)
-                                            if kwCount > 0 {
-                                                Text("+\(kwCount)")
-                                                    .font(.system(size: 9, weight: .bold))
-                                                    .foregroundColor(isSelected ? .white.opacity(0.9) : .blue)
-                                            }
-                                        }
-                                        .frame(minWidth: 38, minHeight: 34)
-                                        .padding(.horizontal, 6)
-                                        .background(isSelected ? Color.blue : Color.secondary.opacity(0.14))
-                                        .cornerRadius(8)
-                                    }
-                                    .buttonStyle(PlainButtonStyle())
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    }
-                    
-                    // Danh sách từ khóa đã học
-                    if !currentLearnedKeywords.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Từ khóa riêng của bạn cho \(selectedLabelForTraining.displaySymbol):")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(currentLearnedKeywords, id: \.self) { word in
-                                        HStack(spacing: 4) {
-                                            Text(word)
-                                                .font(.subheadline.bold())
-                                            Button(action: {
-                                                removeLearnedWord(word, for: selectedLabelForTraining)
-                                            }) {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .foregroundColor(.secondary)
-                                            }
-                                            .buttonStyle(PlainButtonStyle())
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color.blue.opacity(0.12))
-                                        .cornerRadius(12)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    } else {
-                        Text("Chưa có từ khóa riêng nào cho \(selectedLabelForTraining.displaySymbol). Hãy thu âm phát âm của bạn hoặc gõ từ bên dưới (vd: từ địa phương hoặc từ Apple hay nghe nhầm).")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    // Khu vực thu âm huấn luyện
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Button(action: {
-                                toggleTrainingRecording()
-                            }) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: isTrainingRecording ? "stop.circle.fill" : "mic.fill")
-                                        .foregroundColor(isTrainingRecording ? .red : .blue)
-                                    Text(isTrainingRecording ? "DỪNG THU" : "🎙️ Bấm & Đọc Thử")
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(isTrainingRecording ? .red : .blue)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(isTrainingRecording ? Color.red.opacity(0.12) : Color.blue.opacity(0.12))
-                                .cornerRadius(8)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                            
-                            Spacer()
-                            
-                            if !recordedTokens.isEmpty {
-                                Button("Xóa gợi ý") {
-                                    recordedTokens.removeAll()
-                                    trainedSpokenText = ""
-                                }
-                                .font(.caption)
-                                .foregroundColor(.red)
-                            }
-                        }
-                        
-                        if !trainedSpokenText.isEmpty {
-                            HStack {
-                                Text("Mic nghe:")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                Text("\"\(trainedSpokenText)\"")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.primary)
-                            }
-                        }
-                        
-                        // Hiển thị từng chữ/từ riêng biệt để người dùng chạm 1 cái là thêm ngay
-                        if !recordedTokens.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Chạm vào từ để thêm vào \(selectedLabelForTraining.displaySymbol):")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(recordedTokens, id: \.self) { token in
-                                            Button(action: {
-                                                saveTrainedWord(token)
-                                            }) {
-                                                HStack(spacing: 4) {
-                                                    Image(systemName: "plus.circle.fill")
-                                                        .foregroundColor(.green)
-                                                    Text(token)
-                                                        .font(.subheadline.bold())
-                                                        .foregroundColor(.primary)
-                                                }
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(Color.green.opacity(0.15))
-                                                .cornerRadius(10)
-                                            }
-                                            .buttonStyle(PlainButtonStyle())
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        
-                        // Hoặc gõ chữ trực tiếp
-                        HStack {
-                            TextField("Hoặc gõ từ riêng cho \(selectedLabelForTraining.displaySymbol)...", text: $manualCustomKeyword)
-                                .textFieldStyle(RoundedBorderTextFieldStyle())
-                            
-                            if !manualCustomKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Button("Thêm") {
-                                    saveTrainedWord(manualCustomKeyword)
-                                    manualCustomKeyword = ""
-                                }
-                                .buttonStyle(BorderedProminentButtonStyle())
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
                 }
                 
                 Section(header: Text("Quy Ước So Chất Bài (Khi Chơi 52 Lá)")) {
@@ -510,7 +305,7 @@ public struct SettingsView: View {
                     }
                     
                     if viewModel.voiceService.voiceLogs.isEmpty {
-                        Text("Chưa có bản ghi âm lời nói nào. Hãy bật mic đọc bài để tự động lưu lại toàn bộ nhật ký từng chữ kèm timestamp (trước & sau khi Apple sửa) để gửi báo cáo.")
+                        Text("Chưa có bản ghi âm lời nói nào. Hãy bật mic đọc bài để tự động lưu nhật ký các lá AI Tự Train nhận diện và các tạp âm/lời nói ngoài bị chặn kèm timestamp.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -550,22 +345,12 @@ public struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
-                        if isTrainingRecording {
-                            viewModel.stopAllVoiceRecording()
-                            isTrainingRecording = false
-                        }
                         presentationMode.wrappedValue.dismiss()
                     }
                 }
             }
             .onAppear {
                 licenseService.syncLicenseStatusFromServer()
-            }
-            .onDisappear {
-                if isTrainingRecording {
-                    viewModel.stopAllVoiceRecording()
-                    isTrainingRecording = false
-                }
             }
             .sheet(isPresented: $isShowingLicenseModal) {
                 VoiceLicenseModalView()
@@ -578,72 +363,5 @@ public struct SettingsView: View {
             PersonalVoiceTrainingView(viewModel: viewModel)
         }
 
-    }
-    
-    private func customKeywordCount(for label: PersonalVoiceCardLabel) -> Int {
-        _ = customKeywordsVersion
-        if let rank = label.rank {
-            return VietnameseCardVoiceParser.getCustomKeywords(for: rank).count
-        }
-        return VietnameseCardVoiceParser.getCustomHiddenKeywords().count
-    }
-    
-    private var currentLearnedKeywords: [String] {
-        _ = customKeywordsVersion
-        if let rank = selectedLabelForTraining.rank {
-            return VietnameseCardVoiceParser.getCustomKeywords(for: rank)
-        }
-        return VietnameseCardVoiceParser.getCustomHiddenKeywords()
-    }
-    
-    private func removeLearnedWord(_ word: String, for label: PersonalVoiceCardLabel) {
-        if let rank = label.rank {
-            VietnameseCardVoiceParser.removeCustomKeyword(word, for: rank)
-        } else {
-            VietnameseCardVoiceParser.removeCustomHiddenKeyword(word)
-        }
-        customKeywordsVersion += 1
-    }
-    
-    private func toggleTrainingRecording() {
-        if isTrainingRecording {
-            viewModel.stopAllVoiceRecording()
-            isTrainingRecording = false
-        } else {
-            viewModel.stopAllVoiceRecording()
-            trainedSpokenText = ""
-            recordedTokens.removeAll()
-            viewModel.voiceService.startRecording(
-                onResult: { text, _ in
-                    DispatchQueue.main.async {
-                        self.trainedSpokenText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let words = VietnameseCardVoiceParser.extractTrainingWords(text)
-                        for w in words {
-                            if !self.recordedTokens.contains(w) {
-                                self.recordedTokens.append(w)
-                            }
-                        }
-                    }
-                },
-                onError: { _ in
-                    DispatchQueue.main.async {
-                        self.isTrainingRecording = false
-                    }
-                }
-            )
-            isTrainingRecording = true
-        }
-    }
-    
-    private func saveTrainedWord(_ rawWord: String) {
-        let clean = rawWord.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !clean.isEmpty else { return }
-        if let rank = selectedLabelForTraining.rank {
-            VietnameseCardVoiceParser.addCustomKeyword(clean, for: rank)
-        } else {
-            VietnameseCardVoiceParser.addCustomHiddenKeyword(clean)
-        }
-        recordedTokens.removeAll { $0 == clean }
-        customKeywordsVersion += 1
     }
 }

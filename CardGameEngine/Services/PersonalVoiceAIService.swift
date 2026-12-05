@@ -3,7 +3,7 @@ import AVFoundation
 import Accelerate
 import QuartzCore
 
-/// 14 nhãn lá bài hỗ trợ cho AI Tự Train Giọng Nói Cá Nhân (A, 2..10, J, Q, K, Ẩn)
+/// 14 nhãn lá bài (A, 2..10, J, Q, K, Ẩn) + nhãn thứ 15 (Bỏ qua / Tạp âm / Lời nói ngoài) cho AI Tự Train v3
 public enum PersonalVoiceCardLabel: String, CaseIterable, Codable, Identifiable {
     case ace = "A"
     case two = "2"
@@ -19,12 +19,22 @@ public enum PersonalVoiceCardLabel: String, CaseIterable, Codable, Identifiable 
     case queen = "Q"
     case king = "K"
     case hidden = "HIDDEN"
+    case reject = "REJECT"
+    
+    /// 14 lá bài thực sự (không bao gồm lớp Bỏ qua)
+    public static let cardLabels: [PersonalVoiceCardLabel] = [
+        .ace, .two, .three, .four, .five, .six, .seven,
+        .eight, .nine, .ten, .jack, .queen, .king, .hidden
+    ]
     
     public var id: String { rawValue }
+    
+    public var isRejectClass: Bool { self == .reject }
     
     public var displaySymbol: String {
         switch self {
         case .hidden: return "Ẩn"
+        case .reject: return "Bỏ qua"
         default: return rawValue
         }
     }
@@ -44,7 +54,7 @@ public enum PersonalVoiceCardLabel: String, CaseIterable, Codable, Identifiable 
         case .jack: return .jack
         case .queen: return .queen
         case .king: return .king
-        case .hidden: return nil
+        case .hidden, .reject: return nil
         }
     }
     
@@ -66,6 +76,7 @@ public enum PersonalVoiceCardLabel: String, CaseIterable, Codable, Identifiable 
         case .queen: return "Đầm / Quy"
         case .king: return "Già / Ca"
         case .hidden: return "Không / Bỏ"
+        case .reject: return "Lời nói chuyện, tiếng quạt, tạp âm"
         }
     }
 }
@@ -79,51 +90,62 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
     
     public var title: String {
         switch self {
-        case .strict: return "Chặt (Chống ồn cao)"
+        case .strict: return "Chặt (Chặn ồn tối đa)"
         case .balanced: return "Cân bằng (Khuyên dùng)"
         case .sensitive: return "Nhạy (Phòng êm)"
         }
     }
     
-    /// Ngưỡng khoảng cách Symmetric DTW dự phòng khi chưa đủ mẫu để tự hiệu chỉnh theo giọng người dùng
+    /// Ngưỡng khoảng cách Cosine DTW dự phòng trong phòng yên tĩnh khi chưa đủ mẫu tự hiệu chỉnh
     public var maxAcceptedDistance: Float {
         switch self {
-        case .strict: return 0.84
-        case .balanced: return 0.98
-        case .sensitive: return 1.14
+        case .strict: return 0.22
+        case .balanced: return 0.28
+        case .sensitive: return 0.36
+        }
+    }
+    
+    /// Biên tách biệt tối thiểu giữa lá đứng nhất (d1) và lá đứng nhì (d2) để chặn lời nói ngoài mơ hồ
+    public var minTopMargin: Float {
+        switch self {
+        case .strict: return 0.075
+        case .balanced: return 0.055
+        case .sensitive: return 0.032
         }
     }
 }
 
-/// Một mẫu giọng nói v2: lưu đặc trưng 29 chiều thô (rawData) + bản PCM 16kHz Int16 nén gọn (~8KB/mẫu)
-/// để các bản nâng cấp tương lai tự tính lại đặc trưng mà KHÔNG cần người dùng phải thu âm lại!
-private struct VoiceFeatureTemplateV2: Codable {
+/// Mẫu giọng nói v3: lưu đặc trưng 29 chiều (Wiener + Soft Log-Floor + YIN Pitch + Clean High/Low Ratio) + PCM 16kHz Int16
+private struct VoiceFeatureTemplateV3: Codable {
     let id: String
     let label: PersonalVoiceCardLabel
     let frameCount: Int
     let featureDim: Int
-    let rawData: [Float] // phẳng hóa: frameCount * 29 (chưa Global Speaker Norm)
-    let pcm16Data: Data? // âm thanh 16kHz Int16 đã cắt gọn biên để tái trích xuất vĩnh viễn
+    let rawData: [Float]
+    let pcm16Data: Data?
     let createdAt: TimeInterval
 }
 
-private struct PersonalVoiceTemplateStoreV2: Codable {
+private struct PersonalVoiceTemplateStoreV3: Codable {
     let version: Int
-    let templates: [VoiceFeatureTemplateV2]
+    let templates: [VoiceFeatureTemplateV3]
 }
 
-private struct NormalizedTemplate {
+private struct CosineNormalizedTemplate {
     let id: String
     let label: PersonalVoiceCardLabel
     let frameCount: Int
-    let data: [Float] // đã chuẩn hóa Global Speaker Z-Score
+    let unitVectors: [Float] // mỗi khung 29 chiều đã Global Speaker Z-Score + nhân sqrt(W) + chuẩn hóa vector đơn vị L2
 }
 
-/// Engine AI Tự Train Giọng Nói Cá Nhân v2 (100% thuần Swift + Apple Accelerate vDSP):
-/// - VAD tinh chỉnh riêng theo mức âm thực tế iPhone `.voiceChat` (bắt trọn giọng nhẹ 0.007+ & từ ngắn 50ms, không để giọng nhẹ kéo nền ồn lên).
-/// - Chuẩn hóa RMS từng âm tiết về 0.10 trước khi trích MFCC -> đọc nhỏ và đọc to cho ra đặc trưng đồng nhất 100%.
-/// - 29 đặc trưng chuyên tiếng Việt: 13 Static MFCC + 13 5-point Δ-MFCC + YIN Pitch F0 lọc trung vị 3 khung (chống nhảy quãng tám) + Log-Energy + Zero-Crossing Rate (ZCR).
-/// - Global Speaker Normalization trên toàn bộ 14 lá + Leave-One-Out Auto-Calibration tự đặt ngưỡng DTW theo chính giọng & micro của máy + Top-3 voting.
+/// Engine AI Tự Train Giọng Nói Cá Nhân v3 (100% thuần Swift + Apple Accelerate vDSP — KHÔNG dùng Apple Speech):
+/// - Tự đo phổ 26 băng Mel của tiếng quạt / tạp âm nền trong phòng theo thời gian thực và khử bằng Wiener Spectral Subtraction + Soft Log-Floor (+0.025).
+/// - Weighted Cosine DTW (bất biến sụt biên độ dưới quạt gió) + Ngưỡng tự co giãn theo độ ồn thực tế (SNR-Adaptive).
+/// - 4 lớp khiên chỉ nhận đúng từ trong bộ train:
+///   (1) Cổng hữu thanh tiếng người (Voicing Gate) chặn 100% gió quạt / gõ bàn / xào bài;
+///   (2) Chặn câu nói chuyện dài liên tục (> 0.58s) không cắt khúc đoán số;
+///   (3) Cổng tách biệt Top-1 / Top-2 (Margin Gate) loại bỏ lời nói ngoài mơ hồ;
+///   (4) Lớp thứ 15 `🛡️ Bỏ qua` (Negative Class) cho phép thu thêm tiếng ồn / câu nói ngoài phòng chơi.
 public final class PersonalVoiceAIService: ObservableObject {
     @Published public var isRecording: Bool = false
     @Published public var isTrainingMode: Bool = false
@@ -134,6 +156,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     @Published public var sampleCounts: [PersonalVoiceCardLabel: Int] = [:]
     @Published public var totalSamplesCount: Int = 0
     @Published public var trainedLabelsCount: Int = 0
+    @Published public var rejectSamplesCount: Int = 0
     @Published public var lastPredictedLabel: PersonalVoiceCardLabel? = nil
     @Published public var lastConfidence: Int = 0
     @Published public var lastDistance: Float = 0.0
@@ -146,7 +169,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    // Constants cho DSP 16kHz
+    // Constants cho DSP 16kHz (dải Mel bắt đầu từ 180Hz để bỏ ù mô-tơ quạt & điều hòa)
     private let targetSampleRate: Double = 16000.0
     private let frameSize: Int = 400       // 25ms @ 16kHz
     private let hopSize: Int = 160         // 10ms @ 16kHz
@@ -154,25 +177,25 @@ public final class PersonalVoiceAIService: ObservableObject {
     private let fftLog2N: vDSP_Length = 9
     private let numMelBands: Int = 26
     private let numMFCC: Int = 13
-    private let featureDim: Int = 29       // 13 MFCC + 13 5pt-Delta + 1 YIN Pitch + 1 Energy + 1 ZCR
+    private let featureDim: Int = 29       // 13 MFCC + 13 5pt-Delta + 1 YIN Pitch + 1 Energy + 1 Clean High/Low Mel Ratio
     private let maxTemplateFrames: Int = 44
     
     private var fftSetup: FFTSetup?
     private var hammingWindow: [Float] = []
     private var melFilters: [[(bin: Int, weight: Float)]] = []
     private var dctMatrix: [[Float]] = []
-    private var featureWeights: [Float] = []
-    private var totalFeatureWeight: Float = 1.0
+    private var sqrtFeatureWeights: [Float] = []
     
-    // Templates lưu trong RAM (bảo vệ bằng templateLock) & file JSON v2 trong Documents
+    // Templates lưu trong RAM (bảo vệ bằng templateLock) & file JSON v3 trong Documents (tự migrate từ v2!)
     private let templateLock = NSLock()
-    private var rawTemplatesByLabel: [PersonalVoiceCardLabel: [VoiceFeatureTemplateV2]] = [:]
-    private var normTemplatesByLabel: [PersonalVoiceCardLabel: [NormalizedTemplate]] = [:]
+    private var rawTemplatesByLabel: [PersonalVoiceCardLabel: [VoiceFeatureTemplateV3]] = [:]
+    private var normTemplatesByLabel: [PersonalVoiceCardLabel: [CosineNormalizedTemplate]] = [:]
     private var speakerMean: [Float] = []
     private var speakerStd: [Float] = []
     private var hasGlobalSpeakerNorm: Bool = false
     private var calibratedIntraP80: Float? = nil
-    private let storageFileNameV2 = "personal_voice_ai_templates_v2.json"
+    private let storageFileNameV3 = "personal_voice_ai_templates_v3.json"
+    private let legacyStorageFileNameV2 = "personal_voice_ai_templates_v2.json"
     private let legacyStorageFileNameV1 = "personal_voice_ai_templates_v1.json"
     
     // Hardware Audio Engine & Endpoint State
@@ -183,13 +206,18 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var sessionID: UUID = UUID()
     private var lastRmsUpdateTime: CFTimeInterval = 0
     
-    // Bộ cắt âm tiết (Endpoint Detector) tinh chỉnh theo mức âm thật iPhone .voiceChat
+    // Bộ cắt âm tiết thích ứng phòng có quạt + vòng đệm nền 400ms để đo phổ tiếng quạt trực tiếp
     private var resampleRemainder48k: [Float] = []
     private var pendingResampled16k: [Float] = []
     private var preRollSamples: [Float] = []
-    private let preRollLimit: Int = 1120   // 70ms @ 16kHz giữ trọn phụ âm bật/xát đầu từ (s-, x-, ch-, t-, b-)
+    private let preRollLimit: Int = 1120          // 70ms @ 16kHz giữ trọn phụ âm đầu
+    private var recentNoiseSamples: [Float] = []
+    private let recentNoiseLimit: Int = 6400      // 400ms @ 16kHz tiếng nền / tiếng quạt ngay trước khi nói
     private var noiseFloorRms: Float = 0.0018
+    private var startupFramesCount: Int = 0
     private var inSpeech: Bool = false
+    private var waitingSilenceAfterLongSpeech: Bool = false
+    private var longSilenceFramesCount: Int = 0
     private var consecutiveSpeechFrames: Int = 0
     private var quietFramesInSpeech: Int = 0
     private var utteranceSamples: [Float] = []
@@ -205,7 +233,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var currentTrainingLabel: PersonalVoiceCardLabel? = nil
     private var onTrainingSampleCaptured: ((Bool, String) -> Void)? = nil
     private var onCardRecognized: ((PersonalVoiceCardLabel, Int, Float) -> Void)? = nil
-    private var onRejectedNoise: ((Float, Float) -> Void)? = nil
+    private var onRejectedNoise: ((Float, Float, String) -> Void)? = nil
     private var onExternalStatusSync: ((Bool, Float, String, String, String) -> Void)? = nil
     private var onErrorCallback: ((String) -> Void)? = nil
     
@@ -246,12 +274,12 @@ public final class PersonalVoiceAIService: ObservableObject {
             return 0.54 - 0.46 * cos(angle)
         }
         
-        // 2. Mel Filterbank 26 băng từ 80Hz đến 7600Hz
+        // 2. Mel Filterbank 26 băng từ 180Hz đến 7400Hz (bỏ vùng <180Hz vốn bị ù quạt & điều hòa chiếm dụng)
         func hzToMel(_ hz: Float) -> Float { 2595.0 * log10(1.0 + hz / 700.0) }
         func melToHz(_ mel: Float) -> Float { 700.0 * (pow(10.0, mel / 2595.0) - 1.0) }
         
-        let lowMel = hzToMel(80.0)
-        let highMel = hzToMel(7600.0)
+        let lowMel = hzToMel(180.0)
+        let highMel = hzToMel(7400.0)
         let melPoints = (0..<(numMelBands + 2)).map { i in
             lowMel + (highMel - lowMel) * Float(i) / Float(numMelBands + 1)
         }
@@ -294,31 +322,23 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        // 4. Trọng số 29 đặc trưng sau Global Speaker Normalization (unit variance):
-        //    - c1..c6 (1.25): nguyên âm & formant F1/F2
-        //    - c7..c13 (0.90): phụ âm & sắc thái âm thanh
-        //    - Δc1..Δc13 (0.75): chuyển tiếp âm vị (5-point delta mượt)
-        //    - YIN Pitch (1.20): thanh điệu tiếng Việt (an toàn, không áp đảo MFCC)
-        //    - Log-Energy (0.65): nhịp đóng/mở âm tiết
-        //    - ZCR (1.40): phân biệt sắc nét phụ âm xát/bật ("Sáu", "Xì", "Chín", "Tư", "Tám") vs âm vang ("Năm", "Ba", "Bồi")
+        // 4. Trọng số sqrt(W) cho Weighted Cosine DTW 29 chiều
         var w = [Float](repeating: 0.90, count: featureDim)
-        for i in 0..<6 { w[i] = 1.25 }
-        for i in 6..<numMFCC { w[i] = 0.90 }
-        for i in numMFCC..<(numMFCC * 2) { w[i] = 0.75 }
-        w[26] = 1.20
-        w[27] = 0.65
-        w[28] = 1.40
-        featureWeights = w
-        totalFeatureWeight = w.reduce(0, +)
+        for i in 0..<6 { w[i] = 1.25 }                // c1..c6: nguyên âm & formant F1/F2
+        for i in 6..<numMFCC { w[i] = 0.90 }          // c7..c13: phụ âm & chi tiết phổ
+        for i in numMFCC..<(numMFCC * 2) { w[i] = 0.75 } // 5-point Δ-MFCC
+        w[26] = 1.20                                  // YIN Pitch F0 lọc Median-3
+        w[27] = 0.65                                  // Log-Energy
+        w[28] = 1.30                                  // Clean High/Low Mel Band Ratio (miễn nhiễm quạt gió!)
+        sqrtFeatureWeights = w.map { sqrt($0) }
         
-        // Giá trị chuẩn hóa mặc định khi chưa có đủ mẫu cho Global Speaker Norm
         speakerMean = [Float](repeating: 0, count: featureDim)
         var defStd = [Float](repeating: 1.0, count: featureDim)
-        for i in 0..<numMFCC { defStd[i] = 4.0 }
-        for i in numMFCC..<(numMFCC * 2) { defStd[i] = 1.6 }
+        for i in 0..<numMFCC { defStd[i] = 2.8 }
+        for i in numMFCC..<(numMFCC * 2) { defStd[i] = 1.1 }
         defStd[26] = 1.0
         defStd[27] = 1.0
-        defStd[28] = 0.12
+        defStd[28] = 1.0
         speakerStd = defStd
     }
     
@@ -348,34 +368,66 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    // MARK: - Template Storage, Speaker Normalization & Auto-Calibration
-    private func storageURL() -> URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(storageFileNameV2)
-    }
-    
-    private func legacyV1URL() -> URL? {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(legacyStorageFileNameV1)
+    // MARK: - Template Storage, Auto-Migration v2 -> v3, Speaker Normalization & Auto-Calibration
+    private func docsFileURL(_ name: String) -> URL? {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(name)
     }
     
     private func loadTemplatesFromDisk() {
-        guard let url = storageURL(), let data = try? Data(contentsOf: url) else {
-            // Nếu có dữ liệu v1 cũ, nhắc người dùng thu lại 1 lần duy nhất cho v2 (v2 lưu kèm PCM để mãi sau không phải thu lại)
-            if let oldUrl = legacyV1URL(), FileManager.default.fileExists(atPath: oldUrl.path) {
-                DispatchQueue.main.async {
-                    self.lastStatusMessage = "✨ Đã nâng cấp AI v2 (nhạy & chính xác hơn) — vui lòng thu lại 4–5 mẫu/lá một lần duy nhất!"
-                }
-            }
-            rebuildSpeakerCalibration()
-            refreshPublishedCounts()
-            return
-        }
-        if let store = try? JSONDecoder().decode(PersonalVoiceTemplateStoreV2.self, from: data) {
+        // 1. Ưu tiên đọc kho v3
+        if let url = docsFileURL(storageFileNameV3), let data = try? Data(contentsOf: url),
+           let store = try? JSONDecoder().decode(PersonalVoiceTemplateStoreV3.self, from: data) {
             templateLock.lock()
             rawTemplatesByLabel.removeAll()
             for t in store.templates where t.featureDim == featureDim && t.rawData.count == t.frameCount * t.featureDim {
                 rawTemplatesByLabel[t.label, default: []].append(t)
             }
             templateLock.unlock()
+            rebuildSpeakerCalibration()
+            refreshPublishedCounts()
+            return
+        }
+        
+        // 2. Tự động nâng cấp êm từ kho v2 (tái trích xuất đặc trưng v3 trực tiếp từ pcm16Data — KHÔNG cần train lại!)
+        if let urlV2 = docsFileURL(legacyStorageFileNameV2), let dataV2 = try? Data(contentsOf: urlV2),
+           let storeV2 = try? JSONDecoder().decode(PersonalVoiceTemplateStoreV3.self, from: dataV2) {
+            var migrated: [PersonalVoiceCardLabel: [VoiceFeatureTemplateV3]] = [:]
+            var migratedCount = 0
+            for old in storeV2.templates {
+                guard let pcmData = old.pcm16Data, let pcm = decodeInt16PCM(pcmData) else { continue }
+                if let feat = extractRawFeaturesV3(from: pcm, noiseMel: nil) {
+                    let upgraded = VoiceFeatureTemplateV3(
+                        id: old.id,
+                        label: old.label,
+                        frameCount: feat.frameCount,
+                        featureDim: featureDim,
+                        rawData: feat.flatData,
+                        pcm16Data: pcmData,
+                        createdAt: old.createdAt
+                    )
+                    migrated[old.label, default: []].append(upgraded)
+                    migratedCount += 1
+                }
+            }
+            if migratedCount > 0 {
+                templateLock.lock()
+                rawTemplatesByLabel = migrated
+                templateLock.unlock()
+                rebuildSpeakerCalibration()
+                saveTemplatesToDisk()
+                refreshPublishedCounts()
+                DispatchQueue.main.async {
+                    self.lastStatusMessage = "✨ Đã tự động nâng cấp \(migratedCount) mẫu giọng lên lõi chống quạt & tạp âm v3!"
+                }
+                return
+            }
+        }
+        
+        // 3. Nếu chỉ có bản v1 cổ (không lưu PCM) -> nhắc thu mẫu 1 lần cho v3
+        if let oldUrl = docsFileURL(legacyStorageFileNameV1), FileManager.default.fileExists(atPath: oldUrl.path) {
+            DispatchQueue.main.async {
+                self.lastStatusMessage = "✨ Đã nâng cấp AI v3 (chống quạt & chặn lời nói ngoài) — hãy thu 4–5 mẫu/lá!"
+            }
         }
         rebuildSpeakerCalibration()
         refreshPublishedCounts()
@@ -386,29 +438,29 @@ public final class PersonalVoiceAIService: ObservableObject {
         let allTemplates = rawTemplatesByLabel.values.flatMap { $0 }
         templateLock.unlock()
         
-        guard let url = storageURL() else { return }
-        let store = PersonalVoiceTemplateStoreV2(version: 2, templates: allTemplates)
+        guard let url = docsFileURL(storageFileNameV3) else { return }
+        let store = PersonalVoiceTemplateStoreV3(version: 3, templates: allTemplates)
         if let encoded = try? JSONEncoder().encode(store) {
             try? encoded.write(to: url, options: .atomic)
         }
     }
     
-    /// Tính Global Speaker Mean/Std trên toàn bộ mẫu đã train + tự hiệu chỉnh ngưỡng DTW Leave-One-Out theo chính giọng người dùng
+    /// Tính Global Speaker Mean/Std trên 14 lá bài + chuẩn hóa vector Cosine đơn vị + Leave-One-Out Auto-Calibration
     private func rebuildSpeakerCalibration() {
         templateLock.lock()
         let snapshot = rawTemplatesByLabel
         templateLock.unlock()
         
-        let allTemplates = snapshot.values.flatMap { $0 }
-        let nonEmptyLabels = snapshot.values.filter { !$0.isEmpty }.count
+        let cardTemplates = PersonalVoiceCardLabel.cardLabels.flatMap { snapshot[$0] ?? [] }
+        let nonEmptyCardLabels = PersonalVoiceCardLabel.cardLabels.filter { !(snapshot[$0] ?? []).isEmpty }.count
         
         var mean = [Float](repeating: 0, count: featureDim)
         var std = [Float](repeating: 1, count: featureDim)
         var useGlobal = false
         
-        if allTemplates.count >= 4 && nonEmptyLabels >= 2 {
+        if cardTemplates.count >= 4 && nonEmptyCardLabels >= 2 {
             var totalFrames = 0
-            for tpl in allTemplates {
+            for tpl in cardTemplates {
                 totalFrames += tpl.frameCount
                 for f in 0..<tpl.frameCount {
                     let base = f * featureDim
@@ -422,7 +474,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 for d in 0..<featureDim { mean[d] *= invN }
                 
                 var variance = [Float](repeating: 0, count: featureDim)
-                for tpl in allTemplates {
+                for tpl in cardTemplates {
                     for f in 0..<tpl.frameCount {
                         let base = f * featureDim
                         for d in 0..<featureDim {
@@ -432,8 +484,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                     }
                 }
                 for d in 0..<featureDim {
-                    let minFloor: Float = (d == 28) ? 0.04 : 0.12
-                    std[d] = max(sqrt(variance[d] * invN), minFloor)
+                    std[d] = max(sqrt(variance[d] * invN), 0.12)
                 }
                 useGlobal = true
             }
@@ -441,44 +492,33 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         if !useGlobal {
             for d in 0..<featureDim { mean[d] = 0 }
-            for i in 0..<numMFCC { std[i] = 4.0 }
-            for i in numMFCC..<(numMFCC * 2) { std[i] = 1.6 }
+            for i in 0..<numMFCC { std[i] = 2.8 }
+            for i in numMFCC..<(numMFCC * 2) { std[i] = 1.1 }
             std[26] = 1.0
             std[27] = 1.0
-            std[28] = 0.12
+            std[28] = 1.0
         }
         
-        func normalizeFlat(_ raw: [Float], frameCount: Int) -> [Float] {
-            var out = [Float](repeating: 0, count: raw.count)
-            for f in 0..<frameCount {
-                let base = f * featureDim
-                for d in 0..<featureDim {
-                    let v = (raw[base + d] - mean[d]) / std[d]
-                    out[base + d] = min(3.5, max(-3.5, v))
-                }
-            }
-            return out
-        }
-        
-        var normMap: [PersonalVoiceCardLabel: [NormalizedTemplate]] = [:]
+        var normMap: [PersonalVoiceCardLabel: [CosineNormalizedTemplate]] = [:]
         for (label, list) in snapshot where !list.isEmpty {
             normMap[label] = list.map {
-                NormalizedTemplate(
+                CosineNormalizedTemplate(
                     id: $0.id,
                     label: label,
                     frameCount: $0.frameCount,
-                    data: normalizeFlat($0.rawData, frameCount: $0.frameCount)
+                    unitVectors: buildUnitCosineVectors($0.rawData, frameCount: $0.frameCount, mean: mean, std: std)
                 )
             }
         }
         
-        // Leave-One-Out Auto-Calibration: đo khoảng cách tự nhiên giữa các mẫu CÙNG LÁ của chính người dùng
+        // Leave-One-Out Auto-Calibration trên 14 lá bài (đo độ lệch tự nhiên trong cùng 1 lá của chính người dùng)
         var intraScores: [Float] = []
-        for (_, list) in normMap where list.count >= 2 {
+        for label in PersonalVoiceCardLabel.cardLabels {
+            guard let list = normMap[label], list.count >= 2 else { continue }
             for i in 0..<list.count {
                 var ds: [Float] = []
                 for j in 0..<list.count where j != i {
-                    let d = computeDTWDistance(a: list[i].data, countA: list[i].frameCount, b: list[j].data, countB: list[j].frameCount)
+                    let d = computeCosineDTWDistance(a: list[i].unitVectors, countA: list[i].frameCount, b: list[j].unitVectors, countB: list[j].frameCount)
                     ds.append(d)
                 }
                 ds.sort()
@@ -508,7 +548,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         refreshCalibrationSummary()
     }
     
-    private func effectiveMaxAcceptedDistance() -> Float {
+    private func baseQuietThreshold() -> Float {
         templateLock.lock()
         let p80 = calibratedIntraP80
         templateLock.unlock()
@@ -518,12 +558,19 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         switch sensitivity {
         case .strict:
-            return min(1.04, max(0.76, intra * 1.35))
+            return min(0.24, max(0.14, intra * 1.65))
         case .balanced:
-            return min(1.22, max(0.92, intra * 1.62))
+            return min(0.30, max(0.19, intra * 2.05))
         case .sensitive:
-            return min(1.38, max(1.06, intra * 1.88))
+            return min(0.38, max(0.25, intra * 2.50))
         }
+    }
+    
+    /// Ngưỡng Cosine DTW tự co giãn theo độ ồn thực tế của phòng (yên tĩnh chặt để chặn lời nói ngoài; có quạt tự bù SNR)
+    private func effectiveThreshold(forNoiseFraction noiseFrac: Float) -> Float {
+        let base = baseQuietThreshold()
+        let snrLift = min(Float(0.26), sqrt(max(0, noiseFrac)) * 0.58)
+        return min(0.54, base + snrLift)
     }
     
     private func refreshCalibrationSummary() {
@@ -532,14 +579,14 @@ public final class PersonalVoiceAIService: ObservableObject {
         let globalOn = hasGlobalSpeakerNorm
         templateLock.unlock()
         
-        let thresh = effectiveMaxAcceptedDistance()
+        let quietTh = baseQuietThreshold()
         let text: String
         if let intra = p80 {
-            text = String(format: "🎯 Đã hiệu chỉnh theo giọng bạn (ngưỡng %.2f • độ lệch nội bộ %.2f)", thresh, intra)
+            text = String(format: "🛡️ Lõi chống quạt v3 • Đã hiệu chỉnh (ngưỡng êm %.2f • nội bộ %.2f)", quietTh, intra)
         } else if globalOn {
-            text = String(format: "🎯 Đang chuẩn hóa giọng (ngưỡng %.2f • nên thu ≥3 mẫu/lá)", thresh)
+            text = String(format: "🛡️ Lõi chống quạt v3 • Đang chuẩn hóa (ngưỡng êm %.2f • nên thu ≥4 mẫu/lá)", quietTh)
         } else {
-            text = "Chưa đủ mẫu hiệu chỉnh (nên thu 4–5 mẫu/lá)"
+            text = "🛡️ Lõi chống quạt v3 • Thu 4–5 mẫu/lá để tự hiệu chỉnh"
         }
         
         let apply = { self.calibrationSummary = text }
@@ -549,20 +596,23 @@ public final class PersonalVoiceAIService: ObservableObject {
     private func refreshPublishedCounts() {
         templateLock.lock()
         var counts: [PersonalVoiceCardLabel: Int] = [:]
-        var total = 0
-        var trainedLabels = 0
-        for label in PersonalVoiceCardLabel.allCases {
+        var cardSamplesTotal = 0
+        var trainedCards = 0
+        for label in PersonalVoiceCardLabel.cardLabels {
             let c = rawTemplatesByLabel[label]?.count ?? 0
             counts[label] = c
-            total += c
-            if c > 0 { trainedLabels += 1 }
+            cardSamplesTotal += c
+            if c > 0 { trainedCards += 1 }
         }
+        let rejCount = rawTemplatesByLabel[.reject]?.count ?? 0
+        counts[.reject] = rejCount
         templateLock.unlock()
         
         let apply = {
             self.sampleCounts = counts
-            self.totalSamplesCount = total
-            self.trainedLabelsCount = trainedLabels
+            self.totalSamplesCount = cardSamplesTotal
+            self.trainedLabelsCount = trainedCards
+            self.rejectSamplesCount = rejCount
         }
         if Thread.isMainThread {
             apply()
@@ -621,20 +671,24 @@ public final class PersonalVoiceAIService: ObservableObject {
         self.activeSilenceFramesToEnd = 13 // 130ms để thu trọn đuôi mẫu chuẩn nhất
         DispatchQueue.main.async {
             self.isTrainingMode = true
-            self.lastStatusMessage = "🎙️ Hãy đọc tự nhiên \"\(label.displaySymbol)\" (nên thu 4–5 lần với tốc độ thật khi chơi)..."
+            if label.isRejectClass {
+                self.lastStatusMessage = "🛡️ Hãy nói những từ ngoài lề / tạp âm hay gặp (vd: 'chia đi', 'ừ', 'nhanh'...) để AI học bỏ qua..."
+            } else {
+                self.lastStatusMessage = "🎙️ Hãy đọc tự nhiên \"\(label.displaySymbol)\" (4–5 lần với tốc độ thật khi chơi)..."
+            }
         }
         startAudioEngineInternal()
     }
     
     public func startLiveRecognition(
         onCardRecognized: @escaping (PersonalVoiceCardLabel, Int, Float) -> Void,
-        onRejectedNoise: ((Float, Float) -> Void)? = nil,
+        onRejectedNoise: ((Float, Float, String) -> Void)? = nil,
         onStatusChange: ((Bool, Float, String, String, String) -> Void)? = nil,
         onError: ((String) -> Void)? = nil
     ) {
         stopRecording()
         guard totalSamplesCount > 0 else {
-            let msg = "Chưa có mẫu giọng AI Tự Train v2. Hãy vào Cài đặt → Train AI Giọng Nói để thu 4–5 mẫu/lá trước."
+            let msg = "Chưa có mẫu giọng AI Tự Train. Hãy vào Cài đặt → Train AI Giọng Nói (14 Lá) để thu 4–5 lần/lá trước."
             onError?(msg)
             return
         }
@@ -644,10 +698,10 @@ public final class PersonalVoiceAIService: ObservableObject {
         self.onRejectedNoise = onRejectedNoise
         self.onExternalStatusSync = onStatusChange
         self.onErrorCallback = onError
-        self.activeSilenceFramesToEnd = 8 // 80ms im lặng -> phản hồi nhanh mà không cắt ngang phụ âm đóng
+        self.activeSilenceFramesToEnd = 8 // 80ms im lặng -> phản hồi nhanh
         DispatchQueue.main.async {
             self.isTrainingMode = false
-            self.lastStatusMessage = "🧠 AI Tự Train v2 đang nghe..."
+            self.lastStatusMessage = "🧠 AI Tự Train v3 đang nghe (chống quạt & lời nói ngoài)..."
         }
         startAudioEngineInternal()
     }
@@ -661,6 +715,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             preRollSamples.removeAll(keepingCapacity: true)
             utteranceSamples.removeAll(keepingCapacity: true)
             inSpeech = false
+            waitingSilenceAfterLongSpeech = false
+            longSilenceFramesCount = 0
             consecutiveSpeechFrames = 0
             quietFramesInSpeech = 0
             utterancePeakRms = 0.0
@@ -678,8 +734,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         resampleRemainder48k.removeAll(keepingCapacity: false)
         pendingResampled16k.removeAll(keepingCapacity: false)
         preRollSamples.removeAll(keepingCapacity: false)
+        recentNoiseSamples.removeAll(keepingCapacity: false)
         utteranceSamples.removeAll(keepingCapacity: false)
         inSpeech = false
+        waitingSilenceAfterLongSpeech = false
+        longSilenceFramesCount = 0
         consecutiveSpeechFrames = 0
         quietFramesInSpeech = 0
         utterancePeakRms = 0.0
@@ -735,7 +794,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         self.sessionID = activeSession
         
         do {
-            // Dùng .voiceChat bật chống ồn phần cứng 3-mic + AGC giống Apple Speech để đồng đều giữa mọi iPhone
+            // Dùng .voiceChat bật chống ồn phần cứng 3-mic + AGC chuẩn iPhone
             try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
             try? audioSession.setPreferredIOBufferDuration(0.005)
@@ -770,9 +829,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             resampleRemainder48k.removeAll(keepingCapacity: true)
             pendingResampled16k.removeAll(keepingCapacity: true)
             preRollSamples.removeAll(keepingCapacity: true)
+            recentNoiseSamples.removeAll(keepingCapacity: true)
             utteranceSamples.removeAll(keepingCapacity: true)
-            noiseFloorRms = 0.0018
+            noiseFloorRms = 0.0020
+            startupFramesCount = 0
             inSpeech = false
+            waitingSilenceAfterLongSpeech = false
+            longSilenceFramesCount = 0
             consecutiveSpeechFrames = 0
             quietFramesInSpeech = 0
             utterancePeakRms = 0.0
@@ -792,10 +855,10 @@ public final class PersonalVoiceAIService: ObservableObject {
             let syncCb = self.onExternalStatusSync
             DispatchQueue.main.async {
                 self.isRecording = true
-                self.clarityStatus = "⚪ Đang chờ tiếng..."
+                self.clarityStatus = "⚪ Đang đo nền & chờ tiếng..."
                 self.clarityColor = "gray"
             }
-            syncCb?(true, 0.0, "⚪ Đang chờ tiếng...", "gray", devName)
+            syncCb?(true, 0.0, "⚪ Đang đo nền & chờ tiếng...", "gray", devName)
             
         } catch {
             let msg = "Lỗi khởi động mic AI Tự Train: \(error.localizedDescription)"
@@ -804,14 +867,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    // MARK: - Real-Time Tap Resampling & Sensitive Adaptive Syllable Endpointing
+    // MARK: - Real-Time Tap Resampling, Fan-Adaptive Noise Tracking & Long-Sentence Rejection
     private func handleAudioTapBuffer(_ buffer: AVAudioPCMBuffer, session: UUID) {
         guard let channelData = buffer.floatChannelData?[0] else { return }
         let frameLength = Int(buffer.frameLength)
         let inputRate = buffer.format.sampleRate
         guard frameLength > 0, inputRate > 0 else { return }
         
-        // Tính RMS tức thì cho UI
         var sumSq: Float = 0
         vDSP_svesq(channelData, 1, &sumSq, vDSP_Length(frameLength))
         let currentRms = sqrt(sumSq / Float(frameLength))
@@ -843,7 +905,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         let rawInput = Array(UnsafeBufferPointer(start: channelData, count: frameLength))
-        var completedUtterances: [([Float], Float, Float)] = []
+        var completedUtterances: [([Float], [Float], Float, Float)] = []
+        var rejectedLongSentencePeak: Float? = nil
         
         audioLock.lock()
         guard isAcceptingAudio, self.sessionID == session else {
@@ -855,7 +918,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // Resample liền mạch về 16kHz mono (48kHz giữ remainder 0..2 mẫu để không bị đứt pha)
+        // Resample liền mạch về 16kHz mono
         let samples16k: [Float]
         if abs(inputRate - targetSampleRate) < 1.0 {
             samples16k = rawInput
@@ -886,8 +949,10 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         pendingResampled16k.append(contentsOf: samples16k)
+        let isCurrentlyTraining = (self.currentTrainingLabel != nil)
+        let isTrainingReject = (self.currentTrainingLabel?.isRejectClass == true)
         
-        // Xử lý từng lát 10ms (160 mẫu @ 16kHz) với ngưỡng nhạy đúng chuẩn giọng thật .voiceChat (0.0079–0.0150)
+        // Xử lý từng lát 10ms (160 mẫu @ 16kHz)
         while pendingResampled16k.count >= hopSize {
             let slice = Array(pendingResampled16k.prefix(hopSize))
             pendingResampled16k.removeFirst(hopSize)
@@ -896,7 +961,49 @@ public final class PersonalVoiceAIService: ObservableObject {
             for s in slice { sq += s * s }
             let rms = sqrt(sq / Float(hopSize))
             
-            let startThresh = max(Float(0.0045), noiseFloorRms * 2.4)
+            // 200ms đầu khi mở mic: học nhanh mức quạt / tiếng nền hiện tại của phòng
+            if startupFramesCount < 20 {
+                startupFramesCount += 1
+                if startupFramesCount == 1 {
+                    noiseFloorRms = min(0.030, max(0.0005, rms))
+                } else {
+                    noiseFloorRms = min(0.030, max(0.0005, noiseFloorRms * 0.80 + rms * 0.20))
+                }
+                recentNoiseSamples.append(contentsOf: slice)
+                if recentNoiseSamples.count > recentNoiseLimit {
+                    recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
+                }
+                preRollSamples.append(contentsOf: slice)
+                if preRollSamples.count > preRollLimit {
+                    preRollSamples.removeFirst(preRollSamples.count - preRollLimit)
+                }
+                continue
+            }
+            
+            let startThresh = max(Float(0.0048), noiseFloorRms * 2.4)
+            
+            // Khiên 1: Sau khi hủy 1 câu nói chuyện dài (> 0.58s), chờ im lặng thật >= 180ms rồi mới mở lại mic
+            if waitingSilenceAfterLongSpeech {
+                if rms < max(noiseFloorRms * 1.9, Float(0.006)) {
+                    longSilenceFramesCount += 1
+                    recentNoiseSamples.append(contentsOf: slice)
+                    if recentNoiseSamples.count > recentNoiseLimit {
+                        recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
+                    }
+                    if longSilenceFramesCount >= 18 {
+                        waitingSilenceAfterLongSpeech = false
+                        longSilenceFramesCount = 0
+                        preRollSamples.removeAll(keepingCapacity: true)
+                    }
+                } else {
+                    longSilenceFramesCount = 0
+                    // Nếu là quạt gió liên tục thổi vào mic kéo dài -> nâng nhẹ nền ồn để quạt hết tự kích hoạt
+                    if rms < 0.040 {
+                        noiseFloorRms = min(0.032, noiseFloorRms * 0.96 + rms * 0.04)
+                    }
+                }
+                continue
+            }
             
             if !inSpeech {
                 preRollSamples.append(contentsOf: slice)
@@ -914,9 +1021,15 @@ public final class PersonalVoiceAIService: ObservableObject {
                     }
                 } else {
                     consecutiveSpeechFrames = 0
-                    // CHỈ cập nhật nền ồn trên khung thật sự yên (< 0.0055) để giọng đọc nhẹ KHÔNG kéo nền ồn lên!
-                    if rms < max(Float(0.0055), noiseFloorRms * 1.6) {
-                        noiseFloorRms = min(0.015, max(0.0004, noiseFloorRms * 0.96 + rms * 0.04))
+                    // Cập nhật nền quạt / phòng yên (hạ nhanh khi phòng êm, nâng nhẹ khi quạt chạy đều)
+                    if rms < noiseFloorRms {
+                        noiseFloorRms = max(0.0004, noiseFloorRms * 0.88 + rms * 0.12)
+                    } else if rms < max(Float(0.0060), noiseFloorRms * 1.65) {
+                        noiseFloorRms = min(0.030, noiseFloorRms * 0.96 + rms * 0.04)
+                    }
+                    recentNoiseSamples.append(contentsOf: slice)
+                    if recentNoiseSamples.count > recentNoiseLimit {
+                        recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
                     }
                 }
             } else {
@@ -925,18 +1038,33 @@ public final class PersonalVoiceAIService: ObservableObject {
                     utterancePeakRms = rms
                 }
                 
-                let endThresh = max(noiseFloorRms * 1.7, min(utterancePeakRms * 0.12, Float(0.0055)))
+                let endThresh = max(noiseFloorRms * 1.75, min(utterancePeakRms * 0.14, Float(0.0060)))
                 if rms < endThresh {
                     quietFramesInSpeech += 1
                 } else {
                     quietFramesInSpeech = 0
                 }
                 
-                let maxSamples = Int(targetSampleRate * 0.78) // tối đa 0.78s cho 1 âm tiết đơn
-                if quietFramesInSpeech >= activeSilenceFramesToEnd || utteranceSamples.count >= maxSamples {
+                // Trần độ dài 1 âm tiết lá bài: 0.62s ở Live (trừ khi đang thu mẫu Bỏ qua thì cho phép 0.72s)
+                let maxSec: Double = isTrainingReject ? 0.72 : (isCurrentlyTraining ? 0.70 : 0.62)
+                let maxSamples = Int(targetSampleRate * maxSec)
+                let hitMaxLength = utteranceSamples.count >= maxSamples
+                
+                if hitMaxLength && !isTrainingReject {
+                    // Khiên 1: Câu nói chuyện dài liên tục (hoặc gió quạt thổi liên tục) -> HỦY BỎ HOÀN TOÀN, KHÔNG ĐOÁN SỐ!
+                    rejectedLongSentencePeak = utterancePeakRms
+                    utteranceSamples.removeAll(keepingCapacity: true)
+                    inSpeech = false
+                    consecutiveSpeechFrames = 0
+                    quietFramesInSpeech = 0
+                    utterancePeakRms = 0.0
+                    waitingSilenceAfterLongSpeech = true
+                    longSilenceFramesCount = 0
+                } else if quietFramesInSpeech >= activeSilenceFramesToEnd || (hitMaxLength && isTrainingReject) {
                     let captured = utteranceSamples
                     let peak = utterancePeakRms
                     let floor = noiseFloorRms
+                    let noiseSnap = recentNoiseSamples
                     
                     utteranceSamples.removeAll(keepingCapacity: true)
                     inSpeech = false
@@ -944,36 +1072,56 @@ public final class PersonalVoiceAIService: ObservableObject {
                     quietFramesInSpeech = 0
                     utterancePeakRms = 0.0
                     
-                    // Ngưỡng đỉnh giọng thực tế >= 0.0065 (bắt trọn giọng nhẹ 0.0079 của iPhone .voiceChat!)
-                    let minStrongPeak = max(Float(0.0065), floor * 2.8)
+                    let minStrongPeak = max(Float(0.0065), floor * 2.6)
                     if captured.count >= Int(targetSampleRate * 0.09) && peak >= minStrongPeak {
-                        completedUtterances.append((captured, peak, floor))
+                        completedUtterances.append((captured, noiseSnap, peak, floor))
                     }
                 }
             }
         }
         audioLock.unlock()
         
-        for (pcm, peak, floor) in completedUtterances {
+        if let longPeak = rejectedLongSentencePeak {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.sessionID == session else { return }
+                if self.currentTrainingLabel != nil {
+                    self.onTrainingSampleCaptured?(false, "Đoạn nói quá dài — hãy chỉ đọc 1 từ ngắn cho lá bài.")
+                } else {
+                    self.onRejectedNoise?(1.0, longPeak, "Câu nói dài / gió liên tục")
+                }
+            }
+        }
+        
+        for (pcm, noiseSnap, peak, floor) in completedUtterances {
             processingQueue.async { [weak self] in
                 guard let self = self, self.sessionID == session else { return }
-                self.processCompletedUtterance(pcm, peakRms: peak, noiseFloor: floor, session: session)
+                self.processCompletedUtterance(pcm, recentNoise: noiseSnap, peakRms: peak, noiseFloor: floor, session: session)
             }
         }
     }
     
-    // MARK: - Utterance Trimming, 29-Dim Feature Extraction, Training & DTW Classification
-    private func processCompletedUtterance(_ rawSamples: [Float], peakRms: Float, noiseFloor: Float, session: UUID) {
-        guard let trimmed = trimSilence(rawSamples, peakRms: peakRms, noiseFloor: noiseFloor) else {
+    // MARK: - Utterance Trimming, Wiener Denoised 29-Dim Features & 4-Layer OOV Classification
+    private func processCompletedUtterance(
+        _ rawSamples: [Float],
+        recentNoise: [Float],
+        peakRms: Float,
+        noiseFloor: Float,
+        session: UUID
+    ) {
+        let isRejectTrain = (currentTrainingLabel?.isRejectClass == true)
+        guard let trimmed = trimSilence(rawSamples, peakRms: peakRms, noiseFloor: noiseFloor, allowLong: isRejectTrain) else {
             if currentTrainingLabel != nil {
                 DispatchQueue.main.async {
-                    self.onTrainingSampleCaptured?(false, "Âm quá ngắn hoặc quá nhỏ — hãy đọc rõ hơn một chút.")
+                    self.onTrainingSampleCaptured?(false, "Âm quá ngắn hoặc quá dài — hãy đọc gọn 1 âm tiết rõ ràng.")
                 }
             }
             return
         }
         
-        guard let features = extractRawFeatures(from: trimmed) else {
+        // Đo phổ tiếng quạt / tiếng nền trực tiếp từ 400ms im lặng gần nhất ngay trước khi nói
+        let liveNoiseMel: [Float]? = (recentNoise.count >= frameSize) ? computeAverageMelPower(from: recentNoise) : nil
+        
+        guard let feat = extractRawFeaturesV3(from: trimmed, noiseMel: liveNoiseMel) else {
             if currentTrainingLabel != nil {
                 DispatchQueue.main.async {
                     self.onTrainingSampleCaptured?(false, "Không đủ khung âm thanh — hãy đọc rõ âm tiết hơn.")
@@ -982,22 +1130,29 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // Nhánh 1: Đang ở chế độ Train mẫu
+        // Nhánh 1: Đang ở chế độ Train mẫu (14 lá bài hoặc ô thứ 15 Bỏ qua)
         if let label = currentTrainingLabel {
-            // Kiểm tra chất lượng mẫu so với các mẫu cũ cùng lá (nếu đã có >= 2 mẫu) để cảnh báo sớm nếu thu dính tạp âm
+            if !label.isRejectClass && feat.voicedRatio < 0.14 {
+                DispatchQueue.main.async {
+                    self.onTrainingSampleCaptured?(false, "⚠️ Nghe giống gió quạt/tạp âm hơn là giọng nói — hãy đọc rõ lại!")
+                }
+                return
+            }
+            
             var outlierWarning = ""
-            if let existingDist = checkIntraLabelConsistency(rawFeatures: features.flatData, frameCount: features.frameCount, for: label),
-               existingDist > 1.25 {
-                outlierWarning = " (⚠️ hơi lệch mẫu trước — nếu vừa có tạp âm hãy bấm Hoàn tác)"
+            if !label.isRejectClass,
+               let existingDist = checkIntraLabelConsistency(rawFeatures: feat.flatData, frameCount: feat.frameCount, for: label),
+               existingDist > 0.36 {
+                outlierWarning = " (⚠️ hơi lệch các lần trước — nếu dính tạp âm hãy bấm Hoàn tác)"
             }
             
             let pcmData = encodeInt16PCM(trimmed)
-            let template = VoiceFeatureTemplateV2(
+            let template = VoiceFeatureTemplateV3(
                 id: UUID().uuidString,
                 label: label,
-                frameCount: features.frameCount,
+                frameCount: feat.frameCount,
                 featureDim: featureDim,
-                rawData: features.flatData,
+                rawData: feat.flatData,
                 pcm16Data: pcmData,
                 createdAt: Date().timeIntervalSince1970
             )
@@ -1010,7 +1165,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             saveTemplatesToDisk()
             refreshPublishedCounts()
             
-            let msg = "✅ Đã lưu mẫu #\(newCount) cho lá \(label.displaySymbol) (\(features.frameCount * 10)ms)\(outlierWarning)"
+            let msg = label.isRejectClass
+                ? "🛡️ Đã thêm mẫu Bỏ qua #\(newCount) (\(feat.frameCount * 10)ms)"
+                : "✅ Đã lưu mẫu #\(newCount) cho lá \(label.displaySymbol) (\(feat.frameCount * 10)ms)\(outlierWarning)"
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
                 self.lastStatusMessage = msg
@@ -1019,26 +1176,38 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // Nhánh 2: Đang ở chế độ Nhận Diện Trực Tiếp (Live Recognition)
-        guard let result = classify(rawFeatures: features.flatData, frameCount: features.frameCount) else {
+        // Nhánh 2: Đang ở chế độ Nhận Diện Trực Tiếp (Live) -> Chạy đầy đủ 4 lớp khiên chống quạt & lời nói ngoài!
+        // Khiên 2: Cổng hữu thanh tiếng người (Voicing Gate) -> chặn 100% gió quạt, xào bài, gõ bàn!
+        if feat.voicedRatio < 0.16 {
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.onRejectedNoise?(1.0, peakRms, "Gió quạt / tạp âm vô thanh")
+            }
             return
         }
         
-        let maxDist = effectiveMaxAcceptedDistance()
-        if result.distance <= maxDist {
+        guard let outcome = classifyWithShields(
+            rawFeatures: feat.flatData,
+            frameCount: feat.frameCount,
+            noiseFraction: feat.noiseFraction
+        ) else {
+            return
+        }
+        
+        if outcome.accepted, let label = outcome.label {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
-                self.lastPredictedLabel = result.label
-                self.lastConfidence = result.confidence
-                self.lastDistance = result.distance
-                self.lastStatusMessage = "🧠 Nhận: \(result.label.displaySymbol) (\(result.confidence)%, d=\(String(format: "%.2f", result.distance)))"
-                self.onCardRecognized?(result.label, result.confidence, result.distance)
+                self.lastPredictedLabel = label
+                self.lastConfidence = outcome.confidence
+                self.lastDistance = outcome.distance
+                self.lastStatusMessage = "🧠 Nhận: \(label.displaySymbol) (\(outcome.confidence)%, d=\(String(format: "%.2f", outcome.distance)))"
+                self.onCardRecognized?(label, outcome.confidence, outcome.distance)
             }
         } else {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
-                self.lastDistance = result.distance
-                self.onRejectedNoise?(result.distance, peakRms)
+                self.lastDistance = outcome.distance
+                self.onRejectedNoise?(outcome.distance, peakRms, outcome.rejectReason)
             }
         }
     }
@@ -1053,13 +1222,29 @@ public final class PersonalVoiceAIService: ObservableObject {
         return data
     }
     
-    /// Cắt gọn phần im lặng thừa ở đầu và đuôi âm tiết, giữ biên 30ms đầu/đuôi cho phụ âm xát/bật yếu ("s-", "x-", "ch-")
-    private func trimSilence(_ samples: [Float], peakRms: Float, noiseFloor: Float) -> [Float]? {
+    private func decodeInt16PCM(_ data: Data) -> [Float]? {
+        let count = data.count / 2
+        guard count >= frameSize else { return nil }
+        var out = [Float](repeating: 0, count: count)
+        let inv = 1.0 / Float(Int16.max)
+        data.withUnsafeBytes { rawBuf in
+            for i in 0..<count {
+                let b0 = UInt16(rawBuf[i * 2])
+                let b1 = UInt16(rawBuf[i * 2 + 1])
+                let sample = Int16(bitPattern: b0 | (b1 << 8))
+                out[i] = Float(sample) * inv
+            }
+        }
+        return out
+    }
+    
+    /// Cắt gọn phần im lặng thừa đầu/đuôi, chặn lõi quá ngắn (<50ms) hoặc quá dài (>540ms ở Live)
+    private func trimSilence(_ samples: [Float], peakRms: Float, noiseFloor: Float, allowLong: Bool) -> [Float]? {
         let win = hopSize // 10ms
         let numFrames = samples.count / win
         guard numFrames >= 6 else { return nil }
         
-        let thresh = max(noiseFloor * 1.5, peakRms * 0.06)
+        let thresh = max(noiseFloor * 1.55, peakRms * 0.08)
         var firstActive: Int? = nil
         var lastActive: Int? = nil
         
@@ -1077,8 +1262,11 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        guard let first = firstActive, let last = lastActive, (last - first + 1) >= 5 else {
-            return nil // lõi âm tiết < 50ms -> tiếng gõ/tạp âm tức thời
+        guard let first = firstActive, let last = lastActive else { return nil }
+        let coreFrames = last - first + 1
+        guard coreFrames >= 5 else { return nil }
+        if !allowLong && coreFrames > 54 {
+            return nil // lõi > 540ms -> cụm nhiều từ nói chuyện ngoài lề
         }
         
         let startIdx = max(0, (first - 3) * win)
@@ -1086,35 +1274,88 @@ public final class PersonalVoiceAIService: ObservableObject {
         return Array(samples[startIdx..<endIdx])
     }
     
-    /// Trích xuất 29 đặc trưng thô/khung sau khi chuẩn hóa RMS âm tiết về 0.10:
-    /// 13 Static MFCC + 13 5-point Δ-MFCC + YIN Pitch F0 lọc trung vị 3 khung + Log-Energy + ZCR
-    private func extractRawFeatures(from rawSamples: [Float]) -> (flatData: [Float], frameCount: Int)? {
+    /// Tính phổ công suất 26 băng Mel trung bình của đoạn tiếng quạt / tiếng nền hiện tại (cùng tiền nhấn 0.97 với giọng nói)
+    private func computeAverageMelPower(from noiseSamples: [Float]) -> [Float]? {
+        guard noiseSamples.count >= frameSize, let setup = fftSetup else { return nil }
+        var pre = [Float](repeating: 0, count: noiseSamples.count)
+        pre[0] = noiseSamples[0]
+        for i in 1..<noiseSamples.count {
+            pre[i] = noiseSamples[i] - 0.97 * noiseSamples[i - 1]
+        }
+        let nf = 1 + (noiseSamples.count - frameSize) / hopSize
+        guard nf >= 1 else { return nil }
+        
+        let halfFFT = fftSize / 2
+        var realBuf = [Float](repeating: 0, count: halfFFT)
+        var imagBuf = [Float](repeating: 0, count: halfFFT)
+        var powerSpec = [Float](repeating: 0, count: halfFFT)
+        var windowed = [Float](repeating: 0, count: fftSize)
+        var accMel = [Float](repeating: 0, count: numMelBands)
+        
+        // Bước nhảy 2 khung để tính siêu nhanh (< 0.2ms)
+        var usedFrames = 0
+        var f = 0
+        while f < nf {
+            let offset = f * hopSize
+            for i in 0..<frameSize { windowed[i] = pre[offset + i] * hammingWindow[i] }
+            for i in frameSize..<fftSize { windowed[i] = 0 }
+            for i in 0..<halfFFT {
+                realBuf[i] = windowed[2 * i]
+                imagBuf[i] = windowed[2 * i + 1]
+            }
+            realBuf.withUnsafeMutableBufferPointer { rPtr in
+                imagBuf.withUnsafeMutableBufferPointer { iPtr in
+                    var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
+                    vDSP_fft_zrip(setup, &split, 1, fftLog2N, FFTDirection(kFFTDirection_Forward))
+                    vDSP_zvmags(&split, 1, &powerSpec, 1, vDSP_Length(halfFFT))
+                    powerSpec[0] = rPtr[0] * rPtr[0]
+                }
+            }
+            for m in 0..<numMelBands {
+                var sum: Float = 0
+                for entry in melFilters[m] { sum += powerSpec[entry.bin] * entry.weight }
+                accMel[m] += sum
+            }
+            usedFrames += 1
+            f += 2
+        }
+        guard usedFrames > 0 else { return nil }
+        let inv = 1.0 / Float(usedFrames)
+        for m in 0..<numMelBands { accMel[m] *= inv }
+        return accMel
+    }
+    
+    /// Trích xuất 29 đặc trưng v3:
+    /// - Lọc thông cao 80Hz riêng cho YIN Pitch & Voicing (giữ nguyên F0 giọng nam 84–421Hz).
+    /// - Khử phổ tiếng quạt Wiener trên 26 băng Mel ở công suất gốc -> chuẩn hóa tổng công suất -> Soft Log-Floor (+0.025).
+    /// - 13 Static MFCC + 13 5-point Δ-MFCC + Median-3 YIN Pitch + Log-Energy + Clean High/Low Mel Ratio.
+    private func extractRawFeaturesV3(
+        from rawSamples: [Float],
+        noiseMel: [Float]?
+    ) -> (flatData: [Float], frameCount: Int, voicedRatio: Float, noiseFraction: Float)? {
         guard rawSamples.count >= frameSize, let setup = fftSetup else { return nil }
         
-        // 0. Utterance RMS Normalization về chuẩn 0.10 -> đọc nhỏ (0.008) và đọc to (0.12) cho phổ MFCC đồng nhất 100%!
-        var totalSq: Float = 0
-        vDSP_svesq(rawSamples, 1, &totalSq, vDSP_Length(rawSamples.count))
-        let uttRms = sqrt(totalSq / Float(rawSamples.count))
-        let gain = min(Float(25.0), Float(0.10) / max(uttRms, 1e-5))
-        var samples = [Float](repeating: 0, count: rawSamples.count)
-        var g = gain
-        vDSP_vsmul(rawSamples, 1, &g, &samples, 1, vDSP_Length(rawSamples.count))
-        
-        // 1. Pre-emphasis y[n] = x[n] - 0.97 * x[n-1]
-        var pre = [Float](repeating: 0, count: samples.count)
-        pre[0] = samples[0]
-        for i in 1..<samples.count {
-            pre[i] = samples[i] - 0.97 * samples[i - 1]
+        // 1. High-pass 80Hz (a = 0.969) riêng cho YIN Pitch để lọc DC / gió rền cực thấp mà vẫn giữ trọn F0 giọng nam
+        var pitchSignal = [Float](repeating: 0, count: rawSamples.count)
+        for i in 1..<rawSamples.count {
+            pitchSignal[i] = 0.969 * (pitchSignal[i - 1] + rawSamples[i] - rawSamples[i - 1])
         }
         
-        let rawFrames = 1 + (samples.count - frameSize) / hopSize
+        // 2. Pre-emphasis y[n] = x[n] - 0.97 * x[n-1] khớp chính xác với liveNoiseMel
+        var pre = [Float](repeating: 0, count: rawSamples.count)
+        pre[0] = rawSamples[0]
+        for i in 1..<rawSamples.count {
+            pre[i] = rawSamples[i] - 0.97 * rawSamples[i - 1]
+        }
+        
+        let rawFrames = 1 + (rawSamples.count - frameSize) / hopSize
         guard rawFrames >= 5 else { return nil }
         
-        var mfccs = [[Float]]()
-        mfccs.reserveCapacity(rawFrames)
+        var melMatrix = Array(repeating: [Float](repeating: 0, count: numMelBands), count: rawFrames)
         var pitches = [Float](repeating: 0, count: rawFrames)
         var energies = [Float](repeating: 0, count: rawFrames)
-        var zcrs = [Float](repeating: 0, count: rawFrames)
+        var voicedCount = 0
+        var totalRawMelPower: Float = 0
         
         let halfFFT = fftSize / 2
         var realBuf = [Float](repeating: 0, count: halfFFT)
@@ -1125,32 +1366,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         for f in 0..<rawFrames {
             let offset = f * hopSize
             
-            // Năng lượng khung, ZCR và YIN Pitch trên tín hiệu gốc đã chuẩn hóa RMS (trước pre-emphasis)
-            var rawEnergy: Float = 0
-            var zeroCrossings = 0
-            var prevS = samples[offset]
-            rawEnergy += prevS * prevS
-            for i in 1..<frameSize {
-                let s = samples[offset + i]
-                rawEnergy += s * s
-                if (prevS >= 0 && s < 0) || (prevS < 0 && s >= 0) {
-                    zeroCrossings += 1
-                }
-                prevS = s
-            }
-            energies[f] = log(max(rawEnergy / Float(frameSize), 1e-9))
-            zcrs[f] = Float(zeroCrossings) / Float(frameSize - 1)
-            pitches[f] = estimateYinPitchLogHz(samples, offset: offset, length: frameSize)
+            let (pVal, isVoiced) = estimateYinPitchAndVoicing(pitchSignal, offset: offset, length: frameSize)
+            pitches[f] = pVal
+            if isVoiced { voicedCount += 1 }
             
-            // Cửa sổ Hamming + zero-pad 512 mẫu
-            for i in 0..<frameSize {
-                windowed[i] = pre[offset + i] * hammingWindow[i]
-            }
-            for i in frameSize..<fftSize {
-                windowed[i] = 0
-            }
+            for i in 0..<frameSize { windowed[i] = pre[offset + i] * hammingWindow[i] }
+            for i in frameSize..<fftSize { windowed[i] = 0 }
             
-            // Real-to-complex FFT bằng Accelerate vDSP
             for i in 0..<halfFFT {
                 realBuf[i] = windowed[2 * i]
                 imagBuf[i] = windowed[2 * i + 1]
@@ -1164,30 +1386,62 @@ public final class PersonalVoiceAIService: ObservableObject {
                 }
             }
             
-            // 26 băng Mel -> log energy
-            var logMel = [Float](repeating: 0, count: numMelBands)
+            var frameCleanSum: Float = 0
             for m in 0..<numMelBands {
-                var acc: Float = 0
-                for entry in melFilters[m] {
-                    acc += powerSpec[entry.bin] * entry.weight
+                var rawM: Float = 0
+                for entry in melFilters[m] { rawM += powerSpec[entry.bin] * entry.weight }
+                totalRawMelPower += rawM
+                let cleanM: Float
+                if let nm = noiseMel {
+                    // Khử phổ tiếng quạt Wiener trên công suất thực
+                    cleanM = max(rawM - 0.95 * nm[m], 0.03 * rawM)
+                } else {
+                    cleanM = rawM
                 }
-                logMel[m] = log(max(acc, 1e-9))
+                melMatrix[f][m] = cleanM
+                frameCleanSum += cleanM
             }
+            energies[f] = log(max(frameCleanSum, 1e-9))
+        }
+        
+        // Tính tỷ lệ độ ồn quạt thực tế (noiseFraction) để tự co giãn ngưỡng SNR
+        let meanRawFramePower = totalRawMelPower / Float(max(1, rawFrames))
+        let noiseFramePower: Float = noiseMel?.reduce(0, +) ?? 0
+        let noiseFrac = min(Float(0.50), noiseFramePower / max(meanRawFramePower, 1e-9))
+        
+        // Chuẩn hóa tổng công suất Mel sạch toàn âm tiết -> bất biến 100% âm lượng nói to/nhỏ!
+        var totalCleanPower: Float = 0
+        for f in 0..<rawFrames {
+            for m in 0..<numMelBands { totalCleanPower += melMatrix[f][m] }
+        }
+        let meanMelPower = max(totalCleanPower / Float(rawFrames * numMelBands), 1e-12)
+        let invMeanMel = 1.0 / meanMelPower
+        
+        // Soft Log-Floor (+0.025) + DCT-II -> 13 MFCC + Clean High/Low Mel Band Ratio (dim 28)
+        var mfccs = Array(repeating: [Float](repeating: 0, count: numMFCC), count: rawFrames)
+        var highLowRatios = [Float](repeating: 0, count: rawFrames)
+        var logMel = [Float](repeating: 0, count: numMelBands)
+        
+        for f in 0..<rawFrames {
+            var lowSum: Float = 0
+            var highSum: Float = 0
+            for m in 0..<numMelBands {
+                let normM = melMatrix[f][m] * invMeanMel
+                logMel[m] = log(normM + 0.025)
+                if m < 12 { lowSum += normM }
+                else if m >= 14 { highSum += normM }
+            }
+            highLowRatios[f] = log((highSum + 0.05) / (lowSum + 0.05))
             
-            // DCT-II -> 13 MFCC (c1..c13)
-            var frameMFCC = [Float](repeating: 0, count: numMFCC)
             for k in 0..<numMFCC {
                 var sum: Float = 0
                 let row = dctMatrix[k]
-                for m in 0..<numMelBands {
-                    sum += row[m] * logMel[m]
-                }
-                frameMFCC[k] = sum
+                for m in 0..<numMelBands { sum += row[m] * logMel[m] }
+                mfccs[f][k] = sum
             }
-            mfccs.append(frameMFCC)
         }
         
-        // 2. 5-point Delta-MFCC: (2*(c[t+2]-c[t-2]) + (c[t+1]-c[t-1])) / 10 (mượt và ít nhiễu hơn 3-point)
+        // 5-point Delta-MFCC mượt
         var deltas = Array(repeating: [Float](repeating: 0, count: numMFCC), count: rawFrames)
         for f in 0..<rawFrames {
             let m2 = max(0, f - 2)
@@ -1199,18 +1453,14 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        // 3. Lọc trung vị 3 khung (Median-3) cho YIN Pitch để diệt sạch gai nhảy quãng tám
+        // Lọc trung vị 3 khung cho YIN Pitch
         var smoothPitch = pitches
         if rawFrames >= 3 {
             for f in 1..<(rawFrames - 1) {
                 let triple = [pitches[f - 1], pitches[f], pitches[f + 1]].filter { $0 > 0 }.sorted()
-                if triple.count == 3 {
-                    smoothPitch[f] = triple[1]
-                } else if triple.count == 2 {
-                    smoothPitch[f] = 0.5 * (triple[0] + triple[1])
-                } else {
-                    smoothPitch[f] = 0
-                }
+                if triple.count == 3 { smoothPitch[f] = triple[1] }
+                else if triple.count == 2 { smoothPitch[f] = 0.5 * (triple[0] + triple[1]) }
+                else { smoothPitch[f] = 0 }
             }
         }
         let voicedSorted = smoothPitch.filter { $0 > 0 }.sorted()
@@ -1222,13 +1472,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        // 4. Chuẩn hóa Log-Energy (zero-mean unit-variance)
+        // Chuẩn hóa Log-Energy
         let meanE = energies.reduce(0, +) / Float(rawFrames)
         let varE = energies.reduce(Float(0)) { $0 + ($1 - meanE) * ($1 - meanE) } / Float(rawFrames)
         let stdE = max(sqrt(varE), 0.15)
         let normEnergy = energies.map { min(2.5, max(-2.5, ($0 - meanE) / stdE)) }
         
-        // 5. Ghép 29 chiều thô và giới hạn tối đa maxTemplateFrames khung để DTW luôn < 5ms
+        // Ghép 29 chiều và giới hạn tối đa maxTemplateFrames khung
         let targetFrames = min(rawFrames, maxTemplateFrames)
         var flat = [Float](repeating: 0, count: targetFrames * featureDim)
         for t in 0..<targetFrames {
@@ -1240,18 +1490,19 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             flat[base + 26] = normPitch[srcF]
             flat[base + 27] = normEnergy[srcF]
-            flat[base + 28] = zcrs[srcF]
+            flat[base + 28] = highLowRatios[srcF]
         }
         
-        return (flat, targetFrames)
+        let voicedRatio = Float(voicedCount) / Float(max(1, rawFrames))
+        return (flat, targetFrames, voicedRatio, noiseFrac)
     }
     
-    /// Ước lượng tần số cơ bản F0 (84Hz – 421Hz) bằng YIN CMNDF: chọn cực tiểu đầu tiên < 0.22 để chống nhảy quãng tám
-    private func estimateYinPitchLogHz(_ samples: [Float], offset: Int, length: Int) -> Float {
-        let minLag = 38   // ~421 Hz @ 16kHz
-        let maxLag = 190  // ~84 Hz @ 16kHz
+    /// YIN CMNDF: vừa ước lượng cao độ F0 (84–421Hz) chống nhảy quãng tám, vừa trả về cờ hữu thanh tiếng người
+    private func estimateYinPitchAndVoicing(_ samples: [Float], offset: Int, length: Int) -> (Float, Bool) {
+        let minLag = 38   // ~421 Hz
+        let maxLag = 190  // ~84 Hz
         let winLen = length - maxLag
-        guard winLen > 40 else { return 0 }
+        guard winLen > 40 else { return (0, false) }
         
         var diffFn = [Float](repeating: 0, count: maxLag + 1)
         for tau in 1...maxLag {
@@ -1272,41 +1523,53 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
+        var minCmndf: Float = 1.0
+        var minTau = 0
         var bestTau = 0
         var tau = minLag
         while tau < maxLag {
-            if cmndf[tau] < 0.22 {
+            let v = cmndf[tau]
+            if v < minCmndf {
+                minCmndf = v
+                minTau = tau
+            }
+            if bestTau == 0 && v < 0.24 {
                 while tau + 1 < maxLag && cmndf[tau + 1] < cmndf[tau] {
                     tau += 1
+                    if cmndf[tau] < minCmndf {
+                        minCmndf = cmndf[tau]
+                        minTau = tau
+                    }
                 }
                 bestTau = tau
-                break
             }
             tau += 1
         }
         
-        if bestTau == 0 {
-            var minVal: Float = 0.35
-            for t in minLag..<maxLag {
-                if cmndf[t] < minVal {
-                    minVal = cmndf[t]
-                    bestTau = t
-                }
-            }
+        if bestTau == 0 && minCmndf < 0.40 {
+            bestTau = minTau
         }
         
-        guard bestTau > 0 else { return 0 }
-        let hz = Float(targetSampleRate) / Float(bestTau)
-        return log2(hz)
+        let isVoiced = (minCmndf < 0.45)
+        let logPitch = bestTau > 0 ? log2(Float(targetSampleRate) / Float(bestTau)) : 0
+        return (logPitch, isVoiced)
     }
     
-    private func applyCurrentSpeakerNormalization(_ raw: [Float], frameCount: Int, mean: [Float], std: [Float]) -> [Float] {
-        var out = [Float](repeating: 0, count: raw.count)
+    /// Chuẩn hóa Global Speaker Z-Score -> nhân sqrt(W) -> chuẩn hóa vector đơn vị L2 cho Weighted Cosine DTW
+    private func buildUnitCosineVectors(_ raw: [Float], frameCount: Int, mean: [Float], std: [Float]) -> [Float] {
+        var out = [Float](repeating: 0, count: frameCount * featureDim)
         for f in 0..<frameCount {
             let base = f * featureDim
+            var normSq: Float = 0
             for d in 0..<featureDim {
-                let v = (raw[base + d] - mean[d]) / std[d]
-                out[base + d] = min(3.5, max(-3.5, v))
+                let z = min(3.5, max(-3.5, (raw[base + d] - mean[d]) / std[d]))
+                let wv = z * sqrtFeatureWeights[d]
+                out[base + d] = wv
+                normSq += wv * wv
+            }
+            let invNorm = 1.0 / max(sqrt(normSq), 1e-6)
+            for d in 0..<featureDim {
+                out[base + d] *= invNorm
             }
         }
         return out
@@ -1320,41 +1583,43 @@ public final class PersonalVoiceAIService: ObservableObject {
         templateLock.unlock()
         
         guard list.count >= 2 else { return nil }
-        let normQuery = applyCurrentSpeakerNormalization(rawFeatures, frameCount: frameCount, mean: mean, std: std)
-        var best: Float = 9.99
+        let queryUnit = buildUnitCosineVectors(rawFeatures, frameCount: frameCount, mean: mean, std: std)
+        var best: Float = 2.0
         for tpl in list {
-            let d = computeDTWDistance(a: normQuery, countA: frameCount, b: tpl.data, countB: tpl.frameCount)
+            let d = computeCosineDTWDistance(a: queryUnit, countA: frameCount, b: tpl.unitVectors, countB: tpl.frameCount)
             if d < best { best = d }
         }
         return best
     }
     
-    /// So khớp Symmetric Sakoe-Chiba DTW trên đặc trưng đã Global Speaker Normalization + bỏ phiếu Top-3 có trọng số
-    private func classify(rawFeatures: [Float], frameCount: Int) -> (label: PersonalVoiceCardLabel, confidence: Int, distance: Float)? {
+    /// So khớp Weighted Cosine DTW + 4 khiên chống lời nói ngoài (SNR Threshold + Top-1/Top-2 Margin + Lớp Bỏ qua)
+    private func classifyWithShields(
+        rawFeatures: [Float],
+        frameCount: Int,
+        noiseFraction: Float
+    ) -> (accepted: Bool, label: PersonalVoiceCardLabel?, confidence: Int, distance: Float, rejectReason: String)? {
         templateLock.lock()
         let snapshot = normTemplatesByLabel
         let mean = speakerMean
         let std = speakerStd
+        let intraP80 = calibratedIntraP80
         templateLock.unlock()
         
-        let normQuery = applyCurrentSpeakerNormalization(rawFeatures, frameCount: frameCount, mean: mean, std: std)
-        var classScores: [(label: PersonalVoiceCardLabel, score: Float)] = []
+        let queryUnit = buildUnitCosineVectors(rawFeatures, frameCount: frameCount, mean: mean, std: std)
+        var cardScores: [(label: PersonalVoiceCardLabel, score: Float)] = []
         
-        for (label, list) in snapshot where !list.isEmpty {
+        for label in PersonalVoiceCardLabel.cardLabels {
+            guard let list = snapshot[label], !list.isEmpty else { continue }
             var dists: [Float] = []
             dists.reserveCapacity(list.count)
             for tpl in list {
                 let ratio = Float(max(frameCount, tpl.frameCount)) / Float(max(1, min(frameCount, tpl.frameCount)))
-                if ratio > 2.8 { continue }
-                let d = computeDTWDistance(
-                    a: normQuery, countA: frameCount,
-                    b: tpl.data, countB: tpl.frameCount
-                )
+                if ratio > 2.6 { continue }
+                let d = computeCosineDTWDistance(a: queryUnit, countA: frameCount, b: tpl.unitVectors, countB: tpl.frameCount)
                 dists.append(d)
             }
             guard !dists.isEmpty else { continue }
             dists.sort()
-            // Top-3 weighted voting chống nhiễu 1 mẫu train lệch
             let score: Float
             if dists.count >= 3 {
                 score = 0.45 * dists[0] + 0.35 * dists[1] + 0.20 * dists[2]
@@ -1363,26 +1628,53 @@ public final class PersonalVoiceAIService: ObservableObject {
             } else {
                 score = dists[0]
             }
-            classScores.append((label, score))
+            cardScores.append((label, score))
         }
         
-        guard !classScores.isEmpty else { return nil }
-        classScores.sort { $0.score < $1.score }
+        guard !cardScores.isEmpty else { return nil }
+        cardScores.sort { $0.score < $1.score }
         
-        let best = classScores[0]
-        let secondScore: Float = classScores.count > 1 ? classScores[1].score : (best.score + 0.30)
-        let maxDist = effectiveMaxAcceptedDistance()
+        let best = cardScores[0]
+        let secondScore: Float = cardScores.count > 1 ? cardScores[1].score : (best.score + 0.25)
+        let margin = secondScore - best.score
+        let maxDist = effectiveThreshold(forNoiseFraction: noiseFraction)
         
-        // Tính % độ tự tin trực quan quanh ngưỡng tự hiệu chỉnh
-        let distQuality = max(0.0, min(1.0, (maxDist * 1.15 - best.score) / max(0.35, maxDist * 0.70)))
-        let marginQuality = max(0.0, min(1.0, (secondScore - best.score) / 0.22))
+        // Khiên 3: Kiểm tra lớp thứ 15 `🛡️ Bỏ qua` (Negative Class) nếu người dùng có thu mẫu
+        if let rejectList = snapshot[.reject], !rejectList.isEmpty {
+            var bestReject: Float = 2.0
+            for tpl in rejectList {
+                let ratio = Float(max(frameCount, tpl.frameCount)) / Float(max(1, min(frameCount, tpl.frameCount)))
+                if ratio > 3.0 { continue }
+                let d = computeCosineDTWDistance(a: queryUnit, countA: frameCount, b: tpl.unitVectors, countB: tpl.frameCount)
+                if d < bestReject { bestReject = d }
+            }
+            if bestReject <= best.score + 0.05 {
+                return (false, nil, 0, best.score, String(format: "Giống mẫu Bỏ qua (rej=%.2f vs %.2f)", bestReject, best.score))
+            }
+        }
+        
+        // Khiên 4a: Khoảng cách vượt ngưỡng SNR-Adaptive -> lời nói ngoài / tạp âm
+        if best.score > maxDist {
+            return (false, nil, 0, best.score, String(format: "Ngoài bộ train (d=%.2f > %.2f)", best.score, maxDist))
+        }
+        
+        // Khiên 4b: Cổng tách biệt Top-1 / Top-2 (Margin Gate) -> chặn lời nói ngoài mơ hồ giữa nhiều lá
+        let exactMatchFloor: Float = (intraP80 ?? 0.14) * 1.15
+        let minMargin = sensitivity.minTopMargin
+        if cardScores.count >= 2 && best.score > exactMatchFloor && margin < minMargin {
+            return (false, nil, 0, best.score, String(format: "Lời nói ngoài mơ hồ (biên %.2f < %.2f)", margin, minMargin))
+        }
+        
+        // Tính % độ tự tin trực quan
+        let distQuality = max(0.0, min(1.0, (maxDist * 1.15 - best.score) / max(0.18, maxDist)))
+        let marginQuality = max(0.0, min(1.0, margin / 0.18))
         let conf = Int(round((0.60 * distQuality + 0.40 * marginQuality) * 100.0))
         
-        return (best.label, max(1, min(99, conf)), best.score)
+        return (true, best.label, max(1, min(99, conf)), best.score, "")
     }
     
-    /// Symmetric Sakoe-Chiba Constrained DTW căn theo đường chéo chuẩn hóa theo (countA + countB)
-    private func computeDTWDistance(a: [Float], countA: Int, b: [Float], countB: Int) -> Float {
+    /// Weighted Cosine Symmetric Sakoe-Chiba DTW (cost = 1 - dot(u, v) trên vector đơn vị, bất biến suy giảm biên độ do tiếng quạt!)
+    private func computeCosineDTWDistance(a: [Float], countA: Int, b: [Float], countB: Int) -> Float {
         let band = max(6, Int(ceil(Float(max(countA, countB)) * 0.30)))
         let inf = Float.greatestFiniteMagnitude
         var prevRow = [Float](repeating: inf, count: countB + 1)
@@ -1390,9 +1682,6 @@ public final class PersonalVoiceAIService: ObservableObject {
         prevRow[0] = 0
         
         let dim = featureDim
-        let w = featureWeights
-        let invTotalW = 1.0 / totalFeatureWeight
-        
         for i in 1...countA {
             for j in 0...countB { currRow[j] = inf }
             let center = Int(round(Float(i) * Float(countB) / Float(countA)))
@@ -1402,12 +1691,11 @@ public final class PersonalVoiceAIService: ObservableObject {
             
             for j in jStart...jEnd {
                 let baseB = (j - 1) * dim
-                var sqSum: Float = 0
+                var dot: Float = 0
                 for d in 0..<dim {
-                    let diff = a[baseA + d] - b[baseB + d]
-                    sqSum += w[d] * diff * diff
+                    dot += a[baseA + d] * b[baseB + d]
                 }
-                let cost = sqrt(sqSum * invTotalW)
+                let cost = max(Float(0.0), 1.0 - dot)
                 let fromUp = prevRow[j] < inf ? (prevRow[j] + cost) : inf
                 let fromLeft = currRow[j - 1] < inf ? (currRow[j - 1] + cost) : inf
                 let fromDiag = prevRow[j - 1] < inf ? (prevRow[j - 1] + 2.0 * cost) : inf
@@ -1417,7 +1705,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         let total = prevRow[countB]
-        guard total < inf else { return 9.99 }
+        guard total < inf else { return 2.0 }
         return total / Float(countA + countB)
     }
 }

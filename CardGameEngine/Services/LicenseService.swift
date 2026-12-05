@@ -2,7 +2,6 @@ import Foundation
 import Combine
 import UIKit
 import AVFoundation
-import Speech
 
 public enum LicenseStatus {
     case unactivated
@@ -263,37 +262,22 @@ public class LicenseService: ObservableObject {
         }
     }
 
-    /// Xin tuần tự quyền Micro và quyền Nhận diện giọng nói ngay lập tức nếu máy chưa cấp
+    /// Xin quyền Micro ngay lập tức nếu máy chưa cấp (chỉ dùng AI Tự Train, đã tắt Apple Speech)
     public func requestVoicePermissionsIfNeeded(completion: ((Bool) -> Void)? = nil) {
-        let requestSpeechThenFinish: (Bool) -> Void = { micGranted in
-            let speechStatus = SFSpeechRecognizer.authorizationStatus()
-            if speechStatus == .notDetermined {
-                SFSpeechRecognizer.requestAuthorization { _ in
-                    DispatchQueue.main.async {
-                        completion?(micGranted)
-                    }
-                }
-            } else {
-                DispatchQueue.main.async {
-                    completion?(micGranted)
-                }
-            }
-        }
-
         let audioSession = AVAudioSession.sharedInstance()
         switch audioSession.recordPermission {
         case .undetermined:
             audioSession.requestRecordPermission { granted in
                 DispatchQueue.main.async {
-                    requestSpeechThenFinish(granted)
+                    completion?(granted)
                 }
             }
         case .granted:
-            requestSpeechThenFinish(true)
+            DispatchQueue.main.async { completion?(true) }
         case .denied:
-            requestSpeechThenFinish(false)
+            DispatchQueue.main.async { completion?(false) }
         @unknown default:
-            requestSpeechThenFinish(false)
+            DispatchQueue.main.async { completion?(false) }
         }
     }
 
