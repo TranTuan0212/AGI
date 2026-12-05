@@ -385,9 +385,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             let created: SherpaOnnxVoiceActivityDetectorWrapper = autoreleasepool {
                 let sileroConfig = sherpaOnnxSileroVadModelConfig(
                     model: vadPath,
-                    threshold: 0.46,
+                    threshold: 0.40,
                     minSilenceDuration: 0.12,
-                    minSpeechDuration: 0.064,
+                    minSpeechDuration: 0.055,
                     windowSize: 512,
                     maxSpeechDuration: 5.0
                 )
@@ -429,11 +429,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         guard let vad = self.sileroVad else { return true }
         guard !samples.isEmpty else { return false }
         
-        // Chuẩn hóa nhẹ bản sao về mức RMS 0.08 (tối đa 12x) để Silero nhận tốt cả giọng nói nhẹ trên .voiceChat
+        // Chuẩn hóa nhẹ bản sao về mức RMS chuẩn 0.08 (tối đa 25x) để Silero nhận cực nhạy cả giọng nhỏ hoặc nói xa mic
         var sumSq: Float = 0
         vDSP_svesq(samples, 1, &sumSq, vDSP_Length(samples.count))
         let rms = sqrt(sumSq / Float(samples.count))
-        let gain: Float = rms > 1e-5 ? min(12.0, 0.08 / rms) : 1.0
+        let gain: Float = rms > 1e-4 ? min(25.0, 0.08 / rms) : 1.0
         
         let prePad = 2048   // 128ms yên lặng đầu giúp RNN khởi tạo sạch
         let postPad = 4096  // 256ms yên lặng cuối giúp chốt segment sạch
@@ -924,8 +924,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         self.sessionID = activeSession
         
         do {
-            // Dùng .voiceChat bật chống ồn phần cứng 3-mic + AGC chuẩn iPhone
-            try audioSession.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetooth])
+            // Dùng mode: .default mở toàn bộ pre-amp micro iPhone (nhạy hơn 4x–8x so với .voiceChat khi đặt máy trên bàn),
+            // kết hợp Silero VAD Neural (629 KB) gác cửa chặn tiếng gõ/tạp âm/quạt!
+            try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
             try? audioSession.setPreferredSampleRate(16000.0)
             try? audioSession.setPreferredIOBufferDuration(0.005)
             
@@ -940,6 +941,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             } catch {
                 usleep(50000)
                 try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+            }
+            if audioSession.isInputGainSettable {
+                try? audioSession.setInputGain(1.0)
             }
             self.updateAudioInputDevice()
             
@@ -1015,10 +1019,10 @@ public final class PersonalVoiceAIService: ObservableObject {
             self.lastRmsUpdateTime = now
             let status: String
             let color: String
-            if currentRms > 0.025 {
+            if currentRms > 0.015 {
                 status = "🟢 Nghe rất rõ ▂▃▅"
                 color = "green"
-            } else if currentRms > 0.007 {
+            } else if currentRms > 0.004 {
                 status = "🟡 Nghe vừa ▂_ _"
                 color = "yellow"
             } else {
@@ -1093,7 +1097,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             for s in slice { sq += s * s }
             let rms = sqrt(sq / Float(hopSize))
             
-            // Theo dõi cửa sổ trượt 600ms (p15/p85): tự khóa đúng nền quạt mạnh chạy đều (tối đa 0.016)
+            // Theo dõi cửa sổ trượt 600ms (p15/p85): tự khóa đúng nền phòng / nền quạt chạy đều (tối đa 0.035 cho mode .default)
             // nhưng KHÔNG bao giờ đẩy nền lên khi người dùng đọc nhắc lại nhiều lần (giọng người luôn có khe tụt p15 thấp & p85/p15 >= 2.2)
             recentRmsWindow.append(rms)
             if recentRmsWindow.count > 60 {
@@ -1105,21 +1109,21 @@ public final class PersonalVoiceAIService: ObservableObject {
                 let sortedWin = recentRmsWindow.sorted()
                 let p15 = sortedWin[Int(Float(sortedWin.count - 1) * 0.15)]
                 let p85 = sortedWin[Int(Float(sortedWin.count - 1) * 0.85)]
-                if p15 > noiseFloorRms && p15 <= 0.016 && (p85 / max(p15, 1e-5)) < 2.2 {
-                    noiseFloorRms = min(0.016, noiseFloorRms * 0.45 + p15 * 0.55)
+                if p15 > noiseFloorRms && p15 <= 0.035 && (p85 / max(p15, 1e-5)) < 2.2 {
+                    noiseFloorRms = min(0.035, noiseFloorRms * 0.45 + p15 * 0.55)
                 } else if p15 < noiseFloorRms {
-                    noiseFloorRms = max(0.0004, noiseFloorRms * 0.70 + p15 * 0.30)
+                    noiseFloorRms = max(0.0003, noiseFloorRms * 0.70 + p15 * 0.30)
                 }
             }
             
-            // 60ms đầu khi mở mic: đo nhanh nền phòng (kể cả quạt mạnh <= 0.012); nếu bạn nói ngay (> 0.012) thì nhận luôn không nuốt từ đầu!
+            // 60ms đầu khi mở mic: đo nhanh nền phòng (<= 0.025); nếu bạn nói ngay (> 0.025) thì nhận luôn không nuốt từ đầu!
             if startupFramesCount < 6 {
-                if rms < 0.0120 {
+                if rms < 0.0250 {
                     startupFramesCount += 1
                     if startupFramesCount == 1 {
-                        noiseFloorRms = min(0.012, max(0.0005, rms))
+                        noiseFloorRms = min(0.025, max(0.0003, rms))
                     } else {
-                        noiseFloorRms = min(0.012, max(0.0005, noiseFloorRms * 0.75 + rms * 0.25))
+                        noiseFloorRms = min(0.025, max(0.0003, noiseFloorRms * 0.75 + rms * 0.25))
                     }
                     recentNoiseSamples.append(contentsOf: slice)
                     if recentNoiseSamples.count > recentNoiseLimit {
@@ -1135,13 +1139,13 @@ public final class PersonalVoiceAIService: ObservableObject {
                 }
             }
             
-            let startThresh = max(Float(0.0040), noiseFloorRms * 2.05)
+            let startThresh = max(Float(0.0018), noiseFloorRms * 1.75)
             
             // Khiên 1: Sau khi hủy 1 câu nói chuyện dài liên tục (>= 0.92s), chờ im lặng nhẹ 120ms rồi mở lại (tự mở khóa cả dưới quạt mạnh nhờ p15!)
             if waitingSilenceAfterLongSpeech {
-                if rms < max(noiseFloorRms * 1.65, Float(0.0060)) {
+                if rms < max(noiseFloorRms * 1.55, Float(0.0045)) {
                     longSilenceFramesCount += 1
-                    if rms < max(Float(0.0055), noiseFloorRms * 1.45) {
+                    if rms < max(Float(0.0040), noiseFloorRms * 1.40) {
                         recentNoiseSamples.append(contentsOf: slice)
                         if recentNoiseSamples.count > recentNoiseLimit {
                             recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
@@ -1174,14 +1178,14 @@ public final class PersonalVoiceAIService: ObservableObject {
                     }
                 } else {
                     consecutiveSpeechFrames = 0
-                    // Cập nhật nền phòng an toàn, kẹp trần 0.016 cho phòng có quạt mạnh mà không bị đẩy bởi giọng nói
+                    // Cập nhật nền phòng an toàn, kẹp trần 0.035 phù hợp pre-amp cao của mode .default
                     if rms < noiseFloorRms {
-                        noiseFloorRms = max(0.0004, noiseFloorRms * 0.88 + rms * 0.12)
-                    } else if rms < max(Float(0.0055), noiseFloorRms * 1.45) {
-                        noiseFloorRms = min(0.016, noiseFloorRms * 0.96 + rms * 0.04)
+                        noiseFloorRms = max(0.0003, noiseFloorRms * 0.88 + rms * 0.12)
+                    } else if rms < max(Float(0.0040), noiseFloorRms * 1.40) {
+                        noiseFloorRms = min(0.035, noiseFloorRms * 0.96 + rms * 0.04)
                     }
                     // Chỉ nạp khung thực sự yên tĩnh vào vòng đệm đo phổ quạt (tránh lọt tiếng thở / đuôi chữ)
-                    if rms < max(Float(0.0055), noiseFloorRms * 1.45) {
+                    if rms < max(Float(0.0040), noiseFloorRms * 1.40) {
                         recentNoiseSamples.append(contentsOf: slice)
                         if recentNoiseSamples.count > recentNoiseLimit {
                             recentNoiseSamples.removeFirst(recentNoiseSamples.count - recentNoiseLimit)
@@ -1194,7 +1198,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                     utterancePeakRms = rms
                 }
                 
-                let endThresh = max(noiseFloorRms * 1.50, min(utterancePeakRms * 0.13, Float(0.0055)))
+                let endThresh = max(noiseFloorRms * 1.38, min(utterancePeakRms * 0.14, Float(0.010)))
                 if rms < endThresh {
                     quietFramesInSpeech += 1
                 } else {
@@ -1228,7 +1232,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                     quietFramesInSpeech = 0
                     utterancePeakRms = 0.0
                     
-                    let minStrongPeak = max(Float(0.0058), floor * 2.15)
+                    let minStrongPeak = max(Float(0.0028), floor * 1.90)
                     if captured.count >= Int(targetSampleRate * 0.09) && peak >= minStrongPeak {
                         completedUtterances.append((captured, noiseSnap, peak, floor))
                     }
