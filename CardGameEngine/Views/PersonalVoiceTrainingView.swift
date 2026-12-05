@@ -30,7 +30,7 @@ public struct PersonalVoiceTrainingView: View {
                     // 1. Thẻ tổng quan tiến độ Train
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("AI Giọng Nói Riêng (Offline 0ms)", systemImage: "brain.head.profile")
+                            Label("AI Giọng Nói Riêng v2 (Offline)", systemImage: "brain.head.profile")
                                 .font(.headline)
                                 .foregroundColor(.purple)
                             Spacer()
@@ -47,12 +47,37 @@ public struct PersonalVoiceTrainingView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                         
-                        Text("💡 Nên thu 4–5 mẫu/lá bằng chính giọng và cách đọc quen của bạn (vd: 'Xì', 'Chục', 'Bồi' hoặc 'Một', 'Mười'...). AI phân loại từng âm tiết độc lập (~80ms), KHÔNG BAO GIỜ ghép số hay nhân đôi hồi tố.")
+                        Text(aiService.calibrationSummary)
+                            .font(.caption2.bold())
+                            .foregroundColor(.purple)
+                        
+                        Text("💡 Nên thu 4–5 mẫu/lá đúng với âm lượng & tốc độ tự nhiên khi chơi (ngắt nhẹ giữa mỗi lần). Bản v2 tự chuẩn hóa âm lượng, khử nhảy cao độ và tự hiệu chỉnh ngưỡng theo giọng bạn.")
                             .font(.caption)
                             .foregroundColor(.primary.opacity(0.85))
                             .padding(8)
                             .background(Color.purple.opacity(0.08))
                             .cornerRadius(8)
+                        
+                        if viewModel.voiceFeedbackMode == .speakCard {
+                            HStack(spacing: 8) {
+                                Text("⚠️ Đang bật 'Đọc lá bài': nếu dùng loa ngoài, mic sẽ phải tạm chờ loa đọc xong (~0.5s). Nên chuyển sang '🔔 Ting' hoặc đeo tai nghe để đọc nhanh liên tục.")
+                                    .font(.caption2)
+                                    .foregroundColor(.orange)
+                                Button("🔔 Ting") {
+                                    viewModel.voiceFeedbackMode = .ting
+                                }
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(Color.orange.opacity(0.18))
+                                .foregroundColor(.orange)
+                                .cornerRadius(8)
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                            .padding(8)
+                            .background(Color.orange.opacity(0.08))
+                            .cornerRadius(8)
+                        }
                     }
                     .padding(12)
                     .background(Color(.secondarySystemGroupedBackground))
