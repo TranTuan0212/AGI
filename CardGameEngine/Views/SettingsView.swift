@@ -163,7 +163,7 @@ public struct SettingsView: View {
                 }
                 
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("Chế Độ Giọng Nói (AI Tự Train + Silero Neural)")) {
+                    Section(header: Text("Chế Độ Giọng Nói (AI 6000h + Fast Silero)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
                     
                     Button(action: {
@@ -174,16 +174,18 @@ public struct SettingsView: View {
                             Image(systemName: "brain.head.profile")
                                 .foregroundColor(.purple)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Train AI Giọng Nói Cá Nhân (14 Lá + Chặn Ồn)")
+                                Text("Test & Dạy Thêm Giọng Riêng (Tùy Chọn)")
                                     .fontWeight(.semibold)
                                     .foregroundColor(.primary)
                                 Text(
                                     viewModel.personalVoiceAI.totalSamplesCount > 0
-                                    ? "Đã học \(viewModel.personalVoiceAI.trainedLabelsCount)/14 lá • \(viewModel.personalVoiceAI.totalSamplesCount) mẫu • \(viewModel.personalVoiceAI.rejectSamplesCount) bỏ qua"
-                                    : "Chưa thu mẫu — Thu 4–5 lần/lá (đã tắt hoàn toàn Apple Speech)"
+                                    ? "🚀 Sẵn sàng • Đã dạy thêm \(viewModel.personalVoiceAI.trainedLabelsCount)/14 lá (\(viewModel.personalVoiceAI.totalSamplesCount) mẫu)"
+                                    : (viewModel.personalVoiceAI.isZipformerReady
+                                       ? "🚀 Đã sẵn sàng đọc ngay 14 lá (không bắt buộc train)"
+                                       : "Đang nạp AI Tiếng Việt 6000h...")
                                 )
                                 .font(.caption)
-                                .foregroundColor(viewModel.personalVoiceAI.trainedLabelsCount >= 13 ? .green : .secondary)
+                                .foregroundColor((viewModel.personalVoiceAI.isZipformerReady || viewModel.personalVoiceAI.trainedLabelsCount >= 13) ? .green : .secondary)
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -217,7 +219,7 @@ public struct SettingsView: View {
                             .foregroundColor(.blue)
                     }
                     
-                    Text("Đang chạy 100% 🧠 AI Tự Train + Màng lọc nơ-ron Silero VAD (629 KB): chỉ mở cổng cho giọng người nói thật, chặn tiếng gõ bàn/xào bài/quạt và đã tắt hoàn toàn Apple Speech.")
+                    Text("Đang chạy 100% offline 🚀 Fast Silero VAD (~0.17s) + AI Tiếng Việt 6000h Zipformer + Tự học giọng riêng v4 (đọc nhạy, chuẩn 3 miền, không ghép số Apple, chặn tạp âm & lời nói ngoài).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

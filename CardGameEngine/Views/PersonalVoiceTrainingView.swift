@@ -30,20 +30,20 @@ public struct PersonalVoiceTrainingView: View {
                     // 1. Thẻ tổng quan tiến độ Train
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("AI Giọng Nói + Silero Neural", systemImage: "brain.head.profile")
+                            Label("AI Tiếng Việt 6000h + Silero", systemImage: "brain.head.profile")
                                 .font(.headline)
                                 .foregroundColor(.purple)
                             Spacer()
-                            Text("\(aiService.trainedLabelsCount)/14 lá")
+                            Text(aiService.isZipformerReady ? "🚀 Sẵn sàng" : "\(aiService.trainedLabelsCount)/14 lá")
                                 .font(.subheadline.bold())
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 4)
-                                .background(aiService.trainedLabelsCount >= 13 ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
-                                .foregroundColor(aiService.trainedLabelsCount >= 13 ? .green : .orange)
+                                .background((aiService.isZipformerReady || aiService.trainedLabelsCount >= 13) ? Color.green.opacity(0.18) : Color.orange.opacity(0.18))
+                                .foregroundColor((aiService.isZipformerReady || aiService.trainedLabelsCount >= 13) ? .green : .orange)
                                 .cornerRadius(10)
                         }
                         
-                        Text("Tổng \(aiService.totalSamplesCount) mẫu bài • \(aiService.rejectSamplesCount) mẫu bỏ qua • \(aiService.currentInputDeviceName)")
+                        Text("Tổng \(aiService.totalSamplesCount) mẫu giọng riêng • \(aiService.rejectSamplesCount) mẫu bỏ qua • \(aiService.currentInputDeviceName)")
                             .font(.caption)
                             .foregroundColor(.secondary)
                         
@@ -51,7 +51,7 @@ public struct PersonalVoiceTrainingView: View {
                             .font(.caption2.bold())
                             .foregroundColor(.purple)
                         
-                        Text("💡 Mạng nơ-ron Silero VAD (629 KB) đứng gác cửa chặn tiếng gõ bàn, xào bài & quạt ngay từ đầu vào (chỉ mở cổng cho giọng người nói thật), sau đó AI Tự Train đối chiếu đúng 14 lá bạn đã thu.")
+                        Text("💡 AI Tiếng Việt 6000h + Fast Silero VAD (~0.17s) đã nhận chuẩn sẵn 14 lá KHÔNG CẦN TRAIN. Bạn chỉ cần thu thêm 1–3 mẫu cho các từ giọng vùng miền riêng (vd: 'ẩn', 'heo', 'tư', 'chục') hoặc bấm Test Thử Ngay bên dưới.")
                             .font(.caption)
                             .foregroundColor(.primary.opacity(0.85))
                             .padding(8)
@@ -297,11 +297,11 @@ public struct PersonalVoiceTrainingView: View {
                             }
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 11)
-                            .background(isTestingLive ? Color.red : (aiService.totalSamplesCount > 0 ? Color.blue : Color.gray))
+                            .background(isTestingLive ? Color.red : (aiService.isReadyForLiveRecognition ? Color.blue : Color.gray))
                             .foregroundColor(.white)
                             .cornerRadius(10)
                         }
-                        .disabled(aiService.totalSamplesCount == 0 && !isTestingLive)
+                        .disabled(!aiService.isReadyForLiveRecognition && !isTestingLive)
                         .buttonStyle(PlainButtonStyle())
                         
                         if !testHistory.isEmpty {

@@ -911,23 +911,14 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startActiveVoiceEngine(errorDuration: Double) {
-        // Chỉ chạy duy nhất AI Tự Train v3 (đã tắt hoàn toàn Apple Speech)
-        if personalVoiceAI.totalSamplesCount == 0 {
-            self.voiceBannerText = "⚠️ Chưa thu mẫu AI Giọng Nói — vào Cài đặt → Train AI (14 Lá) trước."
-            DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
-                if self?.isAnyVoiceRecording == false {
-                    self?.voiceBannerText = nil
-                }
-            }
-            return
-        }
+        // Fast Hybrid AI 6000h Zipformer-vi + Fast Silero VAD + Personal AI v4 (đọc ngay không bắt buộc phải train trước!)
         personalVoiceAI.requestMicrophonePermission { [weak self] granted in
             guard let self = self else { return }
             guard granted else {
                 self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
                 return
             }
-            self.voiceBannerText = "🧠 AI Tự Train [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+            self.voiceBannerText = "🚀 AI Tiếng Việt 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
             self.personalVoiceAI.startLiveRecognition(
                 onCardRecognized: { [weak self] label, confidence, distance in
                     DispatchQueue.main.async {
@@ -976,7 +967,7 @@ public class GameViewModel: ObservableObject {
             }
             return
         }
-        let tag = String(format: "🧠 AI Tự Train (%d%%, d=%.2f)", confidence, distance)
+        let tag = String(format: "🚀 AI 6000h (%d%%, d=%.2f)", confidence, distance)
         voiceService.appendExternalPacketLog(engineTag: tag, text: label.displaySymbol, segmentID: 0)
         let card = ParsedVoiceCard(rank: label.rank ?? .two, isHidden: label.isHidden)
         executePlaceVoiceCard(card)

@@ -20,7 +20,12 @@ targets:
           - "Resources/AIModel/**"
           - Resources/SileroVAD
           - "Resources/SileroVAD/**"
+          - Resources/SherpaModel
+          - "Resources/SherpaModel/**"
       - path: CardGameEngine/Resources/SileroVAD
+        type: folder
+        buildPhase: resources
+      - path: CardGameEngine/Resources/SherpaModel
         type: folder
         buildPhase: resources
     dependencies:
