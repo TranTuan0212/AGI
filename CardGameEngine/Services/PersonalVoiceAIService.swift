@@ -116,6 +116,42 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
         case .sensitive: return 0.015
         }
     }
+    
+    /// Ngưỡng điểm tin cậy token (`ys_log_probs`) của Zipformer-vi 6000h cho nhóm từ chuẩn 14 lá bài
+    public var zipCoreMinLogProb: Float {
+        switch self {
+        case .strict: return -1.25
+        case .balanced: return -1.55
+        case .sensitive: return -1.85
+        }
+    }
+    
+    /// Ngưỡng điểm tin cậy chặt hơn cho nhóm từ đồng âm dễ trùng tạp âm / lời nói chuyện ("sao", "hay", "nam", "bay", "da", "gia"...)
+    public var zipLooseMinLogProb: Float {
+        switch self {
+        case .strict: return -0.45
+        case .balanced: return -0.60
+        case .sensitive: return -0.85
+        }
+    }
+    
+    /// Giới hạn khoảng cách siêu chặt cho nhánh dự phòng DTW v4 khi Zipformer 6000h đã bật (0 = tắt hoàn toàn ở chế độ Chặt)
+    public var branchDMaxDistanceWhenZipReady: Float {
+        switch self {
+        case .strict: return 0.0
+        case .balanced: return 0.22
+        case .sensitive: return 0.26
+        }
+    }
+    
+    /// Biên tách biệt tối thiểu cho nhánh dự phòng DTW v4 khi Zipformer 6000h đã bật
+    public var branchDMinMarginWhenZipReady: Float {
+        switch self {
+        case .strict: return 1.0
+        case .balanced: return 0.08
+        case .sensitive: return 0.06
+        }
+    }
 }
 
 /// Mẫu giọng nói v4: lưu đặc trưng 30 chiều (Area-Norm Mel 100-3800Hz + Global F0 + Delta-F0 + Energy/Onset Weights) + PCM 16kHz + nhãn phát âm Zipformer
@@ -185,12 +221,24 @@ public final class PersonalVoiceAIService: ObservableObject {
     @Published public var lastStatusMessage: String = ""
     @Published public var calibrationSummary: String = "Đang nạp AI tiếng Việt 6000h + Silero..."
     @Published public var isNeuralVadActive: Bool = false
+    @Published public var isNeuralDenoiserActive: Bool = false
     @Published public var isZipformerReady: Bool = false
     @Published public var sensitivity: PersonalAISensitivity {
         didSet {
+            templateLock.lock()
+            syncedSensitivity = sensitivity
+            templateLock.unlock()
             UserDefaults.standard.set(sensitivity.rawValue, forKey: "personal_voice_ai_sensitivity")
             refreshCalibrationSummary()
         }
+    }
+    private var syncedSensitivity: PersonalAISensitivity = .balanced
+    
+    private func currentSensitivitySnapshot() -> PersonalAISensitivity {
+        templateLock.lock()
+        let s = syncedSensitivity
+        templateLock.unlock()
+        return s
     }
     
     /// Cho phép mở mic đọc bài ngay khi Zipformer 6000h đã sẵn sàng hoặc đã có mẫu tự train
@@ -231,38 +279,61 @@ public final class PersonalVoiceAIService: ObservableObject {
     private let legacyStorageFileNameV2 = "personal_voice_ai_templates_v2.json"
     private let legacyStorageFileNameV1 = "personal_voice_ai_templates_v1.json"
     
-    // Bảng ánh xạ từ đơn tiếng Việt chuẩn 3 miền Bắc / Trung / Nam (chặn 100% OOV!)
-    private let builtInCardWordMap: [String: PersonalVoiceCardLabel] = [
+    // Bảng ánh xạ Tầng 1: từ đơn lá bài chuẩn 3 miền Bắc / Trung / Nam (ngưỡng logProb chuẩn)
+    private let coreCardWordMap: [String: PersonalVoiceCardLabel] = [
         // A (Át / Xì / Một)
-        "một": .ace, "mốt": .ace, "xì": .ace, "xí": .ace, "át": .ace, "ách": .ace, "ác": .ace,
+        "một": .ace, "mốt": .ace, "xì": .ace, "át": .ace, "ách": .ace,
         // 2 (Hai / Heo)
-        "hai": .two, "hay": .two, "heo": .two,
+        "hai": .two, "heo": .two,
         // 3 (Ba)
-        "ba": .three, "pa": .three,
+        "ba": .three,
         // 4 (Bốn / Tư)
         "bốn": .four, "tư": .four, "bớn": .four,
         // 5 (Năm / Lăm)
-        "năm": .five, "lăm": .five, "nằm": .five, "nam": .five,
+        "năm": .five, "lăm": .five,
         // 6 (Sáu)
-        "sáu": .six, "xáu": .six, "sáo": .six, "sau": .six, "sao": .six,
+        "sáu": .six, "xáu": .six, "sáo": .six,
         // 7 (Bảy — hỗ trợ cả thanh hỏi/nặng miền Nam "bậy")
-        "bảy": .seven, "bẩy": .seven, "bậy": .seven, "bải": .seven, "bay": .seven,
+        "bảy": .seven, "bẩy": .seven, "bậy": .seven, "bải": .seven,
         // 8 (Tám)
         "tám": .eight, "tắm": .eight,
-        // 9 (Chín)
-        "chín": .nine, "chính": .nine, "chí": .nine, "chinh": .nine,
+        // 9 (Chín — giữ "chinh" cho giọng đọc nhẹ qua bộ khử ồn GTCRN)
+        "chín": .nine, "chính": .nine, "chinh": .nine,
         // 10 (Mười / Chục)
         "mười": .ten, "mươi": .ten, "chục": .ten,
         // J (Bồi / Ri)
-        "bồi": .jack, "bòi": .jack, "bôi": .jack, "bùi": .jack, "bổi": .jack, "ri": .jack, "gi": .jack,
+        "bồi": .jack, "bòi": .jack, "bôi": .jack, "bùi": .jack, "bổi": .jack, "ri": .jack,
         // Q (Đầm / Quy)
         "đầm": .queen, "đằm": .queen, "đàm": .queen, "đờm": .queen, "quy": .queen, "qui": .queen,
         // K (Già / Ca — hỗ trợ cả phụ âm gi->d miền Nam "dà/dạ")
-        "già": .king, "dà": .king, "dạ": .king, "da": .king, "gia": .king, "giả": .king, "ca": .king,
+        "già": .king, "dà": .king, "dạ": .king, "ca": .king,
         // Ẩn (Không / Ẩn / Bỏ / Úp)
         "ẩn": .hidden, "ảng": .hidden, "ản": .hidden, "ẩm": .hidden,
         "không": .hidden, "bỏ": .hidden, "úp": .hidden
     ]
+    
+    // Bảng ánh xạ Tầng 2: từ đồng âm phổ biến trong hội thoại/tạp âm -> bắt buộc độ tin cậy Zipformer cực cao!
+    private let looseCardWordMap: [String: PersonalVoiceCardLabel] = [
+        "xí": .ace, "ác": .ace,
+        "hay": .two,
+        "pa": .three,
+        "nằm": .five, "nam": .five,
+        "sau": .six, "sao": .six,
+        "bay": .seven,
+        "chí": .nine,
+        "gi": .jack,
+        "da": .king, "gia": .king, "giả": .king
+    ]
+    
+    private func builtInCardLabel(for word: String) -> (label: PersonalVoiceCardLabel, isLoose: Bool)? {
+        if let core = coreCardWordMap[word] {
+            return (core, false)
+        }
+        if let loose = looseCardWordMap[word] {
+            return (loose, true)
+        }
+        return nil
+    }
     
     // Danh sách từ đệm trò chuyện phổ biến tuyệt đối không tự học thành biệt danh lá bài
     private let blockedAliasWords: Set<String> = [
@@ -288,6 +359,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private let processingQueue = DispatchQueue(label: "com.trantuan.personalVoiceAI.dsp", qos: .userInteractive)
     #if canImport(SherpaOnnx)
     private var sileroVad: SherpaOnnxVoiceActivityDetectorWrapper? = nil
+    private var onlineDenoiser: SherpaOnnxOnlineSpeechDenoiserWrapper? = nil
     private var zipformerRecognizer: SherpaOnnxOfflineRecognizer? = nil
     #endif
     private var sileroPending512: [Float] = []
@@ -341,7 +413,9 @@ public final class PersonalVoiceAIService: ObservableObject {
     
     public init() {
         let savedSens = UserDefaults.standard.object(forKey: "personal_voice_ai_sensitivity") as? Int ?? PersonalAISensitivity.balanced.rawValue
-        self.sensitivity = PersonalAISensitivity(rawValue: savedSens) ?? .balanced
+        let resolvedSens = PersonalAISensitivity(rawValue: savedSens) ?? .balanced
+        self.sensitivity = resolvedSens
+        self.syncedSensitivity = resolvedSens
         
         self.fftSetup = vDSP_create_fftsetup(fftLog2N, FFTRadix(kFFTRadix2))
         buildDSPMatrices()
@@ -531,7 +605,28 @@ public final class PersonalVoiceAIService: ObservableObject {
                 vadLoaded = true
             }
             
-            // 2. Nạp 6000h Zipformer-vi INT8 (SherpaModel)
+            // 2. Nạp bộ khử ồn nơ-ron thời gian thực GTCRN (535 KB, ~3ms/gói 32ms -> không tăng độ trễ, lọc sạch quạt/phố/đập bài)
+            var denoiserLoaded = false
+            if let gtcrnPath = self.findBundleResource(name: "gtcrn_simple", ext: "onnx", dirs: ["SileroVAD", "SherpaModel"]),
+               FileManager.default.fileExists(atPath: gtcrnPath) {
+                let createdDenoiser: SherpaOnnxOnlineSpeechDenoiserWrapper = autoreleasepool {
+                    let gtcrnCfg = sherpaOnnxOfflineSpeechDenoiserGtcrnModelConfig(model: gtcrnPath)
+                    let modelCfg = sherpaOnnxOfflineSpeechDenoiserModelConfig(
+                        gtcrn: gtcrnCfg,
+                        numThreads: 1,
+                        provider: "cpu",
+                        debug: 0
+                    )
+                    var sdConfig = sherpaOnnxOnlineSpeechDenoiserConfig(model: modelCfg)
+                    return SherpaOnnxOnlineSpeechDenoiserWrapper(config: &sdConfig)
+                }
+                if createdDenoiser.impl != nil {
+                    self.onlineDenoiser = createdDenoiser
+                    denoiserLoaded = true
+                }
+            }
+            
+            // 3. Nạp 6000h Zipformer-vi INT8 (SherpaModel, hotwordsScore = 1.0 cân bằng nhạy mà không ép đoán nhầm dưới ồn)
             var zipLoaded = false
             if let encoder = self.findBundleResource(name: "encoder.int8", ext: "onnx", dirs: ["SherpaModel"]),
                let decoder = self.findBundleResource(name: "decoder", ext: "onnx", dirs: ["SherpaModel"]),
@@ -564,7 +659,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                         decodingMethod: useHotwords ? "modified_beam_search" : "greedy_search",
                         maxActivePaths: 4,
                         hotwordsFile: hwPath,
-                        hotwordsScore: useHotwords ? 1.5 : 0.0
+                        hotwordsScore: useHotwords ? 1.0 : 0.0
                     )
                     return SherpaOnnxOfflineRecognizer(config: &recConfig)
                 }
@@ -574,12 +669,14 @@ public final class PersonalVoiceAIService: ObservableObject {
             
             DispatchQueue.main.async {
                 self.isNeuralVadActive = vadLoaded
+                self.isNeuralDenoiserActive = denoiserLoaded
                 self.isZipformerReady = zipLoaded
                 self.refreshCalibrationSummary()
             }
             #else
             DispatchQueue.main.async {
                 self.isNeuralVadActive = false
+                self.isNeuralDenoiserActive = false
                 self.isZipformerReady = false
                 self.refreshCalibrationSummary()
             }
@@ -590,6 +687,14 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var isSileroVadLoadedOnQueue: Bool {
         #if canImport(SherpaOnnx)
         return self.sileroVad != nil
+        #else
+        return false
+        #endif
+    }
+    
+    private var isZipformerLoadedOnQueue: Bool {
+        #if canImport(SherpaOnnx)
+        return self.zipformerRecognizer != nil
         #else
         return false
         #endif
@@ -631,6 +736,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         #if canImport(SherpaOnnx)
         sileroVad?.reset()
         sileroVad?.clear()
+        onlineDenoiser?.reset()
         #endif
     }
     
@@ -846,10 +952,10 @@ public final class PersonalVoiceAIService: ObservableObject {
                       !rawWord.contains(" "),
                       !blockedAliasWords.contains(rawWord) else { continue }
                 // Không ghi đè từ mặc định của lá bài khác
-                if let builtIn = builtInCardWordMap[rawWord], builtIn != label {
+                if let builtIn = builtInCardLabel(for: rawWord), builtIn.label != label {
                     continue
                 }
-                if builtInCardWordMap[rawWord] == nil {
+                if builtInCardLabel(for: rawWord) == nil {
                     aliasVotes[rawWord, default: [:]][label, default: 0] += 1
                 }
             }
@@ -911,12 +1017,13 @@ public final class PersonalVoiceAIService: ObservableObject {
     private func baseQuietThreshold() -> Float {
         templateLock.lock()
         let p80 = calibratedIntraP80
+        let sens = syncedSensitivity
         templateLock.unlock()
         
         guard let intra = p80 else {
-            return sensitivity.maxAcceptedDistance
+            return sens.maxAcceptedDistance
         }
-        switch sensitivity {
+        switch sens {
         case .strict:
             return min(0.36, max(0.25, intra * 1.45))
         case .balanced:
@@ -941,7 +1048,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         let quietTh = baseQuietThreshold()
         let apply = {
             let coreBadge: String
-            if self.isZipformerReady && self.isNeuralVadActive {
+            if self.isZipformerReady && self.isNeuralVadActive && self.isNeuralDenoiserActive {
+                coreBadge = "🚀 AI 6000h + GTCRN + Silero ON"
+            } else if self.isZipformerReady && self.isNeuralVadActive {
                 coreBadge = "🚀 AI 6000h + Fast Silero ON"
             } else if self.isNeuralVadActive {
                 coreBadge = "🧠 Silero Neural ON"
@@ -1357,7 +1466,17 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         #if canImport(SherpaOnnx)
         guard let vad = self.sileroVad else { return }
-        sileroPending512.append(contentsOf: samples16k)
+        // Khử ồn nơ-ron GTCRN thời gian thực (535KB, ~3ms/gói 32ms) trước cả Silero VAD lẫn Zipformer-vi!
+        // OnlineSpeechDenoiser tự gom frameShift=256 mẫu liên tục -> không mất mẫu, không cần reset giữa các lá bài.
+        let feedSamples: [Float]
+        if let denoiser = self.onlineDenoiser {
+            let denoised = denoiser.run(samples: samples16k, sampleRate: 16000)
+            feedSamples = denoised.samples
+        } else {
+            feedSamples = samples16k
+        }
+        guard !feedSamples.isEmpty else { return }
+        sileroPending512.append(contentsOf: feedSamples)
         
         // Hệ số Butterworth High-Pass bậc 2 tại 180Hz @ 16kHz (Direct Form II Transposed)
         let b0: Float = 0.9512454212
@@ -1820,10 +1939,18 @@ public final class PersonalVoiceAIService: ObservableObject {
         return Array(samples[s0..<s1])
     }
     
-    // MARK: - 6000h Zipformer-vi Single-Word Decode (~21ms)
-    private func decodeWithZipformer(_ fullPiece: [Float]) -> String {
+    // MARK: - 6000h Zipformer-vi Single-Word Decode (~21ms) + Token Log-Prob Confidence
+    private struct ZipformerDecodeResult {
+        let text: String
+        let avgLogProb: Float
+        let hasLogProb: Bool
+    }
+    
+    private func decodeWithZipformer(_ fullPiece: [Float]) -> ZipformerDecodeResult {
         #if canImport(SherpaOnnx)
-        guard let rec = self.zipformerRecognizer, fullPiece.count >= frameSize else { return "" }
+        guard let rec = self.zipformerRecognizer, fullPiece.count >= frameSize else {
+            return ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
+        }
         var seg = fullPiece
         // Làm mượt 15ms hai đầu (240 mẫu) tránh cạnh bậc thang nhiễu nền gây méo phụ âm đầu
         let fade = min(seg.count / 4, 240)
@@ -1835,25 +1962,49 @@ public final class PersonalVoiceAIService: ObservableObject {
                 seg[seg.count - 1 - i] *= g
             }
         }
-        var maxAbs: Float = 0
-        vDSP_maxmgv(seg, 1, &maxAbs, vDSP_Length(seg.count))
-        let gain = min(Float(8.0), Float(0.50) / max(maxAbs, Float(1e-4)))
-        if abs(gain - 1.0) > 0.01 {
-            var g = gain
-            vDSP_vsmul(seg, 1, &g, &seg, 1, vDSP_Length(seg.count))
+        // Chuẩn hóa bền vững theo bách phân vị p95 + giới hạn mềm tanhf -> 1 cú đập bài/gõ bàn không bao giờ nén chìm tiếng đọc!
+        var absSampled: [Float] = []
+        absSampled.reserveCapacity((seg.count + 1) / 2)
+        var idx = 0
+        while idx < seg.count {
+            absSampled.append(abs(seg[idx]))
+            idx += 2
         }
+        absSampled.sort()
+        let p95Idx = min(absSampled.count - 1, max(0, Int(Float(absSampled.count - 1) * 0.95)))
+        let p95Amp = absSampled.isEmpty ? Float(0) : absSampled[p95Idx]
+        let gain = min(Float(10.0), Float(0.22) / max(p95Amp, Float(1e-4)))
+        let invCeil: Float = 1.0 / 0.92
+        for i in 0..<seg.count {
+            seg[i] = tanhf(seg[i] * gain * invCeil) * 0.92
+        }
+        
         let padCount = 2240 // 140ms đệm lặng đầu/đuôi giúp Zipformer căn chuẩn ranh giới âm tiết
         var padded = [Float](repeating: 0, count: padCount + seg.count + padCount)
         padded.replaceSubrange(padCount..<(padCount + seg.count), with: seg)
         
         let result = rec.decode(samples: padded, sampleRate: 16000)
-        return result.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawText = result.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokenCount = Int(result.result.pointee.count)
+        var sumLP: Float = 0
+        var validLP = 0
+        if tokenCount > 0, let lpPtr = result.result.pointee.ys_log_probs {
+            for i in 0..<tokenCount {
+                let v = lpPtr[i]
+                if v.isFinite {
+                    sumLP += v
+                    validLP += 1
+                }
+            }
+        }
+        let avgLP: Float = validLP > 0 ? (sumLP / Float(validLP)) : -9.9
+        return ZipformerDecodeResult(text: rawText, avgLogProb: avgLP, hasLogProb: validLP > 0)
         #else
-        return ""
+        return ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
         #endif
     }
     
-    // MARK: - Hybrid Decision Core: Training Capture & Live Recognition
+    // MARK: - Hybrid Decision Core v5: Training Capture & Noise-Proof Live Recognition
     private func processFinalUtterancePiece(
         fullPiece: [Float],
         recentNoise: [Float],
@@ -1862,8 +2013,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         isRejectClass: Bool,
         session: UUID
     ) {
-        // 1. Giải mã 1 từ bằng 6000h Zipformer-vi (~21ms) (bỏ qua nếu đang thu ô Bỏ qua)
-        let zipText: String = isRejectClass ? "" : decodeWithZipformer(fullPiece)
+        // 1. Giải mã 1 từ + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~21ms) (bỏ qua nếu đang thu ô Bỏ qua)
+        let zipRes: ZipformerDecodeResult = isRejectClass
+            ? ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
+            : decodeWithZipformer(fullPiece)
+        let zipText = zipRes.text
         let zipWords = zipText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         
         // 2. Cắt lõi gọn & trích xuất đặc trưng v4 (30 chiều + trọng số năng lượng/phụ âm đầu)
@@ -1893,7 +2047,9 @@ public final class PersonalVoiceAIService: ObservableObject {
                 outlierWarning = " (⚠️ hơi lệch các lần trước — nếu dính ồn hãy bấm Hoàn tác)"
             }
             
-            let singleZipWord: String? = (!label.isRejectClass && zipWords.count == 1) ? zipWords[0] : nil
+            // Chỉ ghi nhận biệt danh Zipformer khi bản ghi train có độ tin cậy hợp lý (tránh học rác khi thu dính ồn)
+            let goodZipForAlias = (!zipRes.hasLogProb || zipRes.avgLogProb >= -2.00)
+            let singleZipWord: String? = (!label.isRejectClass && zipWords.count == 1 && goodZipForAlias) ? zipWords[0] : nil
             let pcmData = encodeInt16PCM(trimmedV4)
             let template = VoiceFeatureTemplateV4(
                 id: UUID().uuidString,
@@ -1917,7 +2073,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             
             var zipNote = ""
             if let zw = singleZipWord {
-                if builtInCardWordMap[zw] == nil && !blockedAliasWords.contains(zw) {
+                if builtInCardLabel(for: zw) == nil && !blockedAliasWords.contains(zw) {
                     zipNote = " • đã học phát âm \"\(zw)\""
                 } else {
                     zipNote = " • nghe \"\(zw)\""
@@ -1934,7 +2090,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (LIVE FAST HYBRID) ---
+        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (LIVE NOISE-PROOF HYBRID v5) ---
         if !isSileroVadLoadedOnQueue, let feat = featV4, feat.voicedCoreFrames < 1 {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
@@ -1942,6 +2098,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             return
         }
+        
+        let sens = currentSensitivitySnapshot()
+        let zipReady = isZipformerLoadedOnQueue
         
         // Tính điểm Personal AI v4 (nếu người dùng có thu mẫu)
         let v4Outcome: V4ClassifyOutcome? = featV4.flatMap {
@@ -1954,8 +2113,14 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // A. Kiểm tra lớp 15 `🛡️ Bỏ qua` do người dùng tự train
-        let isBuiltInExactCard = (zipWords.count == 1 && builtInCardWordMap[zipWords[0]] != nil)
-        if let v4 = v4Outcome, v4.rejectedByNegativeClass && !isBuiltInExactCard {
+        let builtInSingle = (zipWords.count == 1) ? builtInCardLabel(for: zipWords[0]) : nil
+        let isHighConfBuiltIn: Bool = {
+            guard let match = builtInSingle else { return false }
+            guard zipRes.hasLogProb else { return true }
+            let minLP = match.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
+            return zipRes.avgLogProb >= minLP
+        }()
+        if let v4 = v4Outcome, v4.rejectedByNegativeClass && !isHighConfBuiltIn {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
                 self.lastDistance = v4.distance
@@ -1964,9 +2129,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // B. Chặn câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm) — chỉ ngoại lệ nếu v4 khớp cực sát <= 0.16!
+        // B. Chặn câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm)
         if zipWords.count >= 2 {
-            if let v4 = v4Outcome, v4.accepted, let lbl = v4.label, v4.distance <= 0.16 && v4.margin >= 0.08 {
+            if let v4 = v4Outcome,
+               v4.accepted,
+               let lbl = v4.label,
+               v4.trainedCardLabelCount >= 4,
+               v4.distance <= 0.14 && v4.margin >= 0.10 {
                 emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4*", session: session)
             } else {
                 DispatchQueue.main.async {
@@ -1978,38 +2147,89 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // C. Ưu tiên cao nhất: Khớp chính xác 1 từ trên 6000h Zipformer-vi (bảng chuẩn 3 miền hoặc biệt danh tự học khi train!)
+        // C. Ưu tiên cao nhất: 6000h Zipformer-vi + Cổng xác suất ys_log_probs 2 tầng (chặn 100% ảo giác tạp âm!)
+        var lowConfidenceReason: String? = nil
         if zipWords.count == 1 {
             let word = zipWords[0]
-            templateLock.lock()
-            let aliasMatch = learnedAliases[word]
-            templateLock.unlock()
-            
-            if let zipLabel = builtInCardWordMap[word] ?? aliasMatch {
-                let agreesV4 = (v4Outcome?.label == zipLabel)
-                let conf = agreesV4 ? 99 : 95
-                let dist = agreesV4 ? (v4Outcome?.distance ?? 0.04) : 0.05
-                emitAcceptedCard(label: zipLabel, confidence: conf, distance: dist, sourceTag: "6000h:\(word)", session: session)
-                return
+            if let builtIn = builtInSingle {
+                let minLP = builtIn.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
+                if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
+                    let agreesV4 = (v4Outcome?.label == builtIn.label)
+                    let conf: Int
+                    if agreesV4 {
+                        conf = 99
+                    } else if zipRes.hasLogProb {
+                        // Quy đổi logProb (-1.8..0.0) sang thang 72..98% trực quan
+                        let q = max(0.0, min(1.0, 1.0 + zipRes.avgLogProb / 2.2))
+                        conf = max(72, min(98, Int(round(72.0 + q * 26.0))))
+                    } else {
+                        conf = 95
+                    }
+                    let dist = agreesV4 ? (v4Outcome?.distance ?? 0.04) : 0.05
+                    emitAcceptedCard(label: builtIn.label, confidence: conf, distance: dist, sourceTag: "6000h:\(word)", session: session)
+                    return
+                } else {
+                    lowConfidenceReason = String(format: "Mơ hồ do tạp âm (\"%@\", lp=%.2f < %.2f)", word, zipRes.avgLogProb, minLP)
+                }
+            } else {
+                // Biệt danh tự học từ mẫu train (vd đọc "ẩn" -> Zipformer nghe "à"):
+                // Bắt buộc ĐỒNG THỜI đạt logProb >= -1.50 VÀ khớp sát mẫu giọng thật của chính lá đó (<= 0.18) -> chặn 100% "2/3/8 + ồn -> à"!
+                templateLock.lock()
+                let aliasMatch = learnedAliases[word]
+                templateLock.unlock()
+                if let aliasLabel = aliasMatch {
+                    let passAliasLP = (!zipRes.hasLogProb || zipRes.avgLogProb >= -1.50)
+                    let exactLabelDist = featV4.flatMap {
+                        computePersonalV4Distance(
+                            rawFeatures: $0.flatData,
+                            frameWeights: $0.frameWeights,
+                            frameCount: $0.frameCount,
+                            forLabel: aliasLabel
+                        )
+                    }
+                    if passAliasLP, let dLbl = exactLabelDist, dLbl <= 0.18 {
+                        let conf = max(85, min(98, Int(round((1.0 - dLbl / 0.30) * 100.0))))
+                        emitAcceptedCard(label: aliasLabel, confidence: conf, distance: dLbl, sourceTag: "6000h+v4:\(word)", session: session)
+                        return
+                    } else {
+                        lowConfidenceReason = String(
+                            format: "Chặn biệt danh ồn (\"%@\", lp=%.2f, d=%.2f)",
+                            word,
+                            zipRes.avgLogProb,
+                            exactLabelDist ?? 1.0
+                        )
+                    }
+                }
             }
         }
         
-        // D. Dự phòng thông minh bằng Personal AI v4 (khi quạt mạnh / nói cực nhanh làm Zipformer nghe chệch 1 từ, hoặc máy thiếu model Zipformer)
+        // D. Dự phòng Personal AI v4:
+        //    - Khi Zipformer 6000h đang hoạt động: KHÓA CHẶT chống đoán mò tạp âm (chỉ mở nếu đã train >= 4 lá thật,
+        //      không nâng trần snrLift, không dùng biên ảo 1 lá, và ở chế độ Chặt thì tắt hẳn!).
+        //    - Khi máy thiếu model Zipformer: giữ nguyên hoạt động độc lập của Personal AI v4.
         if let v4 = v4Outcome, v4.accepted, let lbl = v4.label {
-            // Nếu Zipformer 6000h đã nghe rõ thành 1 từ tiếng Việt khác không phải tên bài (vd "buồn", "thôi", "ừ")
-            // thì yêu cầu v4 phải khớp cực chặt (chống 100% OOV lọt qua!)
-            let zipHeardOtherWord = (zipWords.count == 1 && !zipWords[0].isEmpty)
-            let passStrictOovGuard = !zipHeardOtherWord || (v4.distance <= 0.34 && v4.margin >= 0.035)
-            if passStrictOovGuard {
+            if zipReady {
+                let maxAllowedD = sens.branchDMaxDistanceWhenZipReady
+                let minAllowedM = sens.branchDMinMarginWhenZipReady
+                if maxAllowedD > 0,
+                   v4.trainedCardLabelCount >= 4,
+                   v4.distance <= maxAllowedD,
+                   v4.margin >= minAllowedM {
+                    emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4", session: session)
+                    return
+                }
+            } else {
                 emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4", session: session)
                 return
             }
         }
         
-        // E. Loại bỏ sạch mọi tạp âm / từ ngoài lề
+        // E. Loại bỏ sạch mọi tạp âm / từ ngoài lề / kết quả mơ hồ
         let reason: String
-        if !zipText.isEmpty {
-            reason = "Ngoài 14 lá (\"\(zipText)\")"
+        if let lowConf = lowConfidenceReason {
+            reason = lowConf
+        } else if !zipText.isEmpty {
+            reason = String(format: "Ngoài 14 lá (\"%@\", lp=%.2f)", zipText, zipRes.avgLogProb)
         } else if let v4 = v4Outcome {
             reason = v4.rejectReason
         } else {
@@ -2408,12 +2628,43 @@ public final class PersonalVoiceAIService: ObservableObject {
         return best
     }
     
+    /// Tính khoảng cách Cosine DTW v4 trực tiếp tới 1 lá bài cụ thể (dùng để xác thực biệt danh tự học chống tạp âm!)
+    private func computePersonalV4Distance(
+        rawFeatures: [Float],
+        frameWeights: [Float],
+        frameCount: Int,
+        forLabel label: PersonalVoiceCardLabel
+    ) -> Float? {
+        templateLock.lock()
+        let list = normTemplatesByLabel[label] ?? []
+        let mean = speakerMean
+        let std = speakerStd
+        let pMed = speakerPitchMedian
+        let pStd = speakerPitchStd
+        templateLock.unlock()
+        
+        guard !list.isEmpty else { return nil }
+        let queryUnit = buildUnitCosineVectorsV4(rawFeatures, frameCount: frameCount, mean: mean, std: std, pitchMedian: pMed, pitchStd: pStd)
+        var best: Float = 2.0
+        for tpl in list {
+            let ratio = Float(max(frameCount, tpl.frameCount)) / Float(max(1, min(frameCount, tpl.frameCount)))
+            if ratio > 3.0 { continue }
+            let d = computeWeightedCosineDTW(
+                a: queryUnit, weightsA: frameWeights, countA: frameCount,
+                b: tpl.unitVectors, weightsB: tpl.frameWeights, countB: tpl.frameCount
+            )
+            if d < best { best = d }
+        }
+        return best < 2.0 ? best : nil
+    }
+    
     private struct V4ClassifyOutcome {
         let accepted: Bool
         let label: PersonalVoiceCardLabel?
         let confidence: Int
         let distance: Float
         let margin: Float
+        let trainedCardLabelCount: Int
         let rejectedByNegativeClass: Bool
         let rejectReason: String
     }
@@ -2431,6 +2682,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         let pMed = speakerPitchMedian
         let pStd = speakerPitchStd
         let intraP80 = calibratedIntraP80
+        let sens = syncedSensitivity
         templateLock.unlock()
         
         let queryUnit = buildUnitCosineVectorsV4(rawFeatures, frameCount: frameCount, mean: mean, std: std, pitchMedian: pMed, pitchStd: pStd)
@@ -2465,8 +2717,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         guard !cardScores.isEmpty else { return nil }
         cardScores.sort { $0.score < $1.score }
         
+        let evaluatedCardCount = cardScores.count
         let best = cardScores[0]
-        let secondScore: Float = cardScores.count > 1 ? cardScores[1].score : (best.score + 0.25)
+        let secondScore: Float = evaluatedCardCount > 1 ? cardScores[1].score : (best.score + 0.25)
         let margin = secondScore - best.score
         let maxDist = effectiveThreshold(forNoiseFraction: noiseFraction)
         
@@ -2485,27 +2738,30 @@ public final class PersonalVoiceAIService: ObservableObject {
             if bestReject <= best.score + 0.04 {
                 return V4ClassifyOutcome(
                     accepted: false, label: nil, confidence: 0, distance: best.score, margin: margin,
+                    trainedCardLabelCount: evaluatedCardCount,
                     rejectedByNegativeClass: true,
                     rejectReason: String(format: "Giống mẫu Bỏ qua (rej=%.2f vs %.2f)", bestReject, best.score)
                 )
             }
         }
         
-        let clearWinnerBonus: Float = (cardScores.count >= 2 && margin >= 0.09) ? 0.04 : 0.0
+        let clearWinnerBonus: Float = (evaluatedCardCount >= 2 && margin >= 0.09) ? 0.04 : 0.0
         let finalMaxDist = min(0.64, maxDist + clearWinnerBonus)
         if best.score > finalMaxDist {
             return V4ClassifyOutcome(
                 accepted: false, label: best.label, confidence: 0, distance: best.score, margin: margin,
+                trainedCardLabelCount: evaluatedCardCount,
                 rejectedByNegativeClass: false,
                 rejectReason: String(format: "Ngoài bộ train (d=%.2f > %.2f)", best.score, finalMaxDist)
             )
         }
         
         let exactMatchFloor: Float = (intraP80 ?? 0.20) * 1.15
-        let minMargin = sensitivity.minTopMargin
-        if cardScores.count >= 2 && best.score > exactMatchFloor && margin < minMargin {
+        let minMargin = sens.minTopMargin
+        if evaluatedCardCount >= 2 && best.score > exactMatchFloor && margin < minMargin {
             return V4ClassifyOutcome(
                 accepted: false, label: best.label, confidence: 0, distance: best.score, margin: margin,
+                trainedCardLabelCount: evaluatedCardCount,
                 rejectedByNegativeClass: false,
                 rejectReason: String(format: "Lời nói ngoài mơ hồ (biên %.2f < %.2f)", margin, minMargin)
             )
@@ -2516,7 +2772,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         let conf = Int(round((0.60 * distQuality + 0.40 * marginQuality) * 100.0))
         return V4ClassifyOutcome(
             accepted: true, label: best.label, confidence: max(1, min(99, conf)),
-            distance: best.score, margin: margin, rejectedByNegativeClass: false, rejectReason: ""
+            distance: best.score, margin: margin, trainedCardLabelCount: evaluatedCardCount,
+            rejectedByNegativeClass: false, rejectReason: ""
         )
     }
     
