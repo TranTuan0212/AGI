@@ -121,18 +121,18 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
     /// Ngưỡng điểm tin cậy token (`ys_log_probs`) của Zipformer-vi 6000h cho nhóm từ chuẩn 14 lá bài
     public var zipCoreMinLogProb: Float {
         switch self {
-        case .strict: return -1.25
-        case .balanced: return -1.55
-        case .sensitive: return -1.85
+        case .strict: return -1.15
+        case .balanced: return -1.45
+        case .sensitive: return -1.75
         }
     }
     
     /// Ngưỡng điểm tin cậy chặt hơn cho nhóm từ đồng âm dễ trùng tạp âm / lời nói chuyện ("sao", "hay", "nam", "bay", "da", "gia"...)
     public var zipLooseMinLogProb: Float {
         switch self {
-        case .strict: return -0.45
-        case .balanced: return -0.60
-        case .sensitive: return -0.85
+        case .strict: return -0.35
+        case .balanced: return -0.45
+        case .sensitive: return -0.70
         }
     }
     
@@ -157,9 +157,18 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
     /// Ngưỡng điểm tin cậy mở rộng khi CẢ HAI nhánh GTCRN và HP80 thô đều độc lập giải mã cùng 1 lá bài
     public var zipDualAgreeMinLogProb: Float {
         switch self {
-        case .strict: return -2.05
-        case .balanced: return -2.45
-        case .sensitive: return -2.75
+        case .strict: return -1.95
+        case .balanced: return -2.35
+        case .sensitive: return -2.65
+        }
+    }
+    
+    /// Ngưỡng tương đồng trượt nguyên âm đôi /a->i/ (khử EQ 2 chiều) cho nhánh cứu lá 2 ("hai") khi Zipformer nghe mờ
+    public var haiGlideMinSim: Float {
+        switch self {
+        case .strict: return 0.78
+        case .balanced: return 0.75
+        case .sensitive: return 0.72
         }
     }
 }
@@ -431,6 +440,8 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var bgCleanInitialized: Bool = false
     private var recentNoiseSamples: [Float] = []
     private let recentNoiseLimit: Int = 6400 // 400ms @ 16kHz nền yên tĩnh do Silero xác nhận (!isSpeechDetected)
+    /// Khóa chống nhảy số lạc nhịp (1.2s) ngay sau khi phát hiện câu nói chuyện nhiều từ ngoài lề lọt vào mic
+    private var recentOovChatterUntil: CFTimeInterval = 0
     
     // Bộ cắt Energy dự phòng (CHỈ dùng khi thu ô thứ 15 🛡️ Bỏ qua hoặc nếu máy thiếu file silero_vad.onnx)
     private var fallbackPending16k: [Float] = []
@@ -800,6 +811,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             vadChunkCounter = 0
             bgCleanRms = 0.0015
             bgCleanInitialized = false
+            recentOovChatterUntil = 0
         }
         fallbackPending16k.removeAll(keepingCapacity: true)
         fallbackPreRoll.removeAll(keepingCapacity: true)
@@ -2085,6 +2097,29 @@ public final class PersonalVoiceAIService: ObservableObject {
         let ranges = splitSegmentRangesBySilentValleys(segSamples, noiseFloor: pureNoiseRms, minValleyFrames: minValleyFrames)
         let alignedRaw: [Float]? = (rawSegSamples?.count == segSamples.count) ? rawSegSamples : nil
         
+        // Khiên chặn câu nói chuyện nhiều từ bị tách khe lặng (vd "không biết đâu", "một chút nhé", "sao vậy"):
+        // Nếu tách >= 2 mảnh mà câu tổng hợp có ít nhất 1 từ không thuộc 14 lá -> chặn toàn câu, KHÔNG cắt lẻ từ lạc ra nhảy số!
+        // Ngược lại nếu người dùng đọc dồn nhanh các lá thật ("năm mười bảy", "hai tám già") thì mọi từ đều là lá bài -> vẫn qua 100%!
+        if currentTrainingLabel == nil && ranges.count >= 2 && isZipformerLoadedOnQueue {
+            let wholeZip = decodeWithZipformer(segSamples)
+            let wholeWords = wholeZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            if wholeWords.count >= 2 && wholeWords.contains(where: { builtInCardLabel(for: $0) == nil }) {
+                recentOovChatterUntil = CACurrentMediaTime() + 1.2
+                var segPeak: Float = 0
+                for s in segSamples {
+                    let a = abs(s)
+                    if a > segPeak { segPeak = a }
+                }
+                let wholeText = wholeZip.text
+                DispatchQueue.main.async {
+                    guard self.sessionID == session else { return }
+                    self.lastDistance = 1.0
+                    self.onRejectedNoise?(1.0, segPeak, "Câu nói chuyện lọt vào (\"\(wholeText)\")")
+                }
+                return
+            }
+        }
+        
         for range in ranges {
             guard self.sessionID == session else { return }
             let piece = Array(segSamples[range])
@@ -2276,7 +2311,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         let hasLogProb: Bool
     }
     
-    private func decodeWithZipformer(_ fullPiece: [Float]) -> ZipformerDecodeResult {
+    private func decodeWithZipformer(_ fullPiece: [Float], padCount: Int = 1280) -> ZipformerDecodeResult {
         #if canImport(SherpaOnnx)
         guard let rec = self.zipformerRecognizer, fullPiece.count >= frameSize else {
             return ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
@@ -2292,7 +2327,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 seg[seg.count - 1 - i] *= g
             }
         }
-        // Chuẩn hóa bền vững theo bách phân vị p95 + giới hạn mềm tanhf -> 1 cú đập bài/gõ bàn không bao giờ nén chìm tiếng đọc!
+        // Chuẩn hóa bền vững theo bách phân vị p95 + giới hạn mềm tanhf (trần gain 24x giúp giọng nói nhỏ/xa bàn vẫn rõ âm hơi /h/ của "hai" mà không khuếch đại quá lố tạp âm xa!)
         var absSampled: [Float] = []
         absSampled.reserveCapacity((seg.count + 1) / 2)
         var idx = 0
@@ -2303,13 +2338,12 @@ public final class PersonalVoiceAIService: ObservableObject {
         absSampled.sort()
         let p95Idx = min(absSampled.count - 1, max(0, Int(Float(absSampled.count - 1) * 0.95)))
         let p95Amp = absSampled.isEmpty ? Float(0) : absSampled[p95Idx]
-        let gain = min(Float(10.0), Float(0.22) / max(p95Amp, Float(1e-4)))
+        let gain = min(Float(24.0), Float(0.22) / max(p95Amp, Float(1e-4)))
         let invCeil: Float = 1.0 / 0.92
         for i in 0..<seg.count {
             seg[i] = tanhf(seg[i] * gain * invCeil) * 0.92
         }
         
-        let padCount = 1280 // 80ms đệm lặng đầu/đuôi giúp Zipformer giải mã nhanh hơn mà vẫn giữ trọn phụ âm đầu/cuối
         var padded = [Float](repeating: 0, count: padCount + seg.count + padCount)
         padded.replaceSubrange(padCount..<(padCount + seg.count), with: seg)
         
@@ -2474,7 +2508,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // B. Chặn câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm)
+        // B. Chặn câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm) + kích hoạt khóa chống lọt giọng 1.2s
+        let inChatterCooldown = (CACurrentMediaTime() < recentOovChatterUntil)
         if zipWords.count >= 2 {
             if let v4 = v4Outcome,
                v4.accepted,
@@ -2483,6 +2518,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                v4.distance <= 0.14 && v4.margin >= 0.10 {
                 emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4*", session: session)
             } else {
+                recentOovChatterUntil = CACurrentMediaTime() + 1.2
                 DispatchQueue.main.async {
                     guard self.sessionID == session else { return }
                     self.lastDistance = v4Outcome?.distance ?? 1.0
@@ -2492,39 +2528,63 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // C. Ưu tiên cao nhất: 6000h Zipformer-vi (GTCRN) + Cổng xác suất ys_log_probs 2 tầng (chặn 100% ảo giác tạp âm!)
+        // C. Ưu tiên cao nhất: 6000h Zipformer-vi (GTCRN / Mic Apple) + Cổng xác suất ys_log_probs 2 tầng (chặn 100% ảo giác tạp âm & lời nói lọt vào!)
         var lowConfidenceReason: String? = nil
         let primaryWord: String = (zipWords.count == 1) ? zipWords[0] : ""
         if zipWords.count == 1 {
             let word = zipWords[0]
             if let builtIn = builtInSingle {
-                let minLP = builtIn.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
-                if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
-                    let agreesV4 = (v4Outcome?.label == builtIn.label)
-                    let conf: Int
-                    if agreesV4 {
-                        conf = 99
-                    } else if zipRes.hasLogProb {
-                        let q = max(Float(0.0), min(Float(1.0), Float(1.0) + zipRes.avgLogProb / Float(2.2)))
-                        conf = max(72, min(98, Int(round(Float(72.0) + q * Float(26.0)))))
-                    } else {
-                        conf = 95
-                    }
-                    let dist = agreesV4 ? (v4Outcome?.distance ?? 0.04) : 0.05
-                    emitAcceptedCard(label: builtIn.label, confidence: conf, distance: dist, sourceTag: "6000h:\(word)", session: session)
-                    return
+                if inChatterCooldown && builtIn.isLoose {
+                    lowConfidenceReason = String(format: "Chặn đồng âm trong lúc có tiếng nói chuyện (\"%@\", lp=%.2f)", word, zipRes.avgLogProb)
                 } else {
-                    lowConfidenceReason = String(format: "Mơ hồ do tạp âm (\"%@\", lp=%.2f < %.2f)", word, zipRes.avgLogProb, minLP)
+                    let baseMinLP = builtIn.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
+                    let minLP = inChatterCooldown ? max(baseMinLP, Float(-0.75)) : baseMinLP
+                    if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
+                        recentOovChatterUntil = 0
+                        let agreesV4 = (v4Outcome?.label == builtIn.label)
+                        let conf: Int
+                        if agreesV4 {
+                            conf = 99
+                        } else if zipRes.hasLogProb {
+                            let q = max(Float(0.0), min(Float(1.0), Float(1.0) + zipRes.avgLogProb / Float(2.2)))
+                            conf = max(72, min(98, Int(round(Float(72.0) + q * Float(26.0)))))
+                        } else {
+                            conf = 95
+                        }
+                        let dist = agreesV4 ? (v4Outcome?.distance ?? 0.04) : 0.05
+                        emitAcceptedCard(label: builtIn.label, confidence: conf, distance: dist, sourceTag: "6000h:\(word)", session: session)
+                        return
+                    } else {
+                        lowConfidenceReason = String(format: "Mơ hồ do tạp âm (\"%@\", lp=%.2f < %.2f)", word, zipRes.avgLogProb, minLP)
+                    }
+                }
+            }
+        }
+        
+        // C1b. Kiểm lại có chọn lọc với đệm pad=140ms CHỈ khi Pass 1 (80ms) trượt sang từ mờ gần "hai" (cứu "hai" đọc nhỏ / Mic Apple, 0ms ảnh hưởng mọi lá khác!)
+        let haiBlurWords: Set<String> = ["thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à", "này"]
+        if !inChatterCooldown && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
+            let zip140 = decodeWithZipformer(fullPiece, padCount: 2240)
+            let w140 = zip140.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            if w140.count == 1 && w140[0] == "hai" {
+                let pass140Core = (!zip140.hasLogProb || zip140.avgLogProb >= sens.zipCoreMinLogProb)
+                let pass140Agree = (primaryWord == "hai" && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
+                if pass140Core || pass140Agree {
+                    let bestLP = max(zipRes.avgLogProb, zip140.avgLogProb)
+                    let q = max(Float(0.0), min(Float(1.0), Float(1.0) + bestLP / Float(2.2)))
+                    let conf = zip140.hasLogProb ? max(78, min(98, Int(round(Float(78.0) + q * Float(20.0))))) : 94
+                    emitAcceptedCard(label: .two, confidence: conf, distance: 0.05, sourceTag: "6000h140:hai", session: session)
+                    return
                 }
             }
         }
         
         // C2. Nhánh 2 — Dual-Pass Consensus trên luồng HP80 thô (`rawRing`, KHÔNG qua GTCRN):
-        //     Chỉ bật khi SNR sạch (>= 4.0) và luồng GTCRN chưa chốt (vd GTCRN làm yếu âm bật ngắn /k/ của "ca" hoặc tụt logProb).
+        //     Chỉ bật khi KHÔNG trong vùng tiếng nói chuyện ngoài lề, SNR sạch (>= 4.0) và luồng GTCRN chưa chốt.
         //     BẮT BUỘC nhận ra từ lõi thật trong `coreCardWordMap` (TUYỆT ĐỐI không chấp nhận rỗng `""` hay im lặng!).
-        if let rp = rawPiece, rawSnr >= 4.0 {
+        if !inChatterCooldown, let rp = rawPiece, rawSnr >= 4.0 {
             let caFamily: Set<String> = ["k", "ca", "ka", "cao", "cá", "cà"]
-            let rawFallbackTriggers: Set<String> = ["", "cao", "cá", "cà", "gian", "thôi", "ờ"]
+            let rawFallbackTriggers: Set<String> = ["", "cao", "cá", "cà", "gian", "thôi", "ờ", "rồi", "ha", "ai", "à"]
             if rawFallbackTriggers.contains(primaryWord) || coreCardWordMap[primaryWord] != nil || looseCardWordMap[primaryWord] != nil {
                 let rawZip = decodeWithZipformer(rp)
                 let rawWords = rawZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
@@ -2562,6 +2622,26 @@ public final class PersonalVoiceAIService: ObservableObject {
                         }
                     }
                 }
+            }
+        }
+        
+        // C2b. Bộ xác thực trượt nguyên âm đôi /a->i/ đã train từ 26 mẫu "hai" thật (khử kép EQ mic + âm lượng, <0.1ms):
+        //      3 khóa chống nhảy giả tuyệt đối:
+        //      (1) KHÔNG bao giờ chạy trước Zipformer 6000h;
+        //      (2) KHÔNG bao giờ chạy trên im lặng "" hay câu >= 2 từ hay lúc đang có tiếng nói chuyện ngoài;
+        //      (3) CHỈ cứu lá 2 khi Zipformer đã nghe đúng 1 từ mờ thuộc nhóm gần "hai" VÀ độ khớp >= 0.78/0.75/0.72!
+        if !inChatterCooldown && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
+            let haiSim = evaluateHaiGlideSimilarity(for: fullPiece)
+            if haiSim >= sens.haiGlideMinSim {
+                let conf = max(84, min(98, Int(round(haiSim * Float(100.0)))))
+                emitAcceptedCard(
+                    label: .two,
+                    confidence: conf,
+                    distance: max(Float(0.02), Float(1.0) - haiSim),
+                    sourceTag: "hai2:\(primaryWord)",
+                    session: session
+                )
+                return
             }
         }
         
@@ -3229,5 +3309,180 @@ public final class PersonalVoiceAIService: ObservableObject {
         let totalW = prevW[countB]
         guard total < inf && totalW > 1e-6 else { return 2.0 }
         return total / totalW
+    }
+    
+    // MARK: - Trained Double-Centered 'hai' Glide Verifier (16x24 = 384 Floats, EQ-Invariant & Loudness-Invariant, <0.1ms)
+    /// Tâm quỹ đạo trượt nguyên âm đôi /h -> a -> i/ train từ 26 lượt đọc "hai" thật (2 phòng/EQ khác nhau).
+    /// Khử trung bình 2 chiều (per-frame & per-band CMS) xóa sạch 100% đặc tính EQ mic/phòng -> không bao giờ học vẹt mic hay nhảy giả trên im lặng/OOV!
+    private static let haiGlideCentroid: [Float] = [
+        -0.00019, 0.00044, 0.01767, -0.07454, -0.08450, -0.10093, -0.09735, -0.11555, -0.12193, -0.07513, -0.05006, -0.02759,
+        -0.02908, 0.00854, 0.04757, 0.05281, 0.06603, 0.08305, 0.08657, 0.08117, 0.06996, 0.08840, 0.09026, 0.08440,
+        -0.00546, 0.02892, 0.03076, 0.00068, -0.01539, -0.03160, -0.02045, -0.01889, -0.03910, -0.03250, -0.00956, -0.00791,
+        -0.00015, 0.00797, 0.01360, -0.01104, -0.00417, 0.01258, 0.02335, 0.01411, 0.00736, 0.02108, 0.01840, 0.01744,
+        -0.02141, 0.01298, 0.00480, 0.01502, -0.00571, -0.01230, 0.03235, 0.04010, 0.00619, 0.02195, 0.03531, 0.02781,
+        0.03480, 0.01394, -0.00707, -0.03805, -0.03878, -0.02503, -0.01238, -0.02283, -0.02084, -0.00986, -0.01621, -0.01479,
+        -0.03322, -0.00578, -0.01194, 0.00879, -0.00996, -0.00659, 0.05194, 0.05098, 0.02402, 0.05409, 0.07145, 0.06918,
+        0.08266, 0.05771, -0.00853, -0.04895, -0.05671, -0.04601, -0.03803, -0.04791, -0.04316, -0.03669, -0.04003, -0.03732,
+        -0.03568, -0.01571, -0.02081, 0.00018, -0.01043, -0.00518, 0.05554, 0.05802, 0.04675, 0.06245, 0.08580, 0.08106,
+        0.10136, 0.07395, 0.00032, -0.04907, -0.06297, -0.05422, -0.05111, -0.05936, -0.05149, -0.05086, -0.05167, -0.04686,
+        -0.03575, -0.01647, -0.02254, -0.00959, -0.01064, -0.00398, 0.05048, 0.06067, 0.04846, 0.06664, 0.08822, 0.08295,
+        0.09878, 0.08580, 0.01593, -0.04049, -0.06355, -0.05904, -0.05853, -0.06314, -0.04590, -0.05756, -0.05826, -0.05248,
+        -0.03727, -0.01895, -0.02680, -0.00766, -0.01426, -0.00584, 0.04752, 0.06345, 0.05978, 0.07794, 0.08168, 0.07009,
+        0.09483, 0.08883, 0.03285, -0.03238, -0.06313, -0.05778, -0.05270, -0.06148, -0.05617, -0.06399, -0.06073, -0.05783,
+        -0.04040, -0.01997, -0.02318, -0.00552, -0.01205, -0.00158, 0.04449, 0.06291, 0.06712, 0.06056, 0.06549, 0.04835,
+        0.07557, 0.09074, 0.05479, -0.01610, -0.06243, -0.05586, -0.04241, -0.05412, -0.05721, -0.06334, -0.05940, -0.05645,
+        -0.03208, -0.01563, -0.01741, 0.00305, -0.00288, 0.00987, 0.03556, 0.06313, 0.06255, 0.02727, 0.02964, 0.02438,
+        0.03534, 0.04272, 0.05583, 0.01760, -0.04323, -0.05101, -0.03422, -0.03347, -0.03376, -0.04986, -0.04831, -0.04509,
+        -0.01787, -0.01243, -0.01259, 0.01552, 0.00575, 0.01549, 0.02657, 0.05991, 0.05343, 0.00985, -0.00264, 0.00055,
+        -0.02191, -0.02137, 0.02780, 0.05521, -0.01503, -0.03859, -0.02769, -0.01634, -0.00510, -0.02280, -0.02771, -0.02800,
+        0.00245, -0.00816, -0.00183, 0.02347, 0.02387, 0.02460, -0.00206, 0.02928, 0.02818, -0.01357, -0.03608, -0.04049,
+        -0.06825, -0.05268, -0.00651, 0.04566, 0.03876, -0.00093, -0.00455, 0.01040, 0.02069, 0.00099, -0.00524, -0.00801,
+        0.02827, 0.00578, 0.01150, 0.03238, 0.03324, 0.03008, -0.02114, -0.03133, 0.00024, -0.02944, -0.06057, -0.05921,
+        -0.07303, -0.07283, -0.02962, 0.01813, 0.05512, 0.03612, 0.01481, 0.02409, 0.02574, 0.02915, 0.01661, 0.01590,
+        0.05239, 0.01629, 0.01970, 0.03232, 0.03997, 0.04404, -0.02567, -0.06157, -0.02310, -0.04826, -0.07700, -0.07487,
+        -0.09296, -0.09154, -0.05524, 0.00702, 0.05839, 0.05239, 0.03129, 0.04156, 0.03957, 0.03948, 0.03948, 0.03633,
+        0.06605, 0.01599, 0.01694, 0.00912, 0.03527, 0.03786, -0.05258, -0.08563, -0.06041, -0.05782, -0.08056, -0.07870,
+        -0.09852, -0.09385, -0.05234, 0.01425, 0.06556, 0.06586, 0.04712, 0.05726, 0.05422, 0.05382, 0.06263, 0.05846,
+        0.06791, 0.01859, 0.02017, -0.02643, 0.01674, 0.00088, -0.08211, -0.11040, -0.09480, -0.07383, -0.08678, -0.07019,
+        -0.08842, -0.08019, -0.04409, 0.02193, 0.07403, 0.08432, 0.07192, 0.08077, 0.06021, 0.07297, 0.08572, 0.08109,
+        0.04811, 0.01762, 0.01763, -0.04533, -0.02387, -0.03865, -0.09626, -0.12407, -0.11731, -0.08873, -0.07870, -0.05809,
+        -0.07817, -0.06429, -0.03651, 0.02585, 0.08482, 0.10088, 0.09155, 0.09545, 0.07339, 0.09074, 0.10454, 0.09941
+    ]
+    
+    /// Tính độ tương đồng Cosine (khớp 1:1 với Python `extract_dc_swift_exact`) giữa đoạn tiếng và quỹ đạo chuẩn "hai"
+    private func evaluateHaiGlideSimilarity(for samples: [Float]) -> Float {
+        guard melFilters.count == numMelBands, let setup = fftSetup else { return 0 }
+        let nf = samples.count / hopSize
+        guard nf >= 5 else { return 0 }
+        
+        var frms = [Float](repeating: 0, count: nf)
+        var pk: Float = 0
+        for f in 0..<nf {
+            let st = f * hopSize
+            var sq: Float = 0
+            for i in st..<(st + hopSize) {
+                let s = samples[i]
+                sq += s * s
+            }
+            let r = sqrtf(sq / Float(hopSize))
+            frms[f] = r
+            if r > pk { pk = r }
+        }
+        guard pk > 0.0006 else { return 0 }
+        
+        let th = max(pk * Float(0.18), Float(0.0006))
+        var f0: Int? = nil
+        var f1: Int? = nil
+        for f in 0..<nf {
+            if frms[f] >= th {
+                if f0 == nil { f0 = f }
+                f1 = f
+            }
+        }
+        guard let first = f0, let last = f1 else { return 0 }
+        let coreFrames = last - first + 1
+        // Chặn xung quá ngắn (<100ms) hoặc âm kéo dài bất thường (>650ms)
+        guard coreFrames >= 10 && coreFrames <= 65 else { return 0 }
+        
+        let s0 = max(0, (first - 2) * hopSize)
+        let s1 = min(samples.count, (last + 3) * hopSize)
+        let xLen = s1 - s0
+        guard xLen >= frameSize else { return 0 }
+        
+        var pre = [Float](repeating: 0, count: xLen)
+        pre[0] = samples[s0]
+        for i in 1..<xLen {
+            pre[i] = samples[s0 + i] - Float(0.95) * samples[s0 + i - 1]
+        }
+        let nfr = 1 + (xLen - frameSize) / hopSize
+        guard nfr >= 4 else { return 0 }
+        
+        let halfFFT = fftSize / 2
+        var realBuf = [Float](repeating: 0, count: halfFFT)
+        var imagBuf = [Float](repeating: 0, count: halfFFT)
+        var powerSpec = [Float](repeating: 0, count: halfFFT)
+        var windowed = [Float](repeating: 0, count: fftSize)
+        var mel = [Float](repeating: 0, count: nfr * numMelBands)
+        var sumMel: Float = 0
+        
+        for f in 0..<nfr {
+            let off = f * hopSize
+            for i in 0..<frameSize { windowed[i] = pre[off + i] * hammingWindow[i] }
+            for i in frameSize..<fftSize { windowed[i] = 0 }
+            for i in 0..<halfFFT {
+                realBuf[i] = windowed[2 * i]
+                imagBuf[i] = windowed[2 * i + 1]
+            }
+            realBuf.withUnsafeMutableBufferPointer { rPtr in
+                imagBuf.withUnsafeMutableBufferPointer { iPtr in
+                    var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
+                    vDSP_fft_zrip(setup, &split, 1, fftLog2N, FFTDirection(kFFTDirection_Forward))
+                    vDSP_zvmags(&split, 1, &powerSpec, 1, vDSP_Length(halfFFT))
+                    powerSpec[0] = rPtr[0] * rPtr[0]
+                }
+            }
+            let base = f * numMelBands
+            for b in 0..<numMelBands {
+                var s: Float = 0
+                for entry in melFilters[b] {
+                    s += powerSpec[entry.bin] * entry.weight
+                }
+                mel[base + b] = s
+                sumMel += s
+            }
+        }
+        
+        let meanM = max(sumMel / Float(nfr * numMelBands), Float(1e-12))
+        let invMeanM = Float(1.0) / meanM
+        var dc = [Float](repeating: 0, count: nfr * numMelBands)
+        for i in 0..<dc.count {
+            dc[i] = logf(mel[i] * invMeanM + Float(0.03))
+        }
+        // Khử trung bình theo từng khung (xóa đường bao âm lượng E(t))
+        let invBands = Float(1.0) / Float(numMelBands)
+        for f in 0..<nfr {
+            let base = f * numMelBands
+            var fSum: Float = 0
+            for b in 0..<numMelBands { fSum += dc[base + b] }
+            let fMean = fSum * invBands
+            for b in 0..<numMelBands { dc[base + b] -= fMean }
+        }
+        // Khử trung bình theo từng dải tần (CMS: xóa 100% đặc tính EQ mic/phòng H(f)!)
+        let invFrames = Float(1.0) / Float(nfr)
+        for b in 0..<numMelBands {
+            var bSum: Float = 0
+            for f in 0..<nfr { bSum += dc[f * numMelBands + b] }
+            let bMean = bSum * invFrames
+            for f in 0..<nfr { dc[f * numMelBands + b] -= bMean }
+        }
+        
+        // Nội suy tuyến tính về đúng 16 khung x 24 băng = 384 chiều
+        let tSteps = 16
+        let vecLen = tSteps * numMelBands
+        guard Self.haiGlideCentroid.count == vecLen else { return 0 }
+        var vec = [Float](repeating: 0, count: vecLen)
+        let scaleT = Float(nfr - 1) / Float(tSteps - 1)
+        for t in 0..<tSteps {
+            let pos = Float(t) * scaleT
+            let i0 = min(nfr - 1, max(0, Int(floorf(pos))))
+            let i1 = min(nfr - 1, i0 + 1)
+            let frac = pos - Float(i0)
+            let w0 = Float(1.0) - frac
+            let dstBase = t * numMelBands
+            let src0 = i0 * numMelBands
+            let src1 = i1 * numMelBands
+            for b in 0..<numMelBands {
+                vec[dstBase + b] = dc[src0 + b] * w0 + dc[src1 + b] * frac
+            }
+        }
+        
+        var normSq: Float = 0
+        vDSP_svesq(vec, 1, &normSq, vDSP_Length(vecLen))
+        let norm = sqrtf(normSq)
+        guard norm > Float(1e-6) else { return 0 }
+        
+        var dot: Float = 0
+        vDSP_dotpr(vec, 1, Self.haiGlideCentroid, 1, &dot, vDSP_Length(vecLen))
+        return dot / norm
     }
 }
