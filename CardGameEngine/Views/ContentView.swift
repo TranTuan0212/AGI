@@ -428,6 +428,25 @@ struct VoiceOnlyControlView: View {
             }
             .buttonStyle(PlainButtonStyle())
             
+            // Chọn nhanh phản hồi âm thanh ngay trên màn Giọng Nói (Ting 0ms không khóa mic / Đọc lá bài / Tắt)
+            HStack(spacing: 6) {
+                ForEach(VoiceFeedbackMode.allCases) { mode in
+                    let isSelected = (viewModel.voiceFeedbackMode == mode)
+                    Button(action: {
+                        viewModel.voiceFeedbackMode = mode
+                    }) {
+                        Text(mode.shortTitle)
+                            .font(.system(size: 10.5, weight: isSelected ? .bold : .semibold))
+                            .foregroundColor(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(isSelected ? Color.blue : Color(.secondarySystemBackground))
+                            .cornerRadius(10)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+            }
+            
             // Action Buttons Row (Hoàn tác - KHÔNG THẤY / VÁN MỚI - Làm mới)
             HStack(spacing: 8) {
                 // Hoàn tác

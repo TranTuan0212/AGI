@@ -220,7 +220,7 @@ public class GameViewModel: ObservableObject {
            let savedFeedback = VoiceFeedbackMode(rawValue: UserDefaults.standard.integer(forKey: "voice_feedback_mode")) {
             self.voiceFeedbackMode = savedFeedback
         } else {
-            self.voiceFeedbackMode = .speakCard
+            self.voiceFeedbackMode = .ting
         }
         if UserDefaults.standard.object(forKey: "announce_results_enabled") != nil {
             self.announceResultsEnabled = UserDefaults.standard.bool(forKey: "announce_results_enabled")

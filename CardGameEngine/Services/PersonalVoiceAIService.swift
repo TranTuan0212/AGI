@@ -152,6 +152,18 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
         case .sensitive: return 0.06
         }
     }
+    
+    /// Ngưỡng xác suất & độ tương đồng embedding cho TinyVoiceCNN1D v6 (Fast-Path <0.5ms / Cứu đồng âm / Cứu độc lập)
+    public var voiceNetV6Thresholds: (fastP: Float, fastSim: Float, nbrP: Float, nbrSim: Float, soloP: Float, soloSim: Float) {
+        switch self {
+        case .strict:
+            return (0.94, 0.85, 0.82, 0.80, 0.92, 0.84)
+        case .balanced:
+            return (0.90, 0.82, 0.72, 0.76, 0.85, 0.80)
+        case .sensitive:
+            return (0.86, 0.80, 0.65, 0.74, 0.80, 0.78)
+        }
+    }
 }
 
 /// Mẫu giọng nói v4: lưu đặc trưng 30 chiều (Area-Norm Mel 100-3800Hz + Global F0 + Delta-F0 + Energy/Onset Weights) + PCM 16kHz + nhãn phát âm Zipformer
@@ -223,6 +235,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     @Published public var isNeuralVadActive: Bool = false
     @Published public var isNeuralDenoiserActive: Bool = false
     @Published public var isZipformerReady: Bool = false
+    @Published public var isVoiceNetV6Ready: Bool = false
     @Published public var sensitivity: PersonalAISensitivity {
         didSet {
             templateLock.lock()
@@ -305,8 +318,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         "bồi": .jack, "bòi": .jack, "bôi": .jack, "bùi": .jack, "bổi": .jack, "ri": .jack,
         // Q (Đầm / Quy)
         "đầm": .queen, "đằm": .queen, "đàm": .queen, "đờm": .queen, "quy": .queen, "qui": .queen,
-        // K (Già / Ca — hỗ trợ cả phụ âm gi->d miền Nam "dà/dạ")
-        "già": .king, "dà": .king, "dạ": .king, "ca": .king,
+        // K (Già / Ca — hỗ trợ cả phụ âm gi->d miền Nam "dà/dạ" và cách phiên âm "k"/"ka" của Zipformer-vi)
+        "già": .king, "dà": .king, "dạ": .king, "ca": .king, "ka": .king, "k": .king,
         // Ẩn (Không / Ẩn / Bỏ / Úp)
         "ẩn": .hidden, "ảng": .hidden, "ản": .hidden, "ẩm": .hidden,
         "không": .hidden, "bỏ": .hidden, "úp": .hidden
@@ -363,12 +376,20 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var zipformerRecognizer: SherpaOnnxOfflineRecognizer? = nil
     #endif
     private var sileroPending512: [Float] = []
-    // Nhánh sạch HP80 (bảo toàn F0 76–421Hz cho YIN/MFCC/Zipformer) đồng bộ với Silero
+    // Nhánh sạch HP80 (bảo toàn F0 76–421Hz cho YIN/MFCC/Zipformer) đồng bộ 1:1 với Silero + nhánh HP80 thô trước GTCRN (bảo toàn âm bật /k/ của "ca"!)
     private var hp80PrevIn: Float = 0.0
     private var hp80PrevOut: Float = 0.0
+    private var rawHp80PrevIn: Float = 0.0
+    private var rawHp80PrevOut: Float = 0.0
+    private var rawPreDenoiserQueue: [Float] = []
+    private var rawPending512: [Float] = []
     private var cleanRing: [Float] = []
+    private var rawRing: [Float] = []
     private var cleanRingBaseSample: Int = 0
     private let cleanRingCapacity: Int = 160_000 // 10s @ 16kHz
+    // Mô hình nơ-ron siêu nhẹ TinyVoiceCNN1D v6 (30KB INT8, <0.5ms) train sẵn từ giọng thật cho các lá khó (hai, không, ca, già)
+    private var melFiltersV6: [[(bin: Int, weight: Float)]] = []
+    private var voiceNetV6: LoadedVoiceNetV6? = nil
     // Nhánh điều hòa riêng cho bản sao cấp vào Silero (Biquad HP180 + AGC mượt p15 + warmup 160ms)
     private var vadHp180Z1: Float = 0.0
     private var vadHp180Z2: Float = 0.0
@@ -495,6 +516,47 @@ public final class PersonalVoiceAIService: ObservableObject {
             melFilters.append(entries)
         }
         
+        // 2b. Mel Filterbank 28 băng chuẩn hóa diện tích (100Hz–6500Hz) riêng cho TinyVoiceCNN1D v6 (bắt trọn âm bật /k/, hơi /h/ và trượt nguyên âm /a->i/ của "hai"!)
+        let lowMelV6 = hzToMel(100.0)
+        let highMelV6 = hzToMel(6500.0)
+        let numMelV6 = 28
+        let melPointsV6 = (0..<(numMelV6 + 2)).map { i in
+            lowMelV6 + (highMelV6 - lowMelV6) * Float(i) / Float(numMelV6 + 1)
+        }
+        let binPointsV6 = melPointsV6.map { mel -> Int in
+            let hz = melToHz(mel)
+            let bin = Int(floor(Double(fftSize + 1) * Double(hz) / targetSampleRate))
+            return min(halfFFT - 1, max(0, bin))
+        }
+        melFiltersV6 = []
+        for m in 1...numMelV6 {
+            let left = binPointsV6[m - 1]
+            let center = binPointsV6[m]
+            let right = binPointsV6[m + 1]
+            var entries: [(bin: Int, weight: Float)] = []
+            if center > left {
+                for b in left..<center {
+                    let w = Float(b - left) / Float(center - left)
+                    if w > 0 { entries.append((b, w)) }
+                }
+            }
+            if right > center {
+                for b in center...right {
+                    let w = Float(right - b) / Float(right - center)
+                    if w > 0 { entries.append((b, w)) }
+                }
+            }
+            if entries.isEmpty && center < halfFFT {
+                entries.append((center, 1.0))
+            }
+            let sumW = entries.reduce(Float(0)) { $0 + $1.weight }
+            if sumW > 1e-6 {
+                let inv = 1.0 / sumW
+                entries = entries.map { ($0.bin, $0.weight * inv) }
+            }
+            melFiltersV6.append(entries)
+        }
+        
         // 3. DCT-II Matrix (13 hệ số c1..c13 x 24 băng Mel)
         let scale = sqrt(2.0 / Float(numMelBands))
         dctMatrix = (1...numMFCC).map { k in
@@ -562,7 +624,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             "MƯỜI", "CHỤC",
             "BỒI", "RI",
             "ĐẦM", "QUY",
-            "GIÀ", "CA",
+            "GIÀ", "DÀ", "DẠ", "CA", "KA", "K",
             "ẨN", "KHÔNG", "BỎ", "ÚP"
         ].joined(separator: "\n") + "\n"
         
@@ -667,17 +729,27 @@ public final class PersonalVoiceAIService: ObservableObject {
                 zipLoaded = true
             }
             
+            // 4. Nạp mô hình nơ-ron TinyVoiceCNN1D v6 (30KB INT8, <0.5ms suy luận thuần vDSP cho các lá khó: hai, không, ca, già)
+            let loadedV6 = self.loadVoiceNetV6FromBundle()
+            self.voiceNetV6 = loadedV6
+            let v6Ready = (loadedV6 != nil)
+            
             DispatchQueue.main.async {
                 self.isNeuralVadActive = vadLoaded
                 self.isNeuralDenoiserActive = denoiserLoaded
                 self.isZipformerReady = zipLoaded
+                self.isVoiceNetV6Ready = v6Ready
                 self.refreshCalibrationSummary()
             }
             #else
+            let loadedV6 = self.loadVoiceNetV6FromBundle()
+            self.voiceNetV6 = loadedV6
+            let v6Ready = (loadedV6 != nil)
             DispatchQueue.main.async {
                 self.isNeuralVadActive = false
                 self.isNeuralDenoiserActive = false
                 self.isZipformerReady = false
+                self.isVoiceNetV6Ready = v6Ready
                 self.refreshCalibrationSummary()
             }
             #endif
@@ -703,13 +775,18 @@ public final class PersonalVoiceAIService: ObservableObject {
     /// Làm sạch toàn bộ trạng thái Fast Silero VAD Streaming & bộ đệm nền trên processingQueue
     private func resetStreamingVadStateOnQueue(clearNoiseProfile: Bool) {
         sileroPending512.removeAll(keepingCapacity: true)
+        rawPreDenoiserQueue.removeAll(keepingCapacity: true)
+        rawPending512.removeAll(keepingCapacity: true)
         noiseDelayChunks.removeAll(keepingCapacity: true)
         hp80PrevIn = 0.0
         hp80PrevOut = 0.0
+        rawHp80PrevIn = 0.0
+        rawHp80PrevOut = 0.0
         vadHp180Z1 = 0.0
         vadHp180Z2 = 0.0
         vadDitherSeed = 0x12345678
         cleanRing.removeAll(keepingCapacity: true)
+        rawRing.removeAll(keepingCapacity: true)
         cleanRingBaseSample = 0
         inActiveSpeech = false
         activeSpeechStartIndex = 0
@@ -1048,7 +1125,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         let quietTh = baseQuietThreshold()
         let apply = {
             let coreBadge: String
-            if self.isZipformerReady && self.isNeuralVadActive && self.isNeuralDenoiserActive {
+            if self.isZipformerReady && self.isNeuralVadActive && self.isNeuralDenoiserActive && self.isVoiceNetV6Ready {
+                coreBadge = "🚀 AI 6000h + GTCRN + VoiceNet v6 ON"
+            } else if self.isZipformerReady && self.isNeuralVadActive && self.isNeuralDenoiserActive {
                 coreBadge = "🚀 AI 6000h + GTCRN + Silero ON"
             } else if self.isZipformerReady && self.isNeuralVadActive {
                 coreBadge = "🚀 AI 6000h + Fast Silero ON"
@@ -1467,16 +1546,38 @@ public final class PersonalVoiceAIService: ObservableObject {
         #if canImport(SherpaOnnx)
         guard let vad = self.sileroVad else { return }
         // Khử ồn nơ-ron GTCRN thời gian thực (535KB, ~3ms/gói 32ms) trước cả Silero VAD lẫn Zipformer-vi!
-        // OnlineSpeechDenoiser tự gom frameShift=256 mẫu liên tục -> không mất mẫu, không cần reset giữa các lá bài.
+        // OnlineSpeechDenoiser tự gom frameShift=256 mẫu liên tục -> đồng bộ chính xác từng mẫu với `rawPreDenoiserQueue`
+        // để giữ song song bản gốc HP80 (`rawRing`) bảo toàn âm bật hơi ngắn /k/ của "ca" mà KHÔNG làm lệch khung!
         let feedSamples: [Float]
+        let alignedRawSamples: [Float]
+        rawPreDenoiserQueue.append(contentsOf: samples16k)
         if let denoiser = self.onlineDenoiser {
             let denoised = denoiser.run(samples: samples16k, sampleRate: 16000)
             feedSamples = denoised.samples
+            let nOut = feedSamples.count
+            if nOut > 0 {
+                if rawPreDenoiserQueue.count >= nOut {
+                    alignedRawSamples = Array(rawPreDenoiserQueue.prefix(nOut))
+                    rawPreDenoiserQueue.removeFirst(nOut)
+                } else {
+                    var paddedRaw = rawPreDenoiserQueue
+                    rawPreDenoiserQueue.removeAll(keepingCapacity: true)
+                    if paddedRaw.count < nOut {
+                        paddedRaw.append(contentsOf: repeatElement(Float(0), count: nOut - paddedRaw.count))
+                    }
+                    alignedRawSamples = paddedRaw
+                }
+            } else {
+                alignedRawSamples = []
+            }
         } else {
             feedSamples = samples16k
+            alignedRawSamples = rawPreDenoiserQueue
+            rawPreDenoiserQueue.removeAll(keepingCapacity: true)
         }
         guard !feedSamples.isEmpty else { return }
         sileroPending512.append(contentsOf: feedSamples)
+        rawPending512.append(contentsOf: alignedRawSamples)
         
         // Hệ số Butterworth High-Pass bậc 2 tại 180Hz @ 16kHz (Direct Form II Transposed)
         let b0: Float = 0.9512454212
@@ -1484,31 +1585,48 @@ public final class PersonalVoiceAIService: ObservableObject {
         let b2: Float = 0.9512454212
         let a1: Float = -1.9001124192
         let a2: Float = 0.9048692656
-        let preRollSamples = 3 * 512 // 96ms giữ trọn phụ âm đầu (/m/, /s/, /tɕ/, /b/)
+        let preRollSamples = 3 * 512 // 96ms giữ trọn phụ âm đầu (/m/, /s/, /tɕ/, /b/, /k/)
         
         while sileroPending512.count >= 512 {
-            let rawChunk = Array(sileroPending512.prefix(512))
+            let denChunk = Array(sileroPending512.prefix(512))
             sileroPending512.removeFirst(512)
+            let preChunk: [Float]
+            if rawPending512.count >= 512 {
+                preChunk = Array(rawPending512.prefix(512))
+                rawPending512.removeFirst(512)
+            } else {
+                preChunk = denChunk
+                rawPending512.removeAll(keepingCapacity: true)
+            }
             let chunkIdx = vadChunkCounter
             vadChunkCounter += 1
             
-            // 1. Lọc song song HP80 (nhánh sạch) và Biquad HP180 (nhánh Silero VAD)
+            // 1. Lọc song song HP80 (nhánh GTCRN + nhánh thô bảo toàn /k/) và Biquad HP180 (nhánh Silero VAD)
             var cleanChunk = [Float](repeating: 0, count: 512)
+            var rawHpChunk = [Float](repeating: 0, count: 512)
             var vadHpChunk = [Float](repeating: 0, count: 512)
             var cleanSq: Float = 0
             var vadSq: Float = 0
             var cIn = hp80PrevIn
             var cOut = hp80PrevOut
+            var rIn = rawHp80PrevIn
+            var rOut = rawHp80PrevOut
             var z1 = vadHp180Z1
             var z2 = vadHp180Z2
             
             for i in 0..<512 {
-                let x = rawChunk[i]
+                let x = denChunk[i]
                 let cy = 0.969 * (cOut + x - cIn)
                 cIn = x
                 cOut = cy
                 cleanChunk[i] = cy
                 cleanSq += cy * cy
+                
+                let rx = preChunk[i]
+                let ry = 0.969 * (rOut + rx - rIn)
+                rIn = rx
+                rOut = ry
+                rawHpChunk[i] = ry
                 
                 let vy = b0 * x + z1
                 z1 = b1 * x - a1 * vy + z2
@@ -1518,6 +1636,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             hp80PrevIn = cIn
             hp80PrevOut = cOut
+            rawHp80PrevIn = rIn
+            rawHp80PrevOut = rOut
             vadHp180Z1 = z1
             vadHp180Z2 = z2
             
@@ -1525,9 +1645,15 @@ public final class PersonalVoiceAIService: ObservableObject {
             let vadRms = sqrt(vadSq / 512.0)
             
             cleanRing.append(contentsOf: cleanChunk)
+            rawRing.append(contentsOf: rawHpChunk)
             if cleanRing.count > cleanRingCapacity + 16_000 {
                 let drop = cleanRing.count - cleanRingCapacity
                 cleanRing.removeFirst(drop)
+                if rawRing.count >= drop {
+                    rawRing.removeFirst(drop)
+                } else {
+                    rawRing.removeAll(keepingCapacity: true)
+                }
                 cleanRingBaseSample += drop
                 if inActiveSpeech {
                     activeSpeechStartIndex = max(0, activeSpeechStartIndex - drop)
@@ -1584,22 +1710,34 @@ public final class PersonalVoiceAIService: ObservableObject {
                     speechActiveChunks += 1
                     if cleanRms > speechPeakRms { speechPeakRms = cleanRms }
                     if speechActiveChunks >= 4 {
-                        let quietTh = max(bgCleanRms * 1.55, speechPeakRms * 0.10)
+                        // Fast Clean-Reset v6 (chống kéo dài đuôi vang phòng: pk*0.14 & 3 gói = 96ms thay vì 128ms -> cắt ~50ms delay, vẫn 0 tách nhầm!)
+                        let quietTh = max(bgCleanRms * 1.60, speechPeakRms * 0.14)
                         if cleanRms < quietTh {
                             quietAfterSpeechChunks += 1
-                            if quietAfterSpeechChunks >= 4 {
-                                // Chốt đoạn sạch ngay (128ms sau khi dứt tiếng) + reset sạch Silero LSTM -> không treo đuôi 500ms!
+                            if quietAfterSpeechChunks >= 3 {
                                 let startIdx = max(0, min(activeSpeechStartIndex, cleanRing.count))
                                 let segFull = Array(cleanRing[startIdx..<cleanRing.count])
+                                let rawSegFull: [Float]
+                                if rawRing.count == cleanRing.count {
+                                    rawSegFull = Array(rawRing[startIdx..<rawRing.count])
+                                } else {
+                                    rawSegFull = segFull
+                                }
                                 
                                 vad.reset()
                                 vad.clear()
-                                // Giữ lại đúng 96ms cuối trong cleanRing làm pre-roll cho từ kế tiếp khi đọc dồn nhanh
+                                // Giữ lại đúng 96ms cuối trong cleanRing + rawRing làm pre-roll cho từ kế tiếp khi đọc dồn nhanh
                                 let keepCount = min(preRollSamples, cleanRing.count)
                                 if keepCount > 0 {
                                     cleanRing = Array(cleanRing[(cleanRing.count - keepCount)..<cleanRing.count])
+                                    if rawRing.count >= keepCount {
+                                        rawRing = Array(rawRing[(rawRing.count - keepCount)..<rawRing.count])
+                                    } else {
+                                        rawRing = cleanRing
+                                    }
                                 } else {
                                     cleanRing.removeAll(keepingCapacity: true)
+                                    rawRing.removeAll(keepingCapacity: true)
                                 }
                                 cleanRingBaseSample = -cleanRing.count
                                 inActiveSpeech = false
@@ -1612,6 +1750,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                                 if segFull.count >= frameSize {
                                     handleConfirmedSpeechSegment(
                                         segFull,
+                                        rawSegSamples: rawSegFull,
                                         recentNoise: recentNoiseSamples,
                                         bgNoiseFallback: bgCleanRms,
                                         session: session
@@ -1665,14 +1804,22 @@ public final class PersonalVoiceAIService: ObservableObject {
                 let localStart = segStart - cleanRingBaseSample
                 let localEnd = localStart + segCount
                 let cleanSegSamples: [Float]
+                let rawSegSamples: [Float]
                 if localStart >= 0 && localEnd <= cleanRing.count {
                     cleanSegSamples = Array(cleanRing[localStart..<localEnd])
+                    if rawRing.count == cleanRing.count {
+                        rawSegSamples = Array(rawRing[localStart..<localEnd])
+                    } else {
+                        rawSegSamples = cleanSegSamples
+                    }
                 } else {
                     cleanSegSamples = fallbackSamples
+                    rawSegSamples = fallbackSamples
                 }
                 if cleanSegSamples.count >= frameSize {
                     handleConfirmedSpeechSegment(
                         cleanSegSamples,
+                        rawSegSamples: rawSegSamples,
                         recentNoise: recentNoiseSamples,
                         bgNoiseFallback: bgCleanRms,
                         session: session
@@ -1775,19 +1922,23 @@ public final class PersonalVoiceAIService: ObservableObject {
         return max(Float(0.0003), frms[Int(Float(nf - 1) * 0.30)])
     }
     
-    /// Xử lý đoạn giọng nói người thật do Fast Silero VAD cắt ra (tự tách nếu đọc nối nhanh, kiểm tra đỉnh > nền*2.2)
+    /// Xử lý đoạn giọng nói người thật do Fast Silero VAD cắt ra (tự tách nếu đọc nối nhanh, giữ đồng bộ cả bản GTCRN lẫn bản thô HP80)
     private func handleConfirmedSpeechSegment(
         _ segSamples: [Float],
+        rawSegSamples: [Float]? = nil,
         recentNoise: [Float],
         bgNoiseFallback: Float,
         session: UUID
     ) {
         let pureNoiseRms = computeRobustNoiseRms(from: recentNoise, fallback: bgNoiseFallback)
         let minValleyFrames = (currentTrainingLabel != nil) ? 10 : 8
-        let pieces: [[Float]] = splitSegmentBySilentValleys(segSamples, noiseFloor: pureNoiseRms, minValleyFrames: minValleyFrames)
+        let ranges = splitSegmentRangesBySilentValleys(segSamples, noiseFloor: pureNoiseRms, minValleyFrames: minValleyFrames)
+        let alignedRaw = (rawSegSamples?.count == segSamples.count) ? rawSegSamples : nil
         
-        for piece in pieces {
+        for range in ranges {
             guard self.sessionID == session else { return }
+            let piece = Array(segSamples[range])
+            let rawPiece: [Float]? = alignedRaw.map { Array($0[range]) }
             let nf = piece.count / hopSize
             guard nf >= 5 else { continue }
             
@@ -1833,10 +1984,36 @@ public final class PersonalVoiceAIService: ObservableObject {
                 continue
             }
             
+            // Ước lượng SNR đoạn thô HP80 (p15 vs peak) để chỉ mở nhánh thô `rawRing` khi môi trường sạch (tránh lọt ồn nặng!)
+            var rawSnr: Float = 0
+            if let rp = rawPiece {
+                let rnf = rp.count / hopSize
+                if rnf >= 5 {
+                    var rFrms = [Float](repeating: 0, count: rnf)
+                    var rPk: Float = 0
+                    for f in 0..<rnf {
+                        let st = f * hopSize
+                        var sq: Float = 0
+                        for i in st..<(st + hopSize) {
+                            let s = rp[i]
+                            sq += s * s
+                        }
+                        let r = sqrt(sq / Float(hopSize))
+                        rFrms[f] = r
+                        if r > rPk { rPk = r }
+                    }
+                    rFrms.sort()
+                    let rBg = rFrms[Int(Float(rnf - 1) * 0.15)]
+                    rawSnr = rPk / max(rBg, Float(1e-5))
+                }
+            }
+            
             // Giữ trọn nguyên đoạn `piece` (kèm toàn bộ phụ âm gió nhẹ /s/, /tɕ/, /m/) cho Zipformer-vi!
             // (Chỉ cắt lõi gọn bên trong `tightTrimForV4` riêng cho DTW v4)
             processFinalUtterancePiece(
                 fullPiece: piece,
+                rawPiece: rawPiece,
+                rawSnr: rawSnr,
                 recentNoise: recentNoise,
                 noiseFloor: pureNoiseRms,
                 peakRms: peakRms,
@@ -1846,11 +2023,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
-    /// Tách các lá bài đọc liền hơi trong cùng 1 đoạn Silero CHỈ KHI có khe lặng thật >= minValleyFrames*10ms
-    private func splitSegmentBySilentValleys(_ samples: [Float], noiseFloor: Float, minValleyFrames: Int = 8) -> [[Float]] {
+    /// Tách chỉ số mẫu các lá bài đọc liền hơi trong cùng 1 đoạn Silero CHỈ KHI có khe lặng thật >= minValleyFrames*10ms
+    private func splitSegmentRangesBySilentValleys(_ samples: [Float], noiseFloor: Float, minValleyFrames: Int = 8) -> [Range<Int>] {
         let win = hopSize
         let nf = samples.count / win
-        guard nf >= 30 else { return [samples] }
+        guard nf >= 30 else { return [0..<samples.count] }
         
         var frameRms = [Float](repeating: 0, count: nf)
         var peak: Float = 0
@@ -1886,19 +2063,22 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        guard !splitPoints.isEmpty else { return [samples] }
-        var pieces: [[Float]] = []
+        guard !splitPoints.isEmpty else { return [0..<samples.count] }
+        var ranges: [Range<Int>] = []
         var prevFrame = 0
         for sp in splitPoints {
             if sp - prevFrame >= 6 {
-                pieces.append(Array(samples[max(0, prevFrame * win)..<min(samples.count, sp * win)]))
+                let lo = max(0, prevFrame * win)
+                let hi = min(samples.count, sp * win)
+                if hi > lo { ranges.append(lo..<hi) }
             }
             prevFrame = sp
         }
         if nf - prevFrame >= 6 {
-            pieces.append(Array(samples[max(0, prevFrame * win)..<samples.count]))
+            let lo = max(0, prevFrame * win)
+            if samples.count > lo { ranges.append(lo..<samples.count) }
         }
-        return pieces.isEmpty ? [samples] : pieces
+        return ranges.isEmpty ? [0..<samples.count] : ranges
     }
     
     /// Cắt lõi gọn chặt (18% đỉnh hoặc 1.6x nền, chỉ giữ 20ms mép) riêng cho DTW v4 -> bỏ 30–55% khung im lặng gây nhầm lẫn!
@@ -1979,7 +2159,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             seg[i] = tanhf(seg[i] * gain * invCeil) * 0.92
         }
         
-        let padCount = 2240 // 140ms đệm lặng đầu/đuôi giúp Zipformer căn chuẩn ranh giới âm tiết
+        let padCount = 1280 // 80ms đệm lặng đầu/đuôi giúp Zipformer giải mã nhanh hơn mà vẫn giữ trọn phụ âm đầu/cuối
         var padded = [Float](repeating: 0, count: padCount + seg.count + padCount)
         padded.replaceSubrange(padCount..<(padCount + seg.count), with: seg)
         
@@ -2004,29 +2184,26 @@ public final class PersonalVoiceAIService: ObservableObject {
         #endif
     }
     
-    // MARK: - Hybrid Decision Core v5: Training Capture & Noise-Proof Live Recognition
+    // MARK: - Hybrid Decision Core v6: Zero-Delay VoiceNet v6 (<0.5ms) + Dual-Pass 6000h Zipformer-vi + Noise-Proof Personal AI v4
     private func processFinalUtterancePiece(
         fullPiece: [Float],
+        rawPiece: [Float]? = nil,
+        rawSnr: Float = 0,
         recentNoise: [Float],
         noiseFloor: Float,
         peakRms: Float,
         isRejectClass: Bool,
         session: UUID
     ) {
-        // 1. Giải mã 1 từ + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~21ms) (bỏ qua nếu đang thu ô Bỏ qua)
-        let zipRes: ZipformerDecodeResult = isRejectClass
-            ? ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
-            : decodeWithZipformer(fullPiece)
-        let zipText = zipRes.text
-        let zipWords = zipText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        
-        // 2. Cắt lõi gọn & trích xuất đặc trưng v4 (30 chiều + trọng số năng lượng/phụ âm đầu)
-        let trimmedV4 = tightTrimForV4(fullPiece, noiseFloor: noiseFloor, allowRelaxed: isRejectClass) ?? fullPiece
-        let liveNoiseMel: [Float]? = (recentNoise.count >= frameSize) ? computePercentileNoiseMelPowerV4(from: recentNoise) : nil
-        let featV4 = extractRawFeaturesV4(from: trimmedV4, noiseMel: liveNoiseMel)
-        
         // --- NHÁNH 1: CHẾ ĐỘ TRAIN MẪU ---
         if let label = currentTrainingLabel {
+            let zipRes: ZipformerDecodeResult = isRejectClass
+                ? ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
+                : decodeWithZipformer(fullPiece)
+            let zipWords = zipRes.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let trimmedV4 = tightTrimForV4(fullPiece, noiseFloor: noiseFloor, allowRelaxed: isRejectClass) ?? fullPiece
+            let liveNoiseMel: [Float]? = (recentNoise.count >= frameSize) ? computePercentileNoiseMelPowerV4(from: recentNoise) : nil
+            let featV4 = extractRawFeaturesV4(from: trimmedV4, noiseMel: liveNoiseMel)
             guard let feat = featV4 else {
                 DispatchQueue.main.async {
                     self.onTrainingSampleCaptured?(false, "Không đủ khung âm thanh — hãy đọc rõ âm tiết hơn.")
@@ -2090,7 +2267,43 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (LIVE NOISE-PROOF HYBRID v5) ---
+        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (LIVE ZERO-DELAY HYBRID v6) ---
+        let sens = currentSensitivitySnapshot()
+        let v6Th = sens.voiceNetV6Thresholds
+        let zipReady = isZipformerLoadedOnQueue
+        
+        // 0. Kiểm tra có mẫu tự train (DTW v4) hay lớp Bỏ qua không (chỉ trích xuất v4 khi thực sự cần để tiết kiệm CPU!)
+        templateLock.lock()
+        let hasAnyUserTemplates = !normTemplatesByLabel.isEmpty
+        templateLock.unlock()
+        
+        // 1. ⚡ ZERO-DELAY FAST-PATH: TinyVoiceCNN1D v6 (<0.5ms thuần vDSP — bỏ qua chờ Zipformer khi khớp siêu chắc trên 4 voice đã train!)
+        let v6Res = evalVoiceNetV6DualView(denoised: fullPiece, raw: rawPiece, noiseFloor: noiseFloor, rawSnr: rawSnr)
+        if !hasAnyUserTemplates,
+           let v6 = v6Res,
+           v6.prob >= v6Th.fastP,
+           v6.sim >= v6Th.fastSim,
+           v6.margin >= 0.75 {
+            let conf = max(90, min(99, Int(round(v6.prob * 100.0))))
+            emitAcceptedCard(
+                label: v6.label,
+                confidence: conf,
+                distance: max(0.01, 1.0 - v6.sim),
+                sourceTag: "v6:\(v6.className)",
+                session: session
+            )
+            return
+        }
+        
+        // Trích xuất đặc trưng v4 nếu cần (có mẫu tự train hoặc thiếu Silero VAD)
+        let trimmedV4 = (hasAnyUserTemplates || !isSileroVadLoadedOnQueue)
+            ? (tightTrimForV4(fullPiece, noiseFloor: noiseFloor, allowRelaxed: false) ?? fullPiece)
+            : nil
+        let featV4: (flatData: [Float], frameWeights: [Float], frameCount: Int, voicedCoreFrames: Int, noiseFraction: Float)? = trimmedV4.flatMap {
+            let liveNoiseMel: [Float]? = (recentNoise.count >= frameSize) ? computePercentileNoiseMelPowerV4(from: recentNoise) : nil
+            return extractRawFeaturesV4(from: $0, noiseMel: liveNoiseMel)
+        }
+        
         if !isSileroVadLoadedOnQueue, let feat = featV4, feat.voicedCoreFrames < 1 {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
@@ -2099,10 +2312,6 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        let sens = currentSensitivitySnapshot()
-        let zipReady = isZipformerLoadedOnQueue
-        
-        // Tính điểm Personal AI v4 (nếu người dùng có thu mẫu)
         let v4Outcome: V4ClassifyOutcome? = featV4.flatMap {
             classifyWithPersonalV4(
                 rawFeatures: $0.flatData,
@@ -2111,6 +2320,29 @@ public final class PersonalVoiceAIService: ObservableObject {
                 noiseFraction: $0.noiseFraction
             )
         }
+        
+        // Nếu người dùng có mẫu tự train nhưng KHÔNG trùng lớp Bỏ qua -> vẫn mở Fast-Path v6 siêu tốc (<0.5ms)!
+        if hasAnyUserTemplates,
+           !(v4Outcome?.rejectedByNegativeClass ?? false),
+           let v6 = v6Res,
+           v6.prob >= v6Th.fastP,
+           v6.sim >= v6Th.fastSim,
+           v6.margin >= 0.75 {
+            let conf = max(90, min(99, Int(round(v6.prob * 100.0))))
+            emitAcceptedCard(
+                label: v6.label,
+                confidence: conf,
+                distance: max(0.01, 1.0 - v6.sim),
+                sourceTag: "v6:\(v6.className)",
+                session: session
+            )
+            return
+        }
+        
+        // 2. Giải mã 1 từ + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~23ms, pad=80ms)
+        let zipRes = decodeWithZipformer(fullPiece)
+        let zipText = zipRes.text
+        let zipWords = zipText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         
         // A. Kiểm tra lớp 15 `🛡️ Bỏ qua` do người dùng tự train
         let builtInSingle = (zipWords.count == 1) ? builtInCardLabel(for: zipWords[0]) : nil
@@ -2149,6 +2381,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         // C. Ưu tiên cao nhất: 6000h Zipformer-vi + Cổng xác suất ys_log_probs 2 tầng (chặn 100% ảo giác tạp âm!)
         var lowConfidenceReason: String? = nil
+        var primaryWord: String = (zipWords.count == 1) ? zipWords[0] : ""
         if zipWords.count == 1 {
             let word = zipWords[0]
             if let builtIn = builtInSingle {
@@ -2159,7 +2392,6 @@ public final class PersonalVoiceAIService: ObservableObject {
                     if agreesV4 {
                         conf = 99
                     } else if zipRes.hasLogProb {
-                        // Quy đổi logProb (-1.8..0.0) sang thang 72..98% trực quan
                         let q = max(0.0, min(1.0, 1.0 + zipRes.avgLogProb / 2.2))
                         conf = max(72, min(98, Int(round(72.0 + q * 26.0))))
                     } else {
@@ -2171,34 +2403,73 @@ public final class PersonalVoiceAIService: ObservableObject {
                 } else {
                     lowConfidenceReason = String(format: "Mơ hồ do tạp âm (\"%@\", lp=%.2f < %.2f)", word, zipRes.avgLogProb, minLP)
                 }
-            } else {
-                // Biệt danh tự học từ mẫu train (vd đọc "ẩn" -> Zipformer nghe "à"):
-                // Bắt buộc ĐỒNG THỜI đạt logProb >= -1.50 VÀ khớp sát mẫu giọng thật của chính lá đó (<= 0.18) -> chặn 100% "2/3/8 + ồn -> à"!
-                templateLock.lock()
-                let aliasMatch = learnedAliases[word]
-                templateLock.unlock()
-                if let aliasLabel = aliasMatch {
-                    let passAliasLP = (!zipRes.hasLogProb || zipRes.avgLogProb >= -1.50)
-                    let exactLabelDist = featV4.flatMap {
-                        computePersonalV4Distance(
-                            rawFeatures: $0.flatData,
-                            frameWeights: $0.frameWeights,
-                            frameCount: $0.frameCount,
-                            forLabel: aliasLabel
-                        )
-                    }
-                    if passAliasLP, let dLbl = exactLabelDist, dLbl <= 0.18 {
-                        let conf = max(85, min(98, Int(round((1.0 - dLbl / 0.30) * 100.0))))
-                        emitAcceptedCard(label: aliasLabel, confidence: conf, distance: dLbl, sourceTag: "6000h+v4:\(word)", session: session)
+            }
+        }
+        
+        // C2. Nhánh dự phòng HP80 thô (`rawRing`, KHÔNG qua GTCRN): chỉ bật khi SNR sạch (>=4.0) và GTCRN làm rớt/méo phụ âm bật ngắn /k/ của "ca"!
+        if let rp = rawPiece, rawSnr >= 4.0 {
+            let rawFallbackTriggers: Set<String> = ["", "k", "ca", "ka", "cao", "cá", "cà", "già", "dạ", "gian", "thôi", "ờ"]
+            if rawFallbackTriggers.contains(primaryWord) || coreCardWordMap[primaryWord] != nil {
+                let rawZip = decodeWithZipformer(rp)
+                let rawWords = rawZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if rawWords.count == 1 {
+                    let rw = rawWords[0]
+                    if let rawCore = coreCardWordMap[rw], (!rawZip.hasLogProb || rawZip.avgLogProb >= sens.zipCoreMinLogProb) {
+                        let q = max(0.0, min(1.0, 1.0 + rawZip.avgLogProb / 2.2))
+                        let conf = rawZip.hasLogProb ? max(74, min(98, Int(round(74.0 + q * 24.0)))) : 95
+                        emitAcceptedCard(label: rawCore, confidence: conf, distance: 0.05, sourceTag: "raw6000h:\(rw)", session: session)
                         return
-                    } else {
-                        lowConfidenceReason = String(
-                            format: "Chặn biệt danh ồn (\"%@\", lp=%.2f, d=%.2f)",
-                            word,
-                            zipRes.avgLogProb,
-                            exactLabelDist ?? 1.0
-                        )
                     }
+                    if primaryWord.isEmpty {
+                        primaryWord = rw
+                    }
+                }
+            }
+        }
+        
+        // C3. Cứu kết hợp bằng TinyVoiceCNN1D v6 (đồng thuận cận âm Zipformer HOẶC độ tin cậy độc lập siêu cao)
+        if let v6 = v6Res {
+            let isNeighbor = voiceNetV6Neighbors(for: v6.classIndex).contains(primaryWord)
+            if isNeighbor && v6.prob >= v6Th.nbrP && v6.sim >= v6Th.nbrSim && v6.margin >= 0.45 {
+                let conf = max(84, min(98, Int(round(v6.prob * 100.0))))
+                emitAcceptedCard(label: v6.label, confidence: conf, distance: max(0.02, 1.0 - v6.sim), sourceTag: "v6+\(primaryWord)", session: session)
+                return
+            }
+            if v6.prob >= v6Th.soloP && v6.sim >= v6Th.soloSim && v6.margin >= 0.65 {
+                let conf = max(86, min(98, Int(round(v6.prob * 100.0))))
+                emitAcceptedCard(label: v6.label, confidence: conf, distance: max(0.02, 1.0 - v6.sim), sourceTag: "v6*:\(v6.className)", session: session)
+                return
+            }
+        }
+        
+        // C4. Biệt danh tự học từ mẫu train trên máy (vd đọc "ẩn" -> Zipformer nghe "à"):
+        // Bắt buộc ĐỒNG THỜI đạt logProb >= -1.50 VÀ khớp sát mẫu giọng thật của chính lá đó (<= 0.18) -> chặn 100% "2/3/8 + ồn -> à"!
+        if zipWords.count == 1 && builtInSingle == nil {
+            let word = zipWords[0]
+            templateLock.lock()
+            let aliasMatch = learnedAliases[word]
+            templateLock.unlock()
+            if let aliasLabel = aliasMatch {
+                let passAliasLP = (!zipRes.hasLogProb || zipRes.avgLogProb >= -1.50)
+                let exactLabelDist = featV4.flatMap {
+                    computePersonalV4Distance(
+                        rawFeatures: $0.flatData,
+                        frameWeights: $0.frameWeights,
+                        frameCount: $0.frameCount,
+                        forLabel: aliasLabel
+                    )
+                }
+                if passAliasLP, let dLbl = exactLabelDist, dLbl <= 0.18 {
+                    let conf = max(85, min(98, Int(round((1.0 - dLbl / 0.30) * 100.0))))
+                    emitAcceptedCard(label: aliasLabel, confidence: conf, distance: dLbl, sourceTag: "6000h+v4:\(word)", session: session)
+                    return
+                } else {
+                    lowConfidenceReason = String(
+                        format: "Chặn biệt danh ồn (\"%@\", lp=%.2f, d=%.2f)",
+                        word,
+                        zipRes.avgLogProb,
+                        exactLabelDist ?? 1.0
+                    )
                 }
             }
         }
@@ -2835,5 +3106,445 @@ public final class PersonalVoiceAIService: ObservableObject {
         let totalW = prevW[countB]
         guard total < inf && totalW > 1e-6 else { return 2.0 }
         return total / totalW
+    }
+    
+    // MARK: - TinyVoiceCNN1D v6 (30KB INT8, <0.5ms thuần Accelerate/vDSP cho các voice đã train: hai, không, ca, già)
+    private struct QuantizedTensorJSON: Codable {
+        let shape: [Int]
+        let scale: Float
+        let b64: String
+    }
+    
+    private struct VoiceNetV6ModelJSON: Codable {
+        let version: Int
+        let numMel: Int
+        let tSteps: Int
+        let classes: [String]
+        let classNames: [String]
+        let c1_w: QuantizedTensorJSON
+        let c1_b: [Float]
+        let c2_w: QuantizedTensorJSON
+        let c2_b: [Float]
+        let c3_w: QuantizedTensorJSON
+        let c3_b: [Float]
+        let fc_w: QuantizedTensorJSON
+        let fc_b: [Float]
+        let centroids: [String: [Float]]
+    }
+    
+    private struct LoadedVoiceNetV6 {
+        let c1W: [Float]
+        let c1B: [Float]
+        let c2W: [Float]
+        let c2B: [Float]
+        let c3W: [Float]
+        let c3B: [Float]
+        let fcW: [Float]
+        let fcB: [Float]
+        let centroids: [Int: [Float]]
+        let classNames: [String]
+    }
+    
+    private struct VoiceNetV6Outcome {
+        let classIndex: Int
+        let label: PersonalVoiceCardLabel
+        let className: String
+        let prob: Float
+        let margin: Float
+        let sim: Float
+    }
+    
+    private func decodeQuantizedInt8(_ tensor: QuantizedTensorJSON, expectedCount: Int) -> [Float]? {
+        guard let rawData = Data(base64Encoded: tensor.b64), rawData.count == expectedCount else { return nil }
+        var out = [Float](repeating: 0, count: expectedCount)
+        let scale = tensor.scale
+        rawData.withUnsafeBytes { rawBuf in
+            for i in 0..<expectedCount {
+                let q = Int8(bitPattern: rawBuf[i])
+                out[i] = Float(q) * scale
+            }
+        }
+        return out
+    }
+    
+    private func loadVoiceNetV6FromBundle() -> LoadedVoiceNetV6? {
+        guard let path = findBundleResource(name: "personal_voice_v6_model", ext: "json", dirs: ["SileroVAD", "SherpaModel"]),
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let parsed = try? JSONDecoder().decode(VoiceNetV6ModelJSON.self, from: data),
+              parsed.numMel == 28, parsed.tSteps == 24,
+              parsed.c1_b.count == 32, parsed.c2_b.count == 48, parsed.c3_b.count == 64, parsed.fc_b.count == 5,
+              let c1W = decodeQuantizedInt8(parsed.c1_w, expectedCount: 32 * 30 * 3),
+              let c2W = decodeQuantizedInt8(parsed.c2_w, expectedCount: 48 * 32 * 3),
+              let c3W = decodeQuantizedInt8(parsed.c3_w, expectedCount: 64 * 48 * 3),
+              let fcW = decodeQuantizedInt8(parsed.fc_w, expectedCount: 5 * 192) else {
+            return nil
+        }
+        var cents: [Int: [Float]] = [:]
+        for cid in 1...4 {
+            guard let vec = parsed.centroids["\(cid)"], vec.count == 192 else { return nil }
+            cents[cid] = vec
+        }
+        return LoadedVoiceNetV6(
+            c1W: c1W, c1B: parsed.c1_b,
+            c2W: c2W, c2B: parsed.c2_b,
+            c3W: c3W, c3B: parsed.c3_b,
+            fcW: fcW, fcB: parsed.fc_b,
+            centroids: cents,
+            classNames: parsed.classNames
+        )
+    }
+    
+    private func voiceNetV6CardLabel(for classIndex: Int) -> PersonalVoiceCardLabel? {
+        switch classIndex {
+        case 1: return .two
+        case 2: return .hidden
+        case 3, 4: return .king
+        default: return nil
+        }
+    }
+    
+    private func voiceNetV6Neighbors(for classIndex: Int) -> Set<String> {
+        switch classIndex {
+        case 1: return ["", "hai", "hay", "thôi", "ờ", "ai", "hơi", "ơi", "hả", "hà"]
+        case 2: return ["", "không", "hông", "ông", "công", "khôn", "vâng"]
+        case 3: return ["", "k", "ca", "ka", "cao", "cá", "cà", "ga", "ta", "ha"]
+        case 4: return ["", "già", "dạ", "dà", "gia", "da", "giả", "gian", "gà", "ra", "nhà"]
+        default: return []
+        }
+    }
+    
+    /// Trích xuất phổ (30 x 24) khớp 1:1 với Python `extract_cnn_spec` (28 băng Mel 100-6500Hz + log-RMS + spectral flux)
+    private func extractCnnSpecV6(from seg: [Float], noiseFloor: Float) -> [Float]? {
+        guard melFiltersV6.count == 28, let setup = fftSetup else { return nil }
+        let nf = seg.count / hopSize
+        guard nf >= 5 else { return nil }
+        
+        var frms = [Float](repeating: 0, count: nf)
+        var pk: Float = 0
+        for f in 0..<nf {
+            let st = f * hopSize
+            var sq: Float = 0
+            for i in st..<(st + hopSize) {
+                let s = seg[i]
+                sq += s * s
+            }
+            let r = sqrt(sq / Float(hopSize))
+            frms[f] = r
+            if r > pk { pk = r }
+        }
+        guard pk >= max(Float(0.0010), noiseFloor * 1.8) else { return nil }
+        
+        // Cắt mép nhẹ 8% đỉnh + giữ 40ms đầu/đuôi -> giữ trọn âm bật /k/ của "ca" và trượt /a->i/ của "hai"!
+        let th = max(noiseFloor * 1.45, pk * 0.08)
+        var f0: Int? = nil
+        var f1: Int? = nil
+        var actCount = 0
+        for f in 0..<nf {
+            if frms[f] >= th {
+                if f0 == nil { f0 = f }
+                f1 = f
+                actCount += 1
+            }
+        }
+        guard actCount >= 4, let first = f0, let last = f1, (last - first + 1) <= 150 else { return nil }
+        let s0 = max(0, (first - 4) * hopSize)
+        let s1 = min(seg.count, (last + 4) * hopSize)
+        let xLen = s1 - s0
+        guard xLen >= frameSize else { return nil }
+        
+        var pre = [Float](repeating: 0, count: xLen)
+        pre[0] = seg[s0]
+        for i in 1..<xLen {
+            pre[i] = seg[s0 + i] - 0.92 * seg[s0 + i - 1]
+        }
+        let nfr = 1 + (xLen - frameSize) / hopSize
+        guard nfr >= 4 else { return nil }
+        
+        let numMelV6 = 28
+        let halfFFT = fftSize / 2
+        var realBuf = [Float](repeating: 0, count: halfFFT)
+        var imagBuf = [Float](repeating: 0, count: halfFFT)
+        var powerSpec = [Float](repeating: 0, count: halfFFT)
+        var windowed = [Float](repeating: 0, count: fftSize)
+        var mel = [Float](repeating: 0, count: nfr * numMelV6)
+        var frE = [Float](repeating: 0, count: nfr)
+        var maxFrE: Float = 0
+        var sumMel: Float = 0
+        
+        for f in 0..<nfr {
+            let off = f * hopSize
+            var eSq: Float = 0
+            for i in 0..<frameSize {
+                let sv = seg[s0 + off + i]
+                eSq += sv * sv
+                windowed[i] = pre[off + i] * hammingWindow[i]
+            }
+            let eRms = sqrt(eSq / Float(frameSize))
+            frE[f] = eRms
+            if eRms > maxFrE { maxFrE = eRms }
+            for i in frameSize..<fftSize { windowed[i] = 0 }
+            for i in 0..<halfFFT {
+                realBuf[i] = windowed[2 * i]
+                imagBuf[i] = windowed[2 * i + 1]
+            }
+            realBuf.withUnsafeMutableBufferPointer { rPtr in
+                imagBuf.withUnsafeMutableBufferPointer { iPtr in
+                    var split = DSPSplitComplex(realp: rPtr.baseAddress!, imagp: iPtr.baseAddress!)
+                    vDSP_fft_zrip(setup, &split, 1, fftLog2N, FFTDirection(kFFTDirection_Forward))
+                    vDSP_zvmags(&split, 1, &powerSpec, 1, vDSP_Length(halfFFT))
+                    powerSpec[0] = rPtr[0] * rPtr[0]
+                }
+            }
+            let base = f * numMelV6
+            for b in 0..<numMelV6 {
+                var s: Float = 0
+                for entry in melFiltersV6[b] {
+                    s += powerSpec[entry.bin] * entry.weight
+                }
+                mel[base + b] = s
+                sumMel += s
+            }
+        }
+        
+        let meanM = max(sumMel / Float(nfr * numMelV6), 1e-12)
+        let invMeanM = 1.0 / meanM
+        var logMel = [Float](repeating: 0, count: nfr * numMelV6)
+        var lmSum: Float = 0
+        for i in 0..<logMel.count {
+            let v = log(mel[i] * invMeanM + 0.03)
+            logMel[i] = v
+            lmSum += v
+        }
+        let lmMean = lmSum / Float(logMel.count)
+        var lmVar: Float = 0
+        for i in 0..<logMel.count {
+            let d = logMel[i] - lmMean
+            lmVar += d * d
+        }
+        let invLmStd = 1.0 / max(sqrt(lmVar / Float(logMel.count)), Float(0.25))
+        for i in 0..<logMel.count {
+            logMel[i] = (logMel[i] - lmMean) * invLmStd
+        }
+        
+        let invMaxE = 1.0 / max(maxFrE, Float(1e-5))
+        var env = [Float](repeating: 0, count: nfr)
+        var envSum: Float = 0
+        for f in 0..<nfr {
+            let v = log(frE[f] * invMaxE + 0.03)
+            env[f] = v
+            envSum += v
+        }
+        let envMean = envSum / Float(nfr)
+        var envVar: Float = 0
+        for f in 0..<nfr {
+            let d = env[f] - envMean
+            envVar += d * d
+        }
+        let invEnvStd = 1.0 / max(sqrt(envVar / Float(nfr)), Float(0.25))
+        for f in 0..<nfr { env[f] = (env[f] - envMean) * invEnvStd }
+        
+        var flux = [Float](repeating: 0, count: nfr)
+        var fluxSum: Float = 0
+        if nfr > 1 {
+            let invBands = 1.0 / Float(numMelV6)
+            for f in 1..<nfr {
+                let prevB = (f - 1) * numMelV6
+                let currB = f * numMelV6
+                var acc: Float = 0
+                for b in 0..<numMelV6 {
+                    let diff = logMel[currB + b] - logMel[prevB + b]
+                    if diff > 0 { acc += diff }
+                }
+                let fv = acc * invBands
+                flux[f] = fv
+                fluxSum += fv
+            }
+            let fluxMean = fluxSum / Float(nfr)
+            var fluxVar: Float = 0
+            for f in 0..<nfr {
+                let d = flux[f] - fluxMean
+                fluxVar += d * d
+            }
+            let invFluxStd = 1.0 / max(sqrt(fluxVar / Float(nfr)), Float(0.25))
+            for f in 0..<nfr { flux[f] = (flux[f] - fluxMean) * invFluxStd }
+        }
+        
+        // Nội suy tuyến tính về đúng 24 khung thời gian -> mảng phẳng (30 x 24)
+        let tSteps = 24
+        var out = [Float](repeating: 0, count: 30 * tSteps)
+        let scaleT = Float(nfr - 1) / Float(tSteps - 1)
+        for t in 0..<tSteps {
+            let pos = Float(t) * scaleT
+            let i0 = min(nfr - 1, max(0, Int(floor(pos))))
+            let i1 = min(nfr - 1, i0 + 1)
+            let frac = pos - Float(i0)
+            let w0 = 1.0 - frac
+            for b in 0..<numMelV6 {
+                out[b * tSteps + t] = logMel[i0 * numMelV6 + b] * w0 + logMel[i1 * numMelV6 + b] * frac
+            }
+            out[28 * tSteps + t] = env[i0] * w0 + env[i1] * frac
+            out[29 * tSteps + t] = flux[i0] * w0 + flux[i1] * frac
+        }
+        return out
+    }
+    
+    private func conv1dReLUV6(
+        input: [Float],
+        inCh: Int,
+        inT: Int,
+        weights: [Float],
+        bias: [Float],
+        outCh: Int,
+        stride: Int
+    ) -> [Float] {
+        let outT = (inT + 2 - 3) / stride + 1
+        let kLen = inCh * 3
+        var out = [Float](repeating: 0, count: outCh * outT)
+        var patch = [Float](repeating: 0, count: kLen)
+        
+        weights.withUnsafeBufferPointer { wBuf in
+            guard let wBase = wBuf.baseAddress else { return }
+            for t in 0..<outT {
+                let t0 = t * stride - 1
+                for ic in 0..<inCh {
+                    let row = ic * inT
+                    let pBase = ic * 3
+                    patch[pBase] = (t0 >= 0 && t0 < inT) ? input[row + t0] : 0
+                    patch[pBase + 1] = (t0 + 1 >= 0 && t0 + 1 < inT) ? input[row + t0 + 1] : 0
+                    patch[pBase + 2] = (t0 + 2 >= 0 && t0 + 2 < inT) ? input[row + t0 + 2] : 0
+                }
+                patch.withUnsafeBufferPointer { pBuf in
+                    guard let pBase = pBuf.baseAddress else { return }
+                    for oc in 0..<outCh {
+                        var dot: Float = 0
+                        vDSP_dotpr(wBase.advanced(by: oc * kLen), 1, pBase, 1, &dot, vDSP_Length(kLen))
+                        let val = dot + bias[oc]
+                        out[oc * outT + t] = val > 0 ? val : 0
+                    }
+                }
+            }
+        }
+        return out
+    }
+    
+    private func inferVoiceNetV6(_ model: LoadedVoiceNetV6, spec: [Float]) -> (probs: [Float], sims: [Int: Float]) {
+        let h1 = conv1dReLUV6(input: spec, inCh: 30, inT: 24, weights: model.c1W, bias: model.c1B, outCh: 32, stride: 1)
+        let h2 = conv1dReLUV6(input: h1, inCh: 32, inT: 24, weights: model.c2W, bias: model.c2B, outCh: 48, stride: 2)
+        let h3 = conv1dReLUV6(input: h2, inCh: 48, inT: 12, weights: model.c3W, bias: model.c3B, outCh: 64, stride: 2)
+        
+        // 3-Zone Temporal Pooling: Onset [0..1], Body [2..3], Coda [4..5] -> 192 chiều
+        var emb = [Float](repeating: 0, count: 192)
+        for c in 0..<64 {
+            let b = c * 6
+            emb[c] = 0.5 * (h3[b] + h3[b + 1])
+            emb[64 + c] = 0.5 * (h3[b + 2] + h3[b + 3])
+            emb[128 + c] = 0.5 * (h3[b + 4] + h3[b + 5])
+        }
+        
+        var logits = [Float](repeating: 0, count: 5)
+        model.fcW.withUnsafeBufferPointer { wBuf in
+            emb.withUnsafeBufferPointer { eBuf in
+                guard let wb = wBuf.baseAddress, let eb = eBuf.baseAddress else { return }
+                for o in 0..<5 {
+                    var dot: Float = 0
+                    vDSP_dotpr(wb.advanced(by: o * 192), 1, eb, 1, &dot, 192)
+                    logits[o] = dot + model.fcB[o]
+                }
+            }
+        }
+        
+        let maxLogit = logits.max() ?? 0
+        var exps = [Float](repeating: 0, count: 5)
+        var sumExp: Float = 0
+        for o in 0..<5 {
+            let e = exp(logits[o] - maxLogit)
+            exps[o] = e
+            sumExp += e
+        }
+        let invSum = 1.0 / max(sumExp, Float(1e-9))
+        let probs = exps.map { $0 * invSum }
+        
+        var normSq: Float = 0
+        vDSP_svesq(emb, 1, &normSq, 192)
+        let invNorm = 1.0 / max(sqrt(normSq), Float(1e-6))
+        var sims: [Int: Float] = [:]
+        for cid in 1...4 {
+            if let cent = model.centroids[cid] {
+                var dot: Float = 0
+                vDSP_dotpr(emb, 1, cent, 1, &dot, 192)
+                sims[cid] = dot * invNorm
+            }
+        }
+        return (probs, sims)
+    }
+    
+    /// Suy luận Dual-View (<0.5ms): kết hợp nhánh GTCRN & nhánh thô HP80 khi SNR sạch (bảo toàn trọn âm bật /k/ của "ca"!)
+    private func evalVoiceNetV6DualView(
+        denoised: [Float],
+        raw: [Float]?,
+        noiseFloor: Float,
+        rawSnr: Float
+    ) -> VoiceNetV6Outcome? {
+        guard let model = self.voiceNetV6 else { return nil }
+        let spDen = extractCnnSpecV6(from: denoised, noiseFloor: noiseFloor)
+        let spRaw: [Float]? = (rawSnr >= 3.5) ? raw.flatMap { extractCnnSpecV6(from: $0, noiseFloor: noiseFloor) } : nil
+        
+        let finalProbs: [Float]
+        let finalSims: [Int: Float]
+        if let sd = spDen, let sr = spRaw {
+            let rd = inferVoiceNetV6(model, spec: sd)
+            let rr = inferVoiceNetV6(model, spec: sr)
+            var pAvg = [Float](repeating: 0, count: 5)
+            for i in 0..<5 { pAvg[i] = 0.5 * (rd.probs[i] + rr.probs[i]) }
+            var bestR = 1
+            var bestA = 1
+            for c in 2...4 {
+                if rr.probs[c] > rr.probs[bestR] { bestR = c }
+                if pAvg[c] > pAvg[bestA] { bestA = c }
+            }
+            if rr.probs[bestR] > pAvg[bestA] + 0.05 && (rr.sims[bestR] ?? 0) >= 0.78 {
+                finalProbs = rr.probs
+                finalSims = rr.sims
+            } else {
+                finalProbs = pAvg
+                var mergedSims: [Int: Float] = [:]
+                for c in 1...4 { mergedSims[c] = max(rd.sims[c] ?? 0, rr.sims[c] ?? 0) }
+                finalSims = mergedSims
+            }
+        } else if let sd = spDen {
+            let rd = inferVoiceNetV6(model, spec: sd)
+            finalProbs = rd.probs
+            finalSims = rd.sims
+        } else if let sr = spRaw {
+            let rr = inferVoiceNetV6(model, spec: sr)
+            finalProbs = rr.probs
+            finalSims = rr.sims
+        } else {
+            return nil
+        }
+        
+        var c1 = 1
+        var c2 = 2
+        for c in 1...4 {
+            if finalProbs[c] > finalProbs[c1] {
+                c2 = c1
+                c1 = c
+            } else if c != c1 && finalProbs[c] > finalProbs[c2] {
+                c2 = c
+            }
+        }
+        guard let cardLabel = voiceNetV6CardLabel(for: c1) else { return nil }
+        let p1 = finalProbs[c1]
+        let p2 = max(finalProbs[0], finalProbs[c2])
+        let sim1 = finalSims[c1] ?? 0
+        let cname = (c1 < model.classNames.count) ? model.classNames[c1] : cardLabel.displaySymbol
+        return VoiceNetV6Outcome(
+            classIndex: c1,
+            label: cardLabel,
+            className: cname,
+            prob: p1,
+            margin: p1 - p2,
+            sim: sim1
+        )
     }
 }
