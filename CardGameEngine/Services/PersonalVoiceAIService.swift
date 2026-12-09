@@ -166,9 +166,9 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
     /// Ngưỡng tương đồng trượt nguyên âm đôi /a->i/ (khử EQ 2 chiều) cho nhánh cứu lá 2 ("hai") khi Zipformer nghe mờ
     public var haiGlideMinSim: Float {
         switch self {
-        case .strict: return 0.78
-        case .balanced: return 0.75
-        case .sensitive: return 0.72
+        case .strict: return 0.84
+        case .balanced: return 0.81
+        case .sensitive: return 0.78
         }
     }
 }
@@ -324,51 +324,41 @@ public final class PersonalVoiceAIService: ObservableObject {
     private let legacyStorageFileNameV2 = "personal_voice_ai_templates_v2.json"
     private let legacyStorageFileNameV1 = "personal_voice_ai_templates_v1.json"
     
-    // Bảng ánh xạ Tầng 1: từ đơn lá bài chuẩn 3 miền Bắc / Trung / Nam (ngưỡng logProb chuẩn)
+    // Bảng ánh xạ CHUẨN "Đúng chữ đúng số": xóa sạch bảng đồng âm nói chuyện (sao/sau/hay/nam/nằm/bay/da/gia/chính/mốt/tắm...)
+    // CHỈ giữ đúng tên 14 lá bài (gồm ka/k cho K, ri/ji/zi/gi/di/j cho J) + đúng 3 âm giọng thật của người dùng (bậy, chinh, dà/dạ)!
     private let coreCardWordMap: [String: PersonalVoiceCardLabel] = [
         // A (Át / Xì / Một)
-        "một": .ace, "mốt": .ace, "xì": .ace, "át": .ace, "ách": .ace,
+        "một": .ace, "xì": .ace, "át": .ace, "ách": .ace,
         // 2 (Hai / Heo)
         "hai": .two, "heo": .two,
         // 3 (Ba)
         "ba": .three,
         // 4 (Bốn / Tư)
-        "bốn": .four, "tư": .four, "bớn": .four,
+        "bốn": .four, "tư": .four,
         // 5 (Năm / Lăm)
         "năm": .five, "lăm": .five,
         // 6 (Sáu)
-        "sáu": .six, "xáu": .six, "sáo": .six,
-        // 7 (Bảy — hỗ trợ cả thanh hỏi/nặng miền Nam "bậy")
-        "bảy": .seven, "bẩy": .seven, "bậy": .seven, "bải": .seven,
+        "sáu": .six, "xáu": .six,
+        // 7 (Bảy — giữ "bậy" theo giọng đọc thực tế)
+        "bảy": .seven, "bẩy": .seven, "bậy": .seven,
         // 8 (Tám)
-        "tám": .eight, "tắm": .eight,
-        // 9 (Chín — giữ "chinh" cho giọng đọc nhẹ qua bộ khử ồn GTCRN)
-        "chín": .nine, "chính": .nine, "chinh": .nine,
+        "tám": .eight,
+        // 9 (Chín — giữ "chinh" cho giọng đọc nhẹ qua GTCRN)
+        "chín": .nine, "chinh": .nine,
         // 10 (Mười / Chục)
-        "mười": .ten, "mươi": .ten, "chục": .ten,
-        // J (Bồi / Ri)
-        "bồi": .jack, "bòi": .jack, "bôi": .jack, "bùi": .jack, "bổi": .jack, "ri": .jack,
+        "mười": .ten, "chục": .ten,
+        // J (Bồi / Ri / Ji / Zi — hỗ trợ đầy đủ cách đọc J của người dùng)
+        "bồi": .jack, "ri": .jack, "ji": .jack, "zi": .jack, "gi": .jack, "di": .jack, "j": .jack,
         // Q (Đầm / Quy)
-        "đầm": .queen, "đằm": .queen, "đàm": .queen, "đờm": .queen, "quy": .queen, "qui": .queen,
-        // K (Già / Ca — hỗ trợ cả phụ âm gi->d miền Nam "dà/dạ" và cách phiên âm "k"/"ka" của Zipformer-vi)
+        "đầm": .queen, "quy": .queen, "qui": .queen,
+        // K (Già / Ca / Ka / K — giữ "dà/dạ" theo đúng phiên âm giọng miền Nam)
         "già": .king, "dà": .king, "dạ": .king, "ca": .king, "ka": .king, "k": .king,
         // Ẩn (Không / Ẩn / Bỏ / Úp)
-        "ẩn": .hidden, "ảng": .hidden, "ản": .hidden, "ẩm": .hidden,
-        "không": .hidden, "bỏ": .hidden, "úp": .hidden
+        "ẩn": .hidden, "không": .hidden, "bỏ": .hidden, "úp": .hidden
     ]
     
-    // Bảng ánh xạ Tầng 2: từ đồng âm phổ biến trong hội thoại/tạp âm -> bắt buộc độ tin cậy Zipformer cực cao!
-    private let looseCardWordMap: [String: PersonalVoiceCardLabel] = [
-        "xí": .ace, "ác": .ace,
-        "hay": .two,
-        "pa": .three,
-        "nằm": .five, "nam": .five,
-        "sau": .six, "sao": .six,
-        "bay": .seven,
-        "chí": .nine,
-        "gi": .jack,
-        "da": .king, "gia": .king, "giả": .king
-    ]
+    // Đã xóa sạch từ đồng âm hội thoại (không đoán chữ từ hay/sao/sau/nam/nằm/bay/da/gia/giả/xí/ác/chí/pa)
+    private let looseCardWordMap: [String: PersonalVoiceCardLabel] = [:]
     
     private func builtInCardLabel(for word: String) -> (label: PersonalVoiceCardLabel, isLoose: Bool)? {
         if let core = coreCardWordMap[word] {
@@ -642,7 +632,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             "TÁM",
             "CHÍN",
             "MƯỜI", "CHỤC",
-            "BỒI", "RI",
+            "BỒI", "RI", "GI", "DI", "ZI", "JI",
             "ĐẦM", "QUY",
             "GIÀ", "DÀ", "DẠ", "CA", "KA", "K",
             "ẨN", "KHÔNG", "BỎ", "ÚP"
@@ -2104,7 +2094,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             let wholeZip = decodeWithZipformer(segSamples)
             let wholeWords = wholeZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             if wholeWords.count >= 2 && wholeWords.contains(where: { builtInCardLabel(for: $0) == nil }) {
-                recentOovChatterUntil = CACurrentMediaTime() + 1.2
+                recentOovChatterUntil = CACurrentMediaTime() + 0.6
                 var segPeak: Float = 0
                 for s in segSamples {
                     let a = abs(s)
@@ -2508,68 +2498,58 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // B. Chặn câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm) + kích hoạt khóa chống lọt giọng 1.2s
+        // B. Chặn TUYỆT ĐỐI câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm) — KHÔNG dùng DTW đoán đè lên câu nói chuyện!
         let inChatterCooldown = (CACurrentMediaTime() < recentOovChatterUntil)
         if zipWords.count >= 2 {
-            if let v4 = v4Outcome,
-               v4.accepted,
-               let lbl = v4.label,
-               v4.trainedCardLabelCount >= 4,
-               v4.distance <= 0.14 && v4.margin >= 0.10 {
-                emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4*", session: session)
-            } else {
-                recentOovChatterUntil = CACurrentMediaTime() + 1.2
-                DispatchQueue.main.async {
-                    guard self.sessionID == session else { return }
-                    self.lastDistance = v4Outcome?.distance ?? 1.0
-                    self.onRejectedNoise?(v4Outcome?.distance ?? 1.0, peakRms, "Lời nói ngoài (\"\(zipText)\")")
-                }
+            recentOovChatterUntil = CACurrentMediaTime() + 0.6
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.lastDistance = v4Outcome?.distance ?? 1.0
+                self.onRejectedNoise?(v4Outcome?.distance ?? 1.0, peakRms, "Lời nói ngoài (\"\(zipText)\")")
             }
             return
         }
         
-        // C. Ưu tiên cao nhất: 6000h Zipformer-vi (GTCRN / Mic Apple) + Cổng xác suất ys_log_probs 2 tầng (chặn 100% ảo giác tạp âm & lời nói lọt vào!)
+        // C. Ưu tiên cao nhất: 6000h Zipformer-vi (GTCRN / Mic Apple) — ĐÚNG CHỮ ĐÚNG SỐ mới nhảy (không đồng âm lỏng)!
         var lowConfidenceReason: String? = nil
         let primaryWord: String = (zipWords.count == 1) ? zipWords[0] : ""
         if zipWords.count == 1 {
             let word = zipWords[0]
             if let builtIn = builtInSingle {
-                if inChatterCooldown && builtIn.isLoose {
-                    lowConfidenceReason = String(format: "Chặn đồng âm trong lúc có tiếng nói chuyện (\"%@\", lp=%.2f)", word, zipRes.avgLogProb)
-                } else {
-                    let baseMinLP = builtIn.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
-                    let minLP = inChatterCooldown ? max(baseMinLP, Float(-0.75)) : baseMinLP
-                    if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
-                        recentOovChatterUntil = 0
-                        let agreesV4 = (v4Outcome?.label == builtIn.label)
-                        let conf: Int
-                        if agreesV4 {
-                            conf = 99
-                        } else if zipRes.hasLogProb {
-                            let q = max(Float(0.0), min(Float(1.0), Float(1.0) + zipRes.avgLogProb / Float(2.2)))
-                            conf = max(72, min(98, Int(round(Float(72.0) + q * Float(26.0)))))
-                        } else {
-                            conf = 95
-                        }
-                        let dist = agreesV4 ? (v4Outcome?.distance ?? 0.04) : 0.05
-                        emitAcceptedCard(label: builtIn.label, confidence: conf, distance: dist, sourceTag: "6000h:\(word)", session: session)
-                        return
+                let baseMinLP = builtIn.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
+                let minLP = inChatterCooldown ? max(baseMinLP, Float(-0.75)) : baseMinLP
+                if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
+                    recentOovChatterUntil = 0
+                    let agreesV4 = (v4Outcome?.label == builtIn.label)
+                    let conf: Int
+                    if agreesV4 {
+                        conf = 99
+                    } else if zipRes.hasLogProb {
+                        let q = max(Float(0.0), min(Float(1.0), Float(1.0) + zipRes.avgLogProb / Float(2.2)))
+                        conf = max(72, min(98, Int(round(Float(72.0) + q * Float(26.0)))))
                     } else {
-                        lowConfidenceReason = String(format: "Mơ hồ do tạp âm (\"%@\", lp=%.2f < %.2f)", word, zipRes.avgLogProb, minLP)
+                        conf = 95
                     }
+                    let dist = agreesV4 ? (v4Outcome?.distance ?? 0.04) : 0.05
+                    emitAcceptedCard(label: builtIn.label, confidence: conf, distance: dist, sourceTag: "6000h:\(word)", session: session)
+                    return
+                } else {
+                    lowConfidenceReason = String(format: "Mơ hồ do tạp âm (\"%@\", lp=%.2f < %.2f)", word, zipRes.avgLogProb, minLP)
                 }
             }
         }
         
         // C1b. Kiểm lại có chọn lọc với đệm pad=140ms CHỈ khi Pass 1 (80ms) trượt sang từ mờ gần "hai" (cứu "hai" đọc nhỏ / Mic Apple, 0ms ảnh hưởng mọi lá khác!)
-        let haiBlurWords: Set<String> = ["thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à", "này"]
-        if !inChatterCooldown && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
+        let haiBlurWords: Set<String> = ["thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à"]
+        if haiBlurWords.contains(primaryWord) || primaryWord == "hai" {
             let zip140 = decodeWithZipformer(fullPiece, padCount: 2240)
             let w140 = zip140.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             if w140.count == 1 && w140[0] == "hai" {
-                let pass140Core = (!zip140.hasLogProb || zip140.avgLogProb >= sens.zipCoreMinLogProb)
-                let pass140Agree = (primaryWord == "hai" && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
+                let need140LP = inChatterCooldown ? max(sens.zipCoreMinLogProb, Float(-0.75)) : sens.zipCoreMinLogProb
+                let pass140Core = (!zip140.hasLogProb || zip140.avgLogProb >= need140LP)
+                let pass140Agree = (!inChatterCooldown && primaryWord == "hai" && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
                 if pass140Core || pass140Agree {
+                    recentOovChatterUntil = 0
                     let bestLP = max(zipRes.avgLogProb, zip140.avgLogProb)
                     let q = max(Float(0.0), min(Float(1.0), Float(1.0) + bestLP / Float(2.2)))
                     let conf = zip140.hasLogProb ? max(78, min(98, Int(round(Float(78.0) + q * Float(20.0))))) : 94
@@ -2580,12 +2560,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C2. Nhánh 2 — Dual-Pass Consensus trên luồng HP80 thô (`rawRing`, KHÔNG qua GTCRN):
-        //     Chỉ bật khi KHÔNG trong vùng tiếng nói chuyện ngoài lề, SNR sạch (>= 4.0) và luồng GTCRN chưa chốt.
+        //     Cứu các âm bật ngắn như "ca"/"ka"/"k" khi GTCRN làm yếu; trong 0.6s sau hội thoại đòi hỏi tín hiệu rõ gần mic (SNR >= 6.0, lp >= -0.85).
         //     BẮT BUỘC nhận ra từ lõi thật trong `coreCardWordMap` (TUYỆT ĐỐI không chấp nhận rỗng `""` hay im lặng!).
-        if !inChatterCooldown, let rp = rawPiece, rawSnr >= 4.0 {
+        let minRawSnrForC2: Float = inChatterCooldown ? 6.0 : 4.0
+        if let rp = rawPiece, rawSnr >= minRawSnrForC2 {
             let caFamily: Set<String> = ["k", "ca", "ka", "cao", "cá", "cà"]
             let rawFallbackTriggers: Set<String> = ["", "cao", "cá", "cà", "gian", "thôi", "ờ", "rồi", "ha", "ai", "à"]
-            if rawFallbackTriggers.contains(primaryWord) || coreCardWordMap[primaryWord] != nil || looseCardWordMap[primaryWord] != nil {
+            if rawFallbackTriggers.contains(primaryWord) || coreCardWordMap[primaryWord] != nil {
                 let rawZip = decodeWithZipformer(rp)
                 let rawWords = rawZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 if rawWords.count == 1 {
@@ -2593,17 +2574,20 @@ public final class PersonalVoiceAIService: ObservableObject {
                     let agreeLP = sens.zipDualAgreeMinLogProb
                     if let rawCore = coreCardWordMap[rw] {
                         // 2a. HP80 thô đạt ngưỡng logProb chuẩn (riêng "k" đơn bắt buộc SNR >= 5.0 hoặc GTCRN cũng nghe họ "ca")
-                        let passRawCoreLP = (!rawZip.hasLogProb || rawZip.avgLogProb >= sens.zipCoreMinLogProb)
+                        let needRawLP = inChatterCooldown ? max(sens.zipCoreMinLogProb, Float(-0.85)) : sens.zipCoreMinLogProb
+                        let passRawCoreLP = (!rawZip.hasLogProb || rawZip.avgLogProb >= needRawLP)
                         if passRawCoreLP && (rw != "k" || rawSnr >= 5.0 || caFamily.contains(primaryWord)) {
+                            recentOovChatterUntil = 0
                             let q = max(Float(0.0), min(Float(1.0), Float(1.0) + rawZip.avgLogProb / Float(2.2)))
                             let conf = rawZip.hasLogProb ? max(74, min(98, Int(round(Float(74.0) + q * Float(24.0))))) : 95
                             emitAcceptedCard(label: rawCore, confidence: conf, distance: 0.05, sourceTag: "raw6000h:\(rw)", session: session)
                             return
                         }
-                        // 2b. Đồng thuận 2 luồng: CẢ GTCRN và HP80 thô độc lập giải mã ra ĐÚNG 1 lá lõi
-                        if let denCore = coreCardWordMap[primaryWord], denCore == rawCore {
+                        // 2b. Đồng thuận 2 luồng: CẢ GTCRN và HP80 thô độc lập giải mã ra ĐÚNG 1 lá lõi (tắt trong 0.6s cooldown nói chuyện)
+                        if !inChatterCooldown, let denCore = coreCardWordMap[primaryWord], denCore == rawCore {
                             let bestLP = max(zipRes.avgLogProb, rawZip.avgLogProb)
                             if (!zipRes.hasLogProb && !rawZip.hasLogProb) || bestLP >= agreeLP {
+                                recentOovChatterUntil = 0
                                 let q = max(Float(0.0), min(Float(1.0), Float(1.0) + bestLP / Float(2.8)))
                                 let conf = max(78, min(96, Int(round(Float(78.0) + q * Float(18.0)))))
                                 emitAcceptedCard(label: rawCore, confidence: conf, distance: 0.06, sourceTag: "dual6000h:\(primaryWord)+\(rw)", session: session)
@@ -2611,10 +2595,12 @@ public final class PersonalVoiceAIService: ObservableObject {
                             }
                         }
                         // 2c. Đồng thuận họ "ca" -> K: GTCRN nghe "cao/cá/cà/ca/k/ka" + HP80 thô giữ rõ bật hơi "k/ca/ka" ở SNR sạch (>= 5.0)
-                        if caFamily.contains(primaryWord),
+                        if !inChatterCooldown,
+                           caFamily.contains(primaryWord),
                            (rw == "k" || rw == "ca" || rw == "ka"),
                            rawSnr >= 5.0,
                            (!rawZip.hasLogProb || rawZip.avgLogProb >= agreeLP) {
+                            recentOovChatterUntil = 0
                             let q = max(Float(0.0), min(Float(1.0), Float(1.0) + rawZip.avgLogProb / Float(2.8)))
                             let conf = rawZip.hasLogProb ? max(78, min(95, Int(round(Float(78.0) + q * Float(17.0))))) : 90
                             emitAcceptedCard(label: .king, confidence: conf, distance: 0.06, sourceTag: "dualK:\(primaryWord)+\(rw)", session: session)
@@ -2626,13 +2612,12 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C2b. Bộ xác thực trượt nguyên âm đôi /a->i/ đã train từ 26 mẫu "hai" thật (khử kép EQ mic + âm lượng, <0.1ms):
-        //      3 khóa chống nhảy giả tuyệt đối:
-        //      (1) KHÔNG bao giờ chạy trước Zipformer 6000h;
-        //      (2) KHÔNG bao giờ chạy trên im lặng "" hay câu >= 2 từ hay lúc đang có tiếng nói chuyện ngoài;
-        //      (3) CHỈ cứu lá 2 khi Zipformer đã nghe đúng 1 từ mờ thuộc nhóm gần "hai" VÀ độ khớp >= 0.78/0.75/0.72!
-        if !inChatterCooldown && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
+        //      Khóa siêu chặt 0.84 / 0.81 / 0.78 (0.85 trong 0.6s sau hội thoại) — KHÔNG chạy trên im lặng "" hay câu >= 2 từ!
+        if haiBlurWords.contains(primaryWord) || primaryWord == "hai" {
+            let needHaiSim = inChatterCooldown ? max(sens.haiGlideMinSim, Float(0.85)) : sens.haiGlideMinSim
             let haiSim = evaluateHaiGlideSimilarity(for: fullPiece)
-            if haiSim >= sens.haiGlideMinSim {
+            if haiSim >= needHaiSim {
+                recentOovChatterUntil = 0
                 let conf = max(84, min(98, Int(round(haiSim * Float(100.0)))))
                 emitAcceptedCard(
                     label: .two,
@@ -2646,8 +2631,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C3. Biệt danh tự học từ mẫu train trên máy (vd đọc "ẩn" -> Zipformer nghe "à"):
-        // Bắt buộc ĐỒNG THỜI đạt logProb >= -1.50 VÀ khớp sát mẫu giọng thật của chính lá đó (<= 0.18) -> chặn 100% "2/3/8 + ồn -> à"!
-        if zipWords.count == 1 && builtInSingle == nil {
+        // Bắt buộc không trong cooldown hội thoại + logProb >= -1.50 + khớp sát mẫu giọng thật của chính lá đó (<= 0.18)!
+        if !inChatterCooldown && zipWords.count == 1 && builtInSingle == nil {
             let word = zipWords[0]
             templateLock.lock()
             let aliasMatch = learnedAliases[word]
@@ -2678,24 +2663,11 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // D. Dự phòng Personal AI v4:
-        //    - Khi Zipformer 6000h đang hoạt động: KHÓA CHẶT chống đoán mò tạp âm (chỉ mở nếu đã train >= 4 lá thật,
-        //      không nâng trần snrLift, không dùng biên ảo 1 lá, và ở chế độ Chặt thì tắt hẳn!).
-        //    - Khi máy thiếu model Zipformer: giữ nguyên hoạt động độc lập của Personal AI v4.
-        if let v4 = v4Outcome, v4.accepted, let lbl = v4.label {
-            if zipReady {
-                let maxAllowedD = sens.branchDMaxDistanceWhenZipReady
-                let minAllowedM = sens.branchDMinMarginWhenZipReady
-                if maxAllowedD > 0,
-                   v4.trainedCardLabelCount >= 4,
-                   v4.distance <= maxAllowedD,
-                   v4.margin >= minAllowedM {
-                    emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4", session: session)
-                    return
-                }
-            } else {
-                emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4", session: session)
-                return
-            }
+        //    - Khi Zipformer 6000h đang hoạt động (`zipReady == true`): TẮT HOÀN TOÀN không đoán chữ từ DTW sau khi 6000h đã loại!
+        //    - Chỉ bật khi máy thiếu file model Zipformer (`!zipReady`).
+        if !zipReady, let v4 = v4Outcome, v4.accepted, let lbl = v4.label {
+            emitAcceptedCard(label: lbl, confidence: v4.confidence, distance: v4.distance, sourceTag: "v4", session: session)
+            return
         }
         
         // E. Loại bỏ sạch mọi tạp âm / từ ngoài lề / kết quả mơ hồ
