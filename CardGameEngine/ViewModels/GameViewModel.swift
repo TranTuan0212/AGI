@@ -900,6 +900,21 @@ public class GameViewModel: ObservableObject {
             startVoiceRecordingNow()
         }
     }
+    
+    /// Mở bảng hệ thống iOS để chọn "Tách giọng nói (Voice Isolation)" chính chủ Apple (chỉ lọc âm thanh, KHÔNG dùng Apple Speech ghép chữ)
+    public func openAppleMicrophoneModesUI(autoStartMicIfNeeded: Bool = true) {
+        if !personalVoiceAI.useAppleVoiceProcessing {
+            personalVoiceAI.useAppleVoiceProcessing = true
+        }
+        if autoStartMicIfNeeded && !isAnyVoiceRecording && LicenseService.shared.isVoiceUnlocked {
+            startVoiceRecordingNow()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.personalVoiceAI.presentAppleMicrophoneModesUI()
+            }
+        } else {
+            personalVoiceAI.presentAppleMicrophoneModesUI()
+        }
+    }
 
     private func startVoiceRecordingNow() {
         currentSegmentConfirmedCards.removeAll()
@@ -918,7 +933,9 @@ public class GameViewModel: ObservableObject {
                 self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
                 return
             }
-            self.voiceBannerText = "🚀 AI Tiếng Việt 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+            self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
+                ? "🎙️ Mic Apple + AI 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+                : "🚀 AI Tiếng Việt 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
             self.personalVoiceAI.startLiveRecognition(
                 onCardRecognized: { [weak self] label, confidence, distance in
                     DispatchQueue.main.async {

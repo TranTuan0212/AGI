@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Accelerate
 import QuartzCore
+import UIKit
 #if canImport(SherpaOnnx)
 import SherpaOnnx
 #endif
@@ -232,6 +233,24 @@ public final class PersonalVoiceAIService: ObservableObject {
     @Published public var isNeuralVadActive: Bool = false
     @Published public var isNeuralDenoiserActive: Bool = false
     @Published public var isZipformerReady: Bool = false
+    /// Bật lọc chống ồn phần cứng đa-mic của Apple (VPIO + mở chế độ Tách giọng nói / Voice Isolation của iOS; vẫn dùng 100% AI 6000h chống ghép chữ)
+    @Published public var useAppleVoiceProcessing: Bool {
+        didSet {
+            guard oldValue != useAppleVoiceProcessing else { return }
+            templateLock.lock()
+            syncedUseAppleVoiceProcessing = useAppleVoiceProcessing
+            templateLock.unlock()
+            UserDefaults.standard.set(useAppleVoiceProcessing, forKey: "personal_voice_ai_apple_vp_enabled")
+            refreshAppleMicModeStatus()
+            refreshCalibrationSummary()
+            if isRecording {
+                restartAudioEnginePreservingCallbacks()
+            }
+        }
+    }
+    @Published public var isAppleVpioRunning: Bool = false
+    @Published public var isAppleVoiceIsolationActive: Bool = false
+    @Published public var appleMicModeName: String = "Tiêu chuẩn"
     @Published public var sensitivity: PersonalAISensitivity {
         didSet {
             templateLock.lock()
@@ -242,12 +261,20 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     private var syncedSensitivity: PersonalAISensitivity = .balanced
+    private var syncedUseAppleVoiceProcessing: Bool = false
     
     private func currentSensitivitySnapshot() -> PersonalAISensitivity {
         templateLock.lock()
         let s = syncedSensitivity
         templateLock.unlock()
         return s
+    }
+    
+    private func currentUseAppleVoiceProcessingSnapshot() -> Bool {
+        templateLock.lock()
+        let v = syncedUseAppleVoiceProcessing
+        templateLock.unlock()
+        return v
     }
     
     /// Cho phép mở mic đọc bài ngay khi Zipformer 6000h đã sẵn sàng hoặc đã có mẫu tự train
@@ -372,6 +399,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var zipformerRecognizer: SherpaOnnxOfflineRecognizer? = nil
     #endif
     private var sileroPending512: [Float] = []
+    private var isAppleVpioActiveOnQueue: Bool = false
     // Nhánh sạch HP80 (bảo toàn F0 76–421Hz cho YIN/MFCC/Zipformer) đồng bộ 1:1 với Silero + nhánh HP80 thô trước GTCRN (bảo toàn âm bật /k/ của "ca"!)
     private var hp80PrevIn: Float = 0.0
     private var hp80PrevOut: Float = 0.0
@@ -424,18 +452,24 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var onErrorCallback: ((String) -> Void)? = nil
     
     private var routeChangeObserver: NSObjectProtocol?
+    private var interruptionObserver: NSObjectProtocol?
+    private var didBecomeActiveObserver: NSObjectProtocol?
     
     public init() {
         let savedSens = UserDefaults.standard.object(forKey: "personal_voice_ai_sensitivity") as? Int ?? PersonalAISensitivity.balanced.rawValue
         let resolvedSens = PersonalAISensitivity(rawValue: savedSens) ?? .balanced
         self.sensitivity = resolvedSens
         self.syncedSensitivity = resolvedSens
+        let savedAppleVP = UserDefaults.standard.bool(forKey: "personal_voice_ai_apple_vp_enabled")
+        self.useAppleVoiceProcessing = savedAppleVP
+        self.syncedUseAppleVoiceProcessing = savedAppleVP
         
         self.fftSetup = vDSP_create_fftsetup(fftLog2N, FFTRadix(kFFTRadix2))
         buildDSPMatrices()
         loadTemplatesFromDisk()
         initNeuralEnginesAsync()
         updateAudioInputDevice()
+        refreshAppleMicModeStatus()
         
         routeChangeObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.routeChangeNotification,
@@ -443,11 +477,34 @@ public final class PersonalVoiceAIService: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             self?.updateAudioInputDevice()
+            self?.refreshAppleMicModeStatus()
+        }
+        
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            self?.handleAudioSessionInterruption(notification)
+        }
+        
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshAppleMicModeStatus()
         }
     }
     
     deinit {
         if let observer = routeChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = interruptionObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = didBecomeActiveObserver {
             NotificationCenter.default.removeObserver(observer)
         }
         if let setup = fftSetup {
@@ -777,6 +834,77 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
+    /// Đọc chế độ Micro hệ thống của Apple (Tiêu chuẩn / Tách giọng nói / Phổ rộng)
+    public func refreshAppleMicModeStatus() {
+        let activeMode = AVCaptureDevice.activeMicrophoneMode
+        let preferredMode = AVCaptureDevice.preferredMicrophoneMode
+        let effectiveMode: AVCaptureDevice.MicrophoneMode = (activeMode == .voiceIsolation || preferredMode == .voiceIsolation) ? .voiceIsolation : activeMode
+        let label: String
+        let isIsolation: Bool
+        switch effectiveMode {
+        case .voiceIsolation:
+            label = "Tách giọng nói"
+            isIsolation = true
+        case .wideSpectrum:
+            label = "Phổ rộng"
+            isIsolation = false
+        case .standard:
+            label = "Tiêu chuẩn"
+            isIsolation = false
+        @unknown default:
+            label = "Tiêu chuẩn"
+            isIsolation = false
+        }
+        let apply = {
+            let changed = (self.isAppleVoiceIsolationActive != isIsolation || self.appleMicModeName != label)
+            self.isAppleVoiceIsolationActive = isIsolation
+            self.appleMicModeName = label
+            if changed {
+                self.refreshCalibrationSummary()
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+    
+    /// Mở bảng hệ thống iOS cho phép chọn thẳng "Tách giọng nói (Voice Isolation)" của Apple
+    public func presentAppleMicrophoneModesUI() {
+        let openUI = {
+            if !self.useAppleVoiceProcessing {
+                self.useAppleVoiceProcessing = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+                }
+            } else {
+                AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.refreshAppleMicModeStatus()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.refreshAppleMicModeStatus()
+            }
+        }
+        if Thread.isMainThread { openUI() } else { DispatchQueue.main.async(execute: openUI) }
+    }
+    
+    private func handleAudioSessionInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeRaw = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+            return
+        }
+        if type == .ended {
+            let optionsRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            // Khởi động lại sạch AVAudioEngine sau cuộc gọi/Siri để tránh lỗi treo tap VPIO trên iOS 18+
+            if options.contains(.shouldResume),
+               self.isRecording,
+               (self.onCardRecognized != nil || self.currentTrainingLabel != nil) {
+                self.restartAudioEnginePreservingCallbacks()
+            }
+        }
+    }
+    
     public func requestMicrophonePermission(completion: @escaping (Bool) -> Void) {
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             DispatchQueue.main.async {
@@ -1067,7 +1195,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         let quietTh = baseQuietThreshold()
         let apply = {
             let coreBadge: String
-            if self.isZipformerReady && self.isNeuralVadActive && self.isNeuralDenoiserActive {
+            if self.useAppleVoiceProcessing && self.isZipformerReady && self.isNeuralVadActive {
+                if self.isAppleVoiceIsolationActive {
+                    coreBadge = "🎙️ Mic Apple (Tách giọng nói) + AI 6000h ON"
+                } else {
+                    coreBadge = "🎙️ Mic Apple (Voice DSP) + AI 6000h ON"
+                }
+            } else if self.isZipformerReady && self.isNeuralVadActive && self.isNeuralDenoiserActive {
                 coreBadge = "🚀 AI 6000h + GTCRN + Dual-Pass ON"
             } else if self.isZipformerReady && self.isNeuralVadActive {
                 coreBadge = "🚀 AI 6000h + Fast Silero ON"
@@ -1247,6 +1381,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         DispatchQueue.main.async {
             self.isRecording = false
             self.isTrainingMode = false
+            self.isAppleVpioRunning = false
             self.audioLevel = 0.0
             self.clarityStatus = "⚪ Sẵn sàng"
             self.clarityColor = "gray"
@@ -1270,6 +1405,34 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
     }
     
+    /// Khởi động lại sạch AVAudioEngine (giữ nguyên toàn bộ callbacks & chế độ train/live) khi bật/tắt Mic Apple hoặc sau cuộc gọi đến
+    private func restartAudioEnginePreservingCallbacks() {
+        audioLock.lock()
+        isAcceptingAudio = false
+        resampleRemainder48k.removeAll(keepingCapacity: false)
+        meterHpPrevIn = 0.0
+        meterHpPrevOut = 0.0
+        audioLock.unlock()
+        
+        sessionID = UUID()
+        
+        let engineToStop = self.audioEngine
+        let wasTap = self.isTapInstalled
+        self.audioEngine = nil
+        self.isTapInstalled = false
+        if let engine = engineToStop {
+            if wasTap {
+                _ = ObjcTryCatch({
+                    engine.inputNode.removeTap(onBus: 0)
+                }, nil)
+            }
+            if engine.isRunning {
+                engine.stop()
+            }
+        }
+        startAudioEngineInternal()
+    }
+    
     private func startAudioEngineInternal() {
         let audioSession = AVAudioSession.sharedInstance()
         if audioSession.recordPermission == .denied {
@@ -1280,13 +1443,20 @@ public final class PersonalVoiceAIService: ObservableObject {
         
         let activeSession = UUID()
         self.sessionID = activeSession
+        let useAppleVP = currentUseAppleVoiceProcessingSnapshot()
         
         do {
-            // Mở toàn bộ pre-amp micro chuẩn (.default + gain 1.0) nhạy 4x–8x tầm đặt bàn;
-            // Fast Clean-Reset Silero VAD + 6000h Zipformer-vi chặn sạch tạp âm/gõ/quạt/OOV!
-            try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetooth])
-            try? audioSession.setPreferredSampleRate(16000.0)
-            try? audioSession.setPreferredIOBufferDuration(0.005)
+            // Chế độ mặc định (.default + gain 1.0): thu xa nhạy 4x–8x đặt bàn kết hợp GTCRN + Dual-Pass 6000h.
+            // Chế độ Mic Apple (.voiceChat + setVoiceProcessingEnabled): kích hoạt chống ồn đa-mic phần cứng & mở khóa "Tách giọng nói" của iOS!
+            let sessionMode: AVAudioSession.Mode = useAppleVP ? .voiceChat : .default
+            try audioSession.setCategory(.playAndRecord, mode: sessionMode, options: [.defaultToSpeaker, .allowBluetooth])
+            if useAppleVP {
+                try? audioSession.setPreferredSampleRate(48000.0)
+                try? audioSession.setPreferredIOBufferDuration(0.01)
+            } else {
+                try? audioSession.setPreferredSampleRate(16000.0)
+                try? audioSession.setPreferredIOBufferDuration(0.005)
+            }
             
             if let availableInputs = audioSession.availableInputs {
                 if let bt = availableInputs.first(where: { $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE }) {
@@ -1308,8 +1478,27 @@ public final class PersonalVoiceAIService: ObservableObject {
             let engine = AVAudioEngine()
             self.audioEngine = engine
             let inputNode = engine.inputNode
+            
+            // Bật Voice Processing phần cứng (AEC + AGC + Noise Suppression + hỗ trợ iOS Voice Isolation) TRƯỚC khi lấy outputFormat
+            var vpioEnabledNow = false
+            if useAppleVP {
+                do {
+                    try inputNode.setVoiceProcessingEnabled(true)
+                    inputNode.isVoiceProcessingBypassed = false
+                    inputNode.isVoiceProcessingAGCEnabled = true
+                    if #available(iOS 17.0, *) {
+                        var duckingConfig = AVAudioVoiceProcessingOtherAudioDuckingConfiguration()
+                        duckingConfig.duckingLevel = .min
+                        inputNode.voiceProcessingOtherAudioDuckingConfiguration = duckingConfig
+                    }
+                    vpioEnabledNow = true
+                } catch {
+                    vpioEnabledNow = false
+                }
+            }
+            
             let format = inputNode.outputFormat(forBus: 0)
-            guard format.sampleRate > 0 else {
+            guard format.sampleRate > 0 && format.channelCount > 0 else {
                 onErrorCallback?("Không tìm thấy thiết bị thu âm hợp lệ.")
                 stopRecording()
                 return
@@ -1324,11 +1513,15 @@ public final class PersonalVoiceAIService: ObservableObject {
             isAcceptingAudio = true
             audioLock.unlock()
             
+            let vpioFlagForQueue = vpioEnabledNow
             processingQueue.async { [weak self] in
-                self?.resetStreamingVadStateOnQueue(clearNoiseProfile: true)
+                guard let self = self else { return }
+                self.isAppleVpioActiveOnQueue = vpioFlagForQueue
+                self.resetStreamingVadStateOnQueue(clearNoiseProfile: true)
             }
             
-            inputNode.installTap(onBus: 0, bufferSize: 512, format: format) { [weak self] buffer, _ in
+            let tapBufferSize: AVAudioFrameCount = vpioEnabledNow ? 1024 : 512
+            inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: format) { [weak self] buffer, _ in
                 guard let self = self else { return }
                 self.handleAudioTapBuffer(buffer, session: activeSession)
             }
@@ -1337,13 +1530,27 @@ public final class PersonalVoiceAIService: ObservableObject {
             engine.prepare()
             try engine.start()
             
+            self.refreshAppleMicModeStatus()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.refreshAppleMicModeStatus()
+            }
+            
             let devName = self.currentInputDeviceName
             let syncCb = self.onExternalStatusSync
-            let statusMsg = self.isZipformerReady ? "🚀 AI 6000h + Fast Silero đang nghe..." : "🧠 Silero Neural đang nghe..."
+            let statusMsg: String
+            if vpioEnabledNow && self.isZipformerReady {
+                statusMsg = "🎙️ Mic Apple + AI 6000h đang nghe..."
+            } else if self.isZipformerReady {
+                statusMsg = "🚀 AI 6000h + Fast Silero đang nghe..."
+            } else {
+                statusMsg = "🧠 Silero Neural đang nghe..."
+            }
             DispatchQueue.main.async {
                 self.isRecording = true
+                self.isAppleVpioRunning = vpioEnabledNow
                 self.clarityStatus = statusMsg
                 self.clarityColor = "gray"
+                self.refreshCalibrationSummary()
             }
             syncCb?(true, 0.0, statusMsg, "gray", devName)
             
@@ -1486,12 +1693,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         #if canImport(SherpaOnnx)
         guard let vad = self.sileroVad else { return }
         // Khử ồn nơ-ron GTCRN thời gian thực (535KB, ~3ms/gói 32ms) trước cả Silero VAD lẫn Zipformer-vi!
-        // OnlineSpeechDenoiser tự gom frameShift=256 mẫu liên tục -> đồng bộ chính xác từng mẫu với `rawPreDenoiserQueue`
-        // để giữ song song bản gốc HP80 (`rawRing`) bảo toàn âm bật hơi ngắn /k/ của "ca" mà KHÔNG làm lệch khung!
+        // Khi người dùng bật Chống ồn Mic Apple (VPIO phần cứng đang hoạt động): BỎ QUA GTCRN để tránh lọc chồng làm méo phụ âm ngắn!
+        // Khi dùng chế độ Đặt bàn mặc định: GTCRN chạy liên tục đồng bộ 1:1 với `rawPreDenoiserQueue` cho Dual-Pass 6000h Consensus.
+        let useSoftwareDenoiser = !isAppleVpioActiveOnQueue
         let feedSamples: [Float]
         let alignedRawSamples: [Float]
         rawPreDenoiserQueue.append(contentsOf: samples16k)
-        if let denoiser = self.onlineDenoiser {
+        if useSoftwareDenoiser, let denoiser = self.onlineDenoiser {
             let denoised = denoiser.run(samples: samples16k, sampleRate: 16000)
             feedSamples = denoised.samples
             let nOut = feedSamples.count
@@ -1688,9 +1896,10 @@ public final class PersonalVoiceAIService: ObservableObject {
                                 
                                 guard self.sessionID == session else { return }
                                 if segFull.count >= frameSize {
+                                    let passRawSeg: [Float]? = useSoftwareDenoiser ? rawSegFull : nil
                                     handleConfirmedSpeechSegment(
                                         segFull,
-                                        rawSegSamples: rawSegFull,
+                                        rawSegSamples: passRawSeg,
                                         recentNoise: recentNoiseSamples,
                                         bgNoiseFallback: bgCleanRms,
                                         session: session
@@ -1757,9 +1966,10 @@ public final class PersonalVoiceAIService: ObservableObject {
                     rawSegSamples = fallbackSamples
                 }
                 if cleanSegSamples.count >= frameSize {
+                    let passRawSeg: [Float]? = useSoftwareDenoiser ? rawSegSamples : nil
                     handleConfirmedSpeechSegment(
                         cleanSegSamples,
-                        rawSegSamples: rawSegSamples,
+                        rawSegSamples: passRawSeg,
                         recentNoise: recentNoiseSamples,
                         bgNoiseFallback: bgCleanRms,
                         session: session

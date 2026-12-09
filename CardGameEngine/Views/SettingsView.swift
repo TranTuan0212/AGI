@@ -210,6 +210,39 @@ public struct SettingsView: View {
                     }
                     .padding(.vertical, 2)
                     
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("🎙️ Chống ồn Mic Apple (Voice Isolation)", isOn: $viewModel.personalVoiceAI.useAppleVoiceProcessing)
+                        
+                        if viewModel.personalVoiceAI.useAppleVoiceProcessing {
+                            HStack {
+                                Text("Chế độ Mic iOS: \(viewModel.personalVoiceAI.appleMicModeName)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? .green : .orange)
+                                Spacer()
+                                Button(action: {
+                                    viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: false)
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "slider.horizontal.3")
+                                        Text("Chọn Tách giọng")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                        
+                        Text("Bật khi ngồi phòng ồn/nhiều người nói (dùng lọc đa-mic phần cứng Apple, vẫn chạy 100% AI 6000h chống ghép chữ). Tắt khi đặt máy xa trên bàn để thu nhạy tối đa. Bấm \"Chọn Tách giọng\" khi đang bật mic để khóa chế độ Tách giọng nói của iOS.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    
                     HStack {
                         Text("Thiết bị thu âm")
                         Spacer()
@@ -219,7 +252,7 @@ public struct SettingsView: View {
                             .foregroundColor(.blue)
                     }
                     
-                    Text("Đang chạy 100% offline 🚀 Fast Silero VAD (~0.17s) + AI Tiếng Việt 6000h Zipformer + Tự học giọng riêng v4 (đọc nhạy, chuẩn 3 miền, không ghép số Apple, chặn tạp âm & lời nói ngoài).")
+                    Text("Đang chạy 100% offline 🚀 Fast Silero VAD (~0.15s) + AI Tiếng Việt 6000h Dual-Pass + Tự học giọng riêng v4 (tùy chọn chống ồn đa-mic Apple Voice Isolation, không ghép số Apple, chặn tạp âm & lời nói ngoài).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

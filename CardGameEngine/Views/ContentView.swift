@@ -446,6 +446,49 @@ struct VoiceOnlyControlView: View {
                 }
             }
             
+            // Công tắc Chống ồn Mic Apple (Voice Isolation phần cứng đa-mic, vẫn chạy 100% AI 6000h chống ghép chữ)
+            HStack(spacing: 6) {
+                Button(action: {
+                    viewModel.personalVoiceAI.useAppleVoiceProcessing.toggle()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: viewModel.personalVoiceAI.useAppleVoiceProcessing ? "waveform.circle.fill" : "mic.fill")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text(viewModel.personalVoiceAI.useAppleVoiceProcessing ? "Mic Apple: BẬT" : "Mic Apple: TẮT (Đặt bàn)")
+                            .font(.system(size: 10.5, weight: .bold))
+                    }
+                    .foregroundColor(viewModel.personalVoiceAI.useAppleVoiceProcessing ? .white : .secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(viewModel.personalVoiceAI.useAppleVoiceProcessing ? Color.purple : Color(.secondarySystemBackground))
+                    .cornerRadius(10)
+                }
+                .buttonStyle(PlainButtonStyle())
+                
+                if viewModel.personalVoiceAI.useAppleVoiceProcessing {
+                    Button(action: {
+                        viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: true)
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? "checkmark.seal.fill" : "slider.horizontal.3")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? "Tách giọng Apple ✓" : "Chọn Tách giọng iOS")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundColor(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? .green : .orange)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? Color.green.opacity(0.14) : Color.orange.opacity(0.14))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10)
+                                .stroke(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? Color.green.opacity(0.45) : Color.orange.opacity(0.45), lineWidth: 1)
+                        )
+                        .cornerRadius(10)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+            }
+            
             // Action Buttons Row (Hoàn tác - KHÔNG THẤY / VÁN MỚI - Làm mới)
             HStack(spacing: 8) {
                 // Hoàn tác
