@@ -208,6 +208,51 @@ private struct CosineNormalizedTemplateV4 {
     let frameWeights: [Float] // trọng số năng lượng + nhấn mạnh phụ âm đầu (khung lặng ~0.15, phụ âm đầu 1.8x)
 }
 
+private struct QuantizedTensorJSON: Codable {
+    let shape: [Int]
+    let scale: Float
+    let b64: String
+}
+
+private struct VoiceNetV6ModelJSON: Codable {
+    let version: Int
+    let numMel: Int
+    let tSteps: Int
+    let classes: [String]
+    let classNames: [String]
+    let c1_w: QuantizedTensorJSON
+    let c1_b: [Float]
+    let c2_w: QuantizedTensorJSON
+    let c2_b: [Float]
+    let c3_w: QuantizedTensorJSON
+    let c3_b: [Float]
+    let fc_w: QuantizedTensorJSON
+    let fc_b: [Float]
+    let centroids: [String: [Float]]
+}
+
+private struct LoadedVoiceNetV6 {
+    let c1W: [Float]
+    let c1B: [Float]
+    let c2W: [Float]
+    let c2B: [Float]
+    let c3W: [Float]
+    let c3B: [Float]
+    let fcW: [Float]
+    let fcB: [Float]
+    let centroids: [Int: [Float]]
+    let classNames: [String]
+}
+
+private struct VoiceNetV6Outcome {
+    let classIndex: Int
+    let label: PersonalVoiceCardLabel
+    let className: String
+    let prob: Float
+    let margin: Float
+    let sim: Float
+}
+
 /// Engine Fast Hybrid AI Giọng Nói Tiếng Việt v4 (100% OFFLINE — KHÔNG dùng Apple Speech):
 /// 1) Fast Clean-Reset Silero VAD Neural (629 KB, kiến trúc 2 nhánh HP80 sạch / Biquad HP180 + AGC mượt p15):
 ///    - Silero quyết định 100% lúc bắt đầu tiếng người thật (0% báo nhầm tiếng gõ/xào bài/quạt).
@@ -1933,7 +1978,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         let pureNoiseRms = computeRobustNoiseRms(from: recentNoise, fallback: bgNoiseFallback)
         let minValleyFrames = (currentTrainingLabel != nil) ? 10 : 8
         let ranges = splitSegmentRangesBySilentValleys(segSamples, noiseFloor: pureNoiseRms, minValleyFrames: minValleyFrames)
-        let alignedRaw = (rawSegSamples?.count == segSamples.count) ? rawSegSamples : nil
+        let alignedRaw: [Float]? = (rawSegSamples?.count == segSamples.count) ? rawSegSamples : nil
         
         for range in ranges {
             guard self.sessionID == session else { return }
@@ -2288,7 +2333,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             emitAcceptedCard(
                 label: v6.label,
                 confidence: conf,
-                distance: max(0.01, 1.0 - v6.sim),
+                distance: max(Float(0.01), Float(1.0) - v6.sim),
                 sourceTag: "v6:\(v6.className)",
                 session: session
             )
@@ -2296,12 +2341,12 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // Trích xuất đặc trưng v4 nếu cần (có mẫu tự train hoặc thiếu Silero VAD)
-        let trimmedV4 = (hasAnyUserTemplates || !isSileroVadLoadedOnQueue)
-            ? (tightTrimForV4(fullPiece, noiseFloor: noiseFloor, allowRelaxed: false) ?? fullPiece)
-            : nil
-        let featV4: (flatData: [Float], frameWeights: [Float], frameCount: Int, voicedCoreFrames: Int, noiseFraction: Float)? = trimmedV4.flatMap {
+        // Cố ý dùng khối `if` tường minh thay vì toán tử 3 ngôi `? [Float] : nil` để tránh lỗi thiếu contextual type trong Swift 5 (xem DEBUG_LOG.md)
+        var featV4: (flatData: [Float], frameWeights: [Float], frameCount: Int, voicedCoreFrames: Int, noiseFraction: Float)? = nil
+        if hasAnyUserTemplates || !isSileroVadLoadedOnQueue {
+            let trimmedV4 = tightTrimForV4(fullPiece, noiseFloor: noiseFloor, allowRelaxed: false) ?? fullPiece
             let liveNoiseMel: [Float]? = (recentNoise.count >= frameSize) ? computePercentileNoiseMelPowerV4(from: recentNoise) : nil
-            return extractRawFeaturesV4(from: $0, noiseMel: liveNoiseMel)
+            featV4 = extractRawFeaturesV4(from: trimmedV4, noiseMel: liveNoiseMel)
         }
         
         if !isSileroVadLoadedOnQueue, let feat = featV4, feat.voicedCoreFrames < 1 {
@@ -2332,7 +2377,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             emitAcceptedCard(
                 label: v6.label,
                 confidence: conf,
-                distance: max(0.01, 1.0 - v6.sim),
+                distance: max(Float(0.01), Float(1.0) - v6.sim),
                 sourceTag: "v6:\(v6.className)",
                 session: session
             )
@@ -2432,12 +2477,12 @@ public final class PersonalVoiceAIService: ObservableObject {
             let isNeighbor = voiceNetV6Neighbors(for: v6.classIndex).contains(primaryWord)
             if isNeighbor && v6.prob >= v6Th.nbrP && v6.sim >= v6Th.nbrSim && v6.margin >= 0.45 {
                 let conf = max(84, min(98, Int(round(v6.prob * 100.0))))
-                emitAcceptedCard(label: v6.label, confidence: conf, distance: max(0.02, 1.0 - v6.sim), sourceTag: "v6+\(primaryWord)", session: session)
+                emitAcceptedCard(label: v6.label, confidence: conf, distance: max(Float(0.02), Float(1.0) - v6.sim), sourceTag: "v6+\(primaryWord)", session: session)
                 return
             }
             if v6.prob >= v6Th.soloP && v6.sim >= v6Th.soloSim && v6.margin >= 0.65 {
                 let conf = max(86, min(98, Int(round(v6.prob * 100.0))))
-                emitAcceptedCard(label: v6.label, confidence: conf, distance: max(0.02, 1.0 - v6.sim), sourceTag: "v6*:\(v6.className)", session: session)
+                emitAcceptedCard(label: v6.label, confidence: conf, distance: max(Float(0.02), Float(1.0) - v6.sim), sourceTag: "v6*:\(v6.className)", session: session)
                 return
             }
         }
@@ -3109,51 +3154,6 @@ public final class PersonalVoiceAIService: ObservableObject {
     }
     
     // MARK: - TinyVoiceCNN1D v6 (30KB INT8, <0.5ms thuần Accelerate/vDSP cho các voice đã train: hai, không, ca, già)
-    private struct QuantizedTensorJSON: Codable {
-        let shape: [Int]
-        let scale: Float
-        let b64: String
-    }
-    
-    private struct VoiceNetV6ModelJSON: Codable {
-        let version: Int
-        let numMel: Int
-        let tSteps: Int
-        let classes: [String]
-        let classNames: [String]
-        let c1_w: QuantizedTensorJSON
-        let c1_b: [Float]
-        let c2_w: QuantizedTensorJSON
-        let c2_b: [Float]
-        let c3_w: QuantizedTensorJSON
-        let c3_b: [Float]
-        let fc_w: QuantizedTensorJSON
-        let fc_b: [Float]
-        let centroids: [String: [Float]]
-    }
-    
-    private struct LoadedVoiceNetV6 {
-        let c1W: [Float]
-        let c1B: [Float]
-        let c2W: [Float]
-        let c2B: [Float]
-        let c3W: [Float]
-        let c3B: [Float]
-        let fcW: [Float]
-        let fcB: [Float]
-        let centroids: [Int: [Float]]
-        let classNames: [String]
-    }
-    
-    private struct VoiceNetV6Outcome {
-        let classIndex: Int
-        let label: PersonalVoiceCardLabel
-        let className: String
-        let prob: Float
-        let margin: Float
-        let sim: Float
-    }
-    
     private func decodeQuantizedInt8(_ tensor: QuantizedTensorJSON, expectedCount: Int) -> [Float]? {
         guard let rawData = Data(base64Encoded: tensor.b64), rawData.count == expectedCount else { return nil }
         var out = [Float](repeating: 0, count: expectedCount)
@@ -3306,12 +3306,12 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        let meanM = max(sumMel / Float(nfr * numMelV6), 1e-12)
-        let invMeanM = 1.0 / meanM
+        let meanM = max(sumMel / Float(nfr * numMelV6), Float(1e-12))
+        let invMeanM = Float(1.0) / meanM
         var logMel = [Float](repeating: 0, count: nfr * numMelV6)
         var lmSum: Float = 0
         for i in 0..<logMel.count {
-            let v = log(mel[i] * invMeanM + 0.03)
+            let v = logf(mel[i] * invMeanM + 0.03)
             logMel[i] = v
             lmSum += v
         }
@@ -3321,16 +3321,16 @@ public final class PersonalVoiceAIService: ObservableObject {
             let d = logMel[i] - lmMean
             lmVar += d * d
         }
-        let invLmStd = 1.0 / max(sqrt(lmVar / Float(logMel.count)), Float(0.25))
+        let invLmStd = Float(1.0) / max(sqrtf(lmVar / Float(logMel.count)), Float(0.25))
         for i in 0..<logMel.count {
             logMel[i] = (logMel[i] - lmMean) * invLmStd
         }
         
-        let invMaxE = 1.0 / max(maxFrE, Float(1e-5))
+        let invMaxE = Float(1.0) / max(maxFrE, Float(1e-5))
         var env = [Float](repeating: 0, count: nfr)
         var envSum: Float = 0
         for f in 0..<nfr {
-            let v = log(frE[f] * invMaxE + 0.03)
+            let v = logf(frE[f] * invMaxE + 0.03)
             env[f] = v
             envSum += v
         }
@@ -3340,13 +3340,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             let d = env[f] - envMean
             envVar += d * d
         }
-        let invEnvStd = 1.0 / max(sqrt(envVar / Float(nfr)), Float(0.25))
+        let invEnvStd = Float(1.0) / max(sqrtf(envVar / Float(nfr)), Float(0.25))
         for f in 0..<nfr { env[f] = (env[f] - envMean) * invEnvStd }
         
         var flux = [Float](repeating: 0, count: nfr)
         var fluxSum: Float = 0
         if nfr > 1 {
-            let invBands = 1.0 / Float(numMelV6)
+            let invBands = Float(1.0) / Float(numMelV6)
             for f in 1..<nfr {
                 let prevB = (f - 1) * numMelV6
                 let currB = f * numMelV6
@@ -3365,7 +3365,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 let d = flux[f] - fluxMean
                 fluxVar += d * d
             }
-            let invFluxStd = 1.0 / max(sqrt(fluxVar / Float(nfr)), Float(0.25))
+            let invFluxStd = Float(1.0) / max(sqrtf(fluxVar / Float(nfr)), Float(0.25))
             for f in 0..<nfr { flux[f] = (flux[f] - fluxMean) * invFluxStd }
         }
         
@@ -3375,10 +3375,10 @@ public final class PersonalVoiceAIService: ObservableObject {
         let scaleT = Float(nfr - 1) / Float(tSteps - 1)
         for t in 0..<tSteps {
             let pos = Float(t) * scaleT
-            let i0 = min(nfr - 1, max(0, Int(floor(pos))))
+            let i0 = min(nfr - 1, max(0, Int(floorf(pos))))
             let i1 = min(nfr - 1, i0 + 1)
             let frac = pos - Float(i0)
-            let w0 = 1.0 - frac
+            let w0 = Float(1.0) - frac
             for b in 0..<numMelV6 {
                 out[b * tSteps + t] = logMel[i0 * numMelV6 + b] * w0 + logMel[i1 * numMelV6 + b] * frac
             }
@@ -3447,7 +3447,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 guard let wb = wBuf.baseAddress, let eb = eBuf.baseAddress else { return }
                 for o in 0..<5 {
                     var dot: Float = 0
-                    vDSP_dotpr(wb.advanced(by: o * 192), 1, eb, 1, &dot, 192)
+                    vDSP_dotpr(wb.advanced(by: o * 192), 1, eb, 1, &dot, vDSP_Length(192))
                     logits[o] = dot + model.fcB[o]
                 }
             }
@@ -3457,21 +3457,21 @@ public final class PersonalVoiceAIService: ObservableObject {
         var exps = [Float](repeating: 0, count: 5)
         var sumExp: Float = 0
         for o in 0..<5 {
-            let e = exp(logits[o] - maxLogit)
+            let e = expf(logits[o] - maxLogit)
             exps[o] = e
             sumExp += e
         }
-        let invSum = 1.0 / max(sumExp, Float(1e-9))
+        let invSum = Float(1.0) / max(sumExp, Float(1e-9))
         let probs = exps.map { $0 * invSum }
         
         var normSq: Float = 0
-        vDSP_svesq(emb, 1, &normSq, 192)
-        let invNorm = 1.0 / max(sqrt(normSq), Float(1e-6))
+        vDSP_svesq(emb, 1, &normSq, vDSP_Length(192))
+        let invNorm = Float(1.0) / max(sqrtf(normSq), Float(1e-6))
         var sims: [Int: Float] = [:]
         for cid in 1...4 {
             if let cent = model.centroids[cid] {
                 var dot: Float = 0
-                vDSP_dotpr(emb, 1, cent, 1, &dot, 192)
+                vDSP_dotpr(emb, 1, cent, 1, &dot, vDSP_Length(192))
                 sims[cid] = dot * invNorm
             }
         }
