@@ -3158,7 +3158,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         guard let rawData = Data(base64Encoded: tensor.b64), rawData.count == expectedCount else { return nil }
         var out = [Float](repeating: 0, count: expectedCount)
         let scale = tensor.scale
-        rawData.withUnsafeBytes { rawBuf in
+        // Cố ý ghi rõ `(rawBuf: UnsafeRawBufferPointer)` để tránh lỗi `ambiguous use of 'withUnsafeBytes'` khi truyền vào `Int8(bitPattern:)` (xem DEBUG_LOG.md)
+        rawData.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) in
             for i in 0..<expectedCount {
                 let q = Int8(bitPattern: rawBuf[i])
                 out[i] = Float(q) * scale
