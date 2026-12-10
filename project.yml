@@ -22,10 +22,15 @@ targets:
           - "Resources/SileroVAD/**"
           - Resources/SherpaModel
           - "Resources/SherpaModel/**"
+          - Resources/SpeakerModel
+          - "Resources/SpeakerModel/**"
       - path: CardGameEngine/Resources/SileroVAD
         type: folder
         buildPhase: resources
       - path: CardGameEngine/Resources/SherpaModel
+        type: folder
+        buildPhase: resources
+      - path: CardGameEngine/Resources/SpeakerModel
         type: folder
         buildPhase: resources
     dependencies:

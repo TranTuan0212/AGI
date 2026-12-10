@@ -217,6 +217,33 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
         case .sensitive: return 24.0
         }
     }
+    
+    /// Ngưỡng tương đồng vân giọng chủ (CAM++ 192-chiều) cho 1 lá ngắn (< 0.70s)
+    public var ownerMinSimShort: Float {
+        switch self {
+        case .strict: return 0.32
+        case .balanced: return 0.27
+        case .sensitive: return 0.22
+        }
+    }
+    
+    /// Ngưỡng tương đồng vân giọng chủ (CAM++ 192-chiều) cho chuỗi đọc nối nhanh (>= 0.70s)
+    public var ownerMinSimBurst: Float {
+        switch self {
+        case .strict: return 0.36
+        case .balanced: return 0.31
+        case .sensitive: return 0.26
+        }
+    }
+    
+    /// Ngưỡng điểm tin cậy trung bình tối thiểu khi giải mã chuỗi đọc nối nhanh 2–8 lá bài liền hơi
+    public var zipBurstMinLogProb: Float {
+        switch self {
+        case .strict: return -1.15
+        case .balanced: return -1.40
+        case .sensitive: return -1.65
+        }
+    }
 }
 
 /// Mẫu giọng nói v4: lưu đặc trưng 30 chiều (Area-Norm Mel 100-3800Hz + Global F0 + Delta-F0 + Energy/Onset Weights) + PCM 16kHz + nhãn phát âm Zipformer
@@ -261,6 +288,14 @@ private struct CosineNormalizedTemplateV4 {
     let frameWeights: [Float] // trọng số năng lượng + nhấn mạnh phụ âm đầu (khung lặng ~0.15, phụ âm đầu 1.8x)
 }
 
+/// Hồ sơ Vân Giọng Chủ v1 (CAM++ 192 chiều, lưu tối đa 8 lượt đọc mẫu + tâm vân giọng chuẩn hóa L2)
+private struct OwnerVoiceprintStoreV1: Codable {
+    let version: Int
+    let dim: Int
+    let clips: [[Float]]
+    let centroid: [Float]
+}
+
 /// Engine Fast Hybrid AI Giọng Nói Tiếng Việt v4 (100% OFFLINE — KHÔNG dùng Apple Speech):
 /// 1) Fast Clean-Reset Silero VAD Neural (629 KB, kiến trúc 2 nhánh HP80 sạch / Biquad HP180 + AGC mượt p15):
 ///    - Silero quyết định 100% lúc bắt đầu tiếng người thật (0% báo nhầm tiếng gõ/xào bài/quạt).
@@ -288,6 +323,24 @@ public final class PersonalVoiceAIService: ObservableObject {
     @Published public var isNeuralVadActive: Bool = false
     @Published public var isNeuralDenoiserActive: Bool = false
     @Published public var isZipformerReady: Bool = false
+    @Published public var isSpeakerModelReady: Bool = false
+    @Published public var ownerVoiceClipsCount: Int = 0
+    @Published public var isEnrollingOwnerVoice: Bool = false
+    @Published public var lastOwnerSimilarity: Float = 0.0
+    /// Khóa Vân Giọng Chủ (CAM++ 192-chiều offline): bật khi đã thu giọng chủ để chỉ nhận giọng chủ & chặn người xung quanh / TV / tạp âm
+    @Published public var isOwnerVoiceLockEnabled: Bool {
+        didSet {
+            guard oldValue != isOwnerVoiceLockEnabled else { return }
+            templateLock.lock()
+            syncedOwnerVoiceLockEnabled = isOwnerVoiceLockEnabled
+            templateLock.unlock()
+            UserDefaults.standard.set(isOwnerVoiceLockEnabled, forKey: "personal_voice_ai_owner_lock_enabled")
+            refreshCalibrationSummary()
+        }
+    }
+    public var hasOwnerVoiceprint: Bool {
+        return ownerVoiceClipsCount > 0
+    }
     /// Bật lọc chống ồn phần cứng đa-mic của Apple (VPIO + mở chế độ Tách giọng nói / Voice Isolation của iOS; vẫn dùng 100% AI 6000h chống ghép chữ)
     @Published public var useAppleVoiceProcessing: Bool {
         didSet {
@@ -317,6 +370,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     }
     private var syncedSensitivity: PersonalAISensitivity = .balanced
     private var syncedUseAppleVoiceProcessing: Bool = false
+    private var syncedOwnerVoiceLockEnabled: Bool = false
     
     private func currentSensitivitySnapshot() -> PersonalAISensitivity {
         templateLock.lock()
@@ -330,6 +384,15 @@ public final class PersonalVoiceAIService: ObservableObject {
         let v = syncedUseAppleVoiceProcessing
         templateLock.unlock()
         return v
+    }
+    
+    private func currentOwnerVoiceLockSnapshot() -> (enabled: Bool, clips: [[Float]], centroid: [Float]) {
+        templateLock.lock()
+        let enabled = syncedOwnerVoiceLockEnabled
+        let clips = ownerVoiceClips
+        let centroid = ownerVoiceCentroid
+        templateLock.unlock()
+        return (enabled, clips, centroid)
     }
     
     /// Cho phép mở mic đọc bài ngay khi Zipformer 6000h đã sẵn sàng hoặc đã có mẫu tự train
@@ -369,6 +432,11 @@ public final class PersonalVoiceAIService: ObservableObject {
     private let legacyStorageFileNameV3 = "personal_voice_ai_templates_v3.json"
     private let legacyStorageFileNameV2 = "personal_voice_ai_templates_v2.json"
     private let legacyStorageFileNameV1 = "personal_voice_ai_templates_v1.json"
+    // Hồ sơ Vân Giọng Chủ (CAM++ 192-chiều, bảo vệ bằng templateLock)
+    private var ownerVoiceClips: [[Float]] = []
+    private var ownerVoiceCentroid: [Float] = []
+    private let ownerVoiceFileName = "owner_voiceprint_v1.json"
+    private let maxOwnerVoiceClips: Int = 8
     
     // Bảng ánh xạ CHUẨN "Đúng chữ đúng số": xóa sạch bảng đồng âm nói chuyện (sao/sau/hay/nam/nằm/bay/da/gia/chính/mốt/tắm...)
     // CHỈ giữ đúng tên 14 lá bài (gồm ka/k cho K, ri/ji/zi/gi/di/j cho J) + đúng 3 âm giọng thật của người dùng (bậy, chinh, dà/dạ)!
@@ -445,6 +513,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var sileroVad: SherpaOnnxVoiceActivityDetectorWrapper? = nil
     private var onlineDenoiser: SherpaOnnxOnlineSpeechDenoiserWrapper? = nil
     private var zipformerRecognizer: SherpaOnnxOfflineRecognizer? = nil
+    private var speakerExtractor: SherpaOnnxSpeakerEmbeddingExtractorWrapper? = nil
     #endif
     private var sileroPending512: [Float] = []
     private var isAppleVpioActiveOnQueue: Bool = false
@@ -497,6 +566,8 @@ public final class PersonalVoiceAIService: ObservableObject {
     // Callbacks hiện tại
     private var currentTrainingLabel: PersonalVoiceCardLabel? = nil
     private var onTrainingSampleCaptured: ((Bool, String) -> Void)? = nil
+    private var isEnrollingOwnerOnQueue: Bool = false
+    private var onOwnerEnrollCaptured: ((Bool, Int, String) -> Void)? = nil
     private var onCardRecognized: ((PersonalVoiceCardLabel, Int, Float) -> Void)? = nil
     private var onRejectedNoise: ((Float, Float, String) -> Void)? = nil
     private var onExternalStatusSync: ((Bool, Float, String, String, String) -> Void)? = nil
@@ -514,10 +585,14 @@ public final class PersonalVoiceAIService: ObservableObject {
         let savedAppleVP = UserDefaults.standard.bool(forKey: "personal_voice_ai_apple_vp_enabled")
         self.useAppleVoiceProcessing = savedAppleVP
         self.syncedUseAppleVoiceProcessing = savedAppleVP
+        let savedOwnerLock = UserDefaults.standard.bool(forKey: "personal_voice_ai_owner_lock_enabled")
+        self.isOwnerVoiceLockEnabled = savedOwnerLock
+        self.syncedOwnerVoiceLockEnabled = savedOwnerLock
         
         self.fftSetup = vDSP_create_fftsetup(fftLog2N, FFTRadix(kFFTRadix2))
         buildDSPMatrices()
         loadTemplatesFromDisk()
+        loadOwnerVoiceprintFromDisk()
         initNeuralEnginesAsync()
         updateAudioInputDevice()
         refreshAppleMicModeStatus()
@@ -789,10 +864,30 @@ public final class PersonalVoiceAIService: ObservableObject {
                 zipLoaded = true
             }
             
+            // 4. Nạp bộ nhận diện Vân Giọng Chủ CAM++ INT8 (8.2 MB, 192 chiều, ~20ms -> Khóa Giọng Chủ chống người khác & tạp âm)
+            var spkLoaded = false
+            if let spkPath = self.findBundleResource(name: "campplus_sv_zh_en_int8", ext: "onnx", dirs: ["SpeakerModel", "SherpaModel", "SileroVAD"]),
+               FileManager.default.fileExists(atPath: spkPath) {
+                let createdSpk: SherpaOnnxSpeakerEmbeddingExtractorWrapper = autoreleasepool {
+                    var spkCfg = sherpaOnnxSpeakerEmbeddingExtractorConfig(
+                        model: spkPath,
+                        numThreads: 2,
+                        debug: 0,
+                        provider: "cpu"
+                    )
+                    return SherpaOnnxSpeakerEmbeddingExtractorWrapper(config: &spkCfg)
+                }
+                if createdSpk.impl != nil && createdSpk.dim > 0 {
+                    self.speakerExtractor = createdSpk
+                    spkLoaded = true
+                }
+            }
+            
             DispatchQueue.main.async {
                 self.isNeuralVadActive = vadLoaded
                 self.isNeuralDenoiserActive = denoiserLoaded
                 self.isZipformerReady = zipLoaded
+                self.isSpeakerModelReady = spkLoaded
                 self.refreshCalibrationSummary()
             }
             #else
@@ -800,6 +895,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 self.isNeuralVadActive = false
                 self.isNeuralDenoiserActive = false
                 self.isZipformerReady = false
+                self.isSpeakerModelReady = false
                 self.refreshCalibrationSummary()
             }
             #endif
@@ -817,6 +913,14 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var isZipformerLoadedOnQueue: Bool {
         #if canImport(SherpaOnnx)
         return self.zipformerRecognizer != nil
+        #else
+        return false
+        #endif
+    }
+    
+    private var isSpeakerModelLoadedOnQueue: Bool {
+        #if canImport(SherpaOnnx)
+        return self.speakerExtractor != nil
         #else
         return false
         #endif
@@ -952,7 +1056,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             // Khởi động lại sạch AVAudioEngine sau cuộc gọi/Siri để tránh lỗi treo tap VPIO trên iOS 18+
             if options.contains(.shouldResume),
                self.isRecording,
-               (self.onCardRecognized != nil || self.currentTrainingLabel != nil) {
+               (self.onCardRecognized != nil || self.currentTrainingLabel != nil || self.onOwnerEnrollCaptured != nil) {
                 self.restartAudioEnginePreservingCallbacks()
             }
         }
@@ -1264,14 +1368,22 @@ public final class PersonalVoiceAIService: ObservableObject {
                 coreBadge = "🛡️ Lọc vật lý"
             }
             let aliasTag = aliasCount > 0 ? " • \(aliasCount) từ riêng" : ""
+            let ownerTag: String
+            if self.isOwnerVoiceLockEnabled && self.ownerVoiceClipsCount > 0 && self.isSpeakerModelReady {
+                ownerTag = " • 🔒 Giọng chủ ON (\(self.ownerVoiceClipsCount) lượt)"
+            } else if self.ownerVoiceClipsCount > 0 && self.isSpeakerModelReady {
+                ownerTag = " • 🔓 Đã có giọng chủ (tắt)"
+            } else {
+                ownerTag = ""
+            }
             let text: String
             if let intra = p80 {
-                text = String(format: "%@%@ • Hiệu chỉnh v4 (ngưỡng %.2f)", coreBadge, aliasTag, quietTh)
+                text = String(format: "%@%@%@ • Hiệu chỉnh v4 (ngưỡng %.2f)", coreBadge, ownerTag, aliasTag, quietTh)
                 _ = intra
             } else if self.isZipformerReady {
-                text = "\(coreBadge)\(aliasTag) • Sẵn sàng đọc ngay 14 lá!"
+                text = "\(coreBadge)\(ownerTag)\(aliasTag) • Đọc nối nhanh 14 lá!"
             } else {
-                text = "\(coreBadge) • Thu 3–5 mẫu/lá để hiệu chỉnh"
+                text = "\(coreBadge)\(ownerTag) • Thu 3–5 mẫu/lá để hiệu chỉnh"
             }
             self.calibrationSummary = text
         }
@@ -1340,6 +1452,185 @@ public final class PersonalVoiceAIService: ObservableObject {
         refreshPublishedCounts()
     }
     
+    // MARK: - Owner Voiceprint Lock (CAM++ 192-dim Offline Speaker Verification v8.0)
+    private func l2NormalizeVector(_ v: [Float]) -> [Float] {
+        var sq: Float = 0
+        for x in v { sq += x * x }
+        let norm = sqrt(sq)
+        guard norm > 1e-8 else { return v }
+        let inv = 1.0 / norm
+        return v.map { $0 * inv }
+    }
+    
+    private func rebuildOwnerVoiceCentroidLocked() {
+        guard let first = ownerVoiceClips.first, !first.isEmpty else {
+            ownerVoiceCentroid = []
+            return
+        }
+        let dim = first.count
+        var acc = [Float](repeating: 0, count: dim)
+        var validCount = 0
+        for clip in ownerVoiceClips where clip.count == dim {
+            for i in 0..<dim { acc[i] += clip[i] }
+            validCount += 1
+        }
+        guard validCount > 0 else {
+            ownerVoiceCentroid = []
+            return
+        }
+        ownerVoiceCentroid = l2NormalizeVector(acc)
+    }
+    
+    private func loadOwnerVoiceprintFromDisk() {
+        guard let url = docsFileURL(ownerVoiceFileName),
+              let data = try? Data(contentsOf: url),
+              let store = try? JSONDecoder().decode(OwnerVoiceprintStoreV1.self, from: data),
+              store.dim > 0, !store.clips.isEmpty else {
+            DispatchQueue.main.async {
+                self.ownerVoiceClipsCount = 0
+                if self.isOwnerVoiceLockEnabled {
+                    self.isOwnerVoiceLockEnabled = false
+                }
+            }
+            return
+        }
+        let validClips = store.clips
+            .filter { $0.count == store.dim }
+            .prefix(maxOwnerVoiceClips)
+            .map { l2NormalizeVector($0) }
+        templateLock.lock()
+        ownerVoiceClips = Array(validClips)
+        rebuildOwnerVoiceCentroidLocked()
+        let count = ownerVoiceClips.count
+        templateLock.unlock()
+        let apply = {
+            self.ownerVoiceClipsCount = count
+            if count == 0 && self.isOwnerVoiceLockEnabled {
+                self.isOwnerVoiceLockEnabled = false
+            }
+            self.refreshCalibrationSummary()
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+    
+    private func saveOwnerVoiceprintToDisk() {
+        templateLock.lock()
+        let clipsSnap = ownerVoiceClips
+        let centSnap = ownerVoiceCentroid
+        templateLock.unlock()
+        guard let url = docsFileURL(ownerVoiceFileName) else { return }
+        if clipsSnap.isEmpty || centSnap.isEmpty {
+            try? FileManager.default.removeItem(at: url)
+            return
+        }
+        let store = OwnerVoiceprintStoreV1(version: 1, dim: centSnap.count, clips: clipsSnap, centroid: centSnap)
+        if let data = try? JSONEncoder().encode(store) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+    
+    public func clearOwnerVoiceprint() {
+        templateLock.lock()
+        ownerVoiceClips.removeAll()
+        ownerVoiceCentroid.removeAll()
+        syncedOwnerVoiceLockEnabled = false
+        templateLock.unlock()
+        saveOwnerVoiceprintToDisk()
+        let apply = {
+            self.ownerVoiceClipsCount = 0
+            self.lastOwnerSimilarity = 0.0
+            self.isOwnerVoiceLockEnabled = false
+            self.refreshCalibrationSummary()
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+    
+    /// Trích xuất vector vân giọng chủ 192 chiều (CAM++ INT8, ~20ms) — CHỈ gọi trên processingQueue
+    private func extractSpeakerEmbedding(from samples: [Float]) -> [Float]? {
+        #if canImport(SherpaOnnx)
+        guard let ext = self.speakerExtractor, samples.count >= 1600 else { return nil }
+        var seg = samples
+        var absSampled: [Float] = []
+        absSampled.reserveCapacity((seg.count + 1) / 2)
+        var idx = 0
+        while idx < seg.count {
+            absSampled.append(abs(seg[idx]))
+            idx += 2
+        }
+        absSampled.sort()
+        let p95Idx = min(absSampled.count - 1, max(0, Int(Float(absSampled.count - 1) * 0.95)))
+        let p95 = absSampled.isEmpty ? Float(0) : absSampled[p95Idx]
+        if p95 > 1e-4 {
+            let gain = min(Float(18.0), Float(0.18) / p95)
+            for i in 0..<seg.count {
+                seg[i] = max(-0.98, min(0.98, seg[i] * gain))
+            }
+        }
+        let rawEmb: [Float] = autoreleasepool {
+            let stream = ext.createStream()
+            stream.acceptWaveform(samples: seg, sampleRate: 16000)
+            stream.inputFinished()
+            guard ext.isReady(stream: stream) else { return [] }
+            return ext.compute(stream: stream)
+        }
+        guard !rawEmb.isEmpty else { return nil }
+        return l2NormalizeVector(rawEmb)
+        #else
+        return nil
+        #endif
+    }
+    
+    /// So khớp vân giọng hiện tại với hồ sơ chủ máy (0.60 * tâm + 0.40 * mẫu gần nhất) — CHỈ gọi trên processingQueue
+    private func evaluateOwnerVoiceMatch(
+        for samples: [Float],
+        sens: PersonalAISensitivity
+    ) -> (active: Bool, allowed: Bool, boosted: Bool, similarity: Float, threshold: Float) {
+        let snap = currentOwnerVoiceLockSnapshot()
+        guard snap.enabled, !snap.centroid.isEmpty, isSpeakerModelLoadedOnQueue else {
+            return (false, true, false, 1.0, 0.0)
+        }
+        guard let emb = extractSpeakerEmbedding(from: samples), emb.count == snap.centroid.count else {
+            return (true, false, false, 0.0, sens.ownerMinSimShort)
+        }
+        var centDot: Float = 0
+        for i in 0..<emb.count { centDot += emb[i] * snap.centroid[i] }
+        var maxClipDot: Float = -1.0
+        for clip in snap.clips where clip.count == emb.count {
+            var d: Float = 0
+            for i in 0..<emb.count { d += emb[i] * clip[i] }
+            if d > maxClipDot { maxClipDot = d }
+        }
+        let sim: Float = (maxClipDot > -0.9) ? (0.60 * centDot + 0.40 * maxClipDot) : centDot
+        let req: Float = (samples.count >= 11200) ? sens.ownerMinSimBurst : sens.ownerMinSimShort
+        DispatchQueue.main.async {
+            self.lastOwnerSimilarity = sim
+        }
+        return (true, sim >= req, sim >= (req + 0.06), sim, req)
+    }
+    
+    /// Bắt đầu phiên thu Vân Giọng Chủ (3 lượt đọc ngắn 3–5 lá bài, tự tách bằng Silero VAD & tự lưu CAM++ 192 chiều)
+    public func startOwnerVoiceEnrollment(
+        onSampleCaptured: @escaping (Bool, Int, String) -> Void,
+        onError: ((String) -> Void)? = nil
+    ) {
+        stopRecording()
+        self.currentTrainingLabel = nil
+        self.onTrainingSampleCaptured = nil
+        self.isEnrollingOwnerOnQueue = true
+        self.onOwnerEnrollCaptured = onSampleCaptured
+        self.onCardRecognized = nil
+        self.onRejectedNoise = nil
+        self.onExternalStatusSync = nil
+        self.onErrorCallback = onError
+        self.activeSilenceFramesToEnd = 13
+        DispatchQueue.main.async {
+            self.isTrainingMode = false
+            self.isEnrollingOwnerVoice = true
+            self.lastStatusMessage = "🔒 Hãy đọc tự nhiên 1 cụm 4–5 lá bài (vd: \"Một hai ba bốn năm\") để khóa vân giọng chủ..."
+        }
+        startAudioEngineInternal()
+    }
+    
     // MARK: - Start / Stop Recording (Training & Live)
     public func startTrainingCapture(
         for label: PersonalVoiceCardLabel,
@@ -1349,6 +1640,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         stopRecording()
         self.currentTrainingLabel = label
         self.onTrainingSampleCaptured = onSampleCaptured
+        self.isEnrollingOwnerOnQueue = false
+        self.onOwnerEnrollCaptured = nil
         self.onCardRecognized = nil
         self.onRejectedNoise = nil
         self.onExternalStatusSync = nil
@@ -1356,6 +1649,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         self.activeSilenceFramesToEnd = 13
         DispatchQueue.main.async {
             self.isTrainingMode = true
+            self.isEnrollingOwnerVoice = false
             if label.isRejectClass {
                 self.lastStatusMessage = "🛡️ Hãy nói những từ ngoài lề / tạp âm hay gặp (vd: 'chia đi', 'ừ', 'nhanh'...) để AI học bỏ qua..."
             } else {
@@ -1374,6 +1668,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         stopRecording()
         self.currentTrainingLabel = nil
         self.onTrainingSampleCaptured = nil
+        self.isEnrollingOwnerOnQueue = false
+        self.onOwnerEnrollCaptured = nil
         self.onCardRecognized = onCardRecognized
         self.onRejectedNoise = onRejectedNoise
         self.onExternalStatusSync = onStatusChange
@@ -1381,6 +1677,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         self.activeSilenceFramesToEnd = 8
         DispatchQueue.main.async {
             self.isTrainingMode = false
+            self.isEnrollingOwnerVoice = false
             self.lastStatusMessage = self.isZipformerReady
                 ? "🚀 AI Tiếng Việt 6000h + Fast Silero đang nghe..."
                 : "🧠 AI Giọng Nói đang nghe..."
@@ -1426,6 +1723,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         let devName = self.currentInputDeviceName
         self.currentTrainingLabel = nil
         self.onTrainingSampleCaptured = nil
+        self.isEnrollingOwnerOnQueue = false
+        self.onOwnerEnrollCaptured = nil
         self.onCardRecognized = nil
         self.onRejectedNoise = nil
         self.onExternalStatusSync = nil
@@ -1434,6 +1733,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         DispatchQueue.main.async {
             self.isRecording = false
             self.isTrainingMode = false
+            self.isEnrollingOwnerVoice = false
             self.isAppleVpioRunning = false
             self.audioLevel = 0.0
             self.clarityStatus = "⚪ Sẵn sàng"
@@ -1914,11 +2214,12 @@ public final class PersonalVoiceAIService: ObservableObject {
                     speechActiveChunks += 1
                     if cleanRms > speechPeakRms { speechPeakRms = cleanRms }
                     if speechActiveChunks >= 4 {
-                        // Fast Clean-Reset v7.4 (4 gói = 128ms: giữ trọn âm đóng /t̚/ cuối "một" và bật hơi "ca", thêm đúng 32ms mà tăng mạnh độ nhạy!)
-                        let quietTh = max(bgCleanRms * 1.60, speechPeakRms * 0.14)
+                        // Fast Clean-Reset v8.0 (5 gói = 160ms + kẹp quietTh <= 0.012 & 6% đỉnh):
+                        // Không bao giờ reset LSTM giữa chừng khi phụ âm đầu (/b/, /s/, /t/, /m/) của lá kế tiếp vừa vào!
+                        let quietTh = min(Float(0.012), max(bgCleanRms * 1.50, speechPeakRms * 0.06))
                         if cleanRms < quietTh {
                             quietAfterSpeechChunks += 1
-                            if quietAfterSpeechChunks >= 4 {
+                            if quietAfterSpeechChunks >= 5 {
                                 let startIdx = max(0, min(activeSpeechStartIndex, cleanRing.count))
                                 let segFull = Array(cleanRing[startIdx..<cleanRing.count])
                                 let rawSegFull: [Float]
@@ -2015,11 +2316,12 @@ public final class PersonalVoiceAIService: ObservableObject {
                 guard self.sessionID == session else { return }
                 guard segCount >= frameSize else { continue }
                 
-                let localStart = segStart - cleanRingBaseSample
-                let localEnd = localStart + segCount
+                let rawLocalStart = segStart - cleanRingBaseSample
+                let localStart = max(0, rawLocalStart - preRollSamples)
+                let localEnd = min(cleanRing.count, rawLocalStart + segCount)
                 let cleanSegSamples: [Float]
                 let rawSegSamples: [Float]
-                if localStart >= 0 && localEnd <= cleanRing.count {
+                if rawLocalStart >= 0 && localEnd > localStart && localEnd <= cleanRing.count {
                     cleanSegSamples = Array(cleanRing[localStart..<localEnd])
                     if rawRing.count == cleanRing.count {
                         rawSegSamples = Array(rawRing[localStart..<localEnd])
@@ -2138,7 +2440,79 @@ public final class PersonalVoiceAIService: ObservableObject {
         return max(Float(0.0003), frms[Int(Float(nf - 1) * 0.30)])
     }
     
-    /// Xử lý đoạn giọng nói người thật do Fast Silero VAD cắt ra (tự tách nếu đọc nối nhanh, giữ đồng bộ cả bản GTCRN lẫn bản thô HP80)
+    /// Phát liên tiếp 2–8 lá bài khi người dùng đọc nối nhanh liền hơi (v8.0) — CHỈ chấp nhận khi 100% là từ bài chuẩn & khớp giọng chủ (nếu bật khóa)
+    private func tryEmitRapidCardBurst(
+        words: [String],
+        zipRes: ZipformerDecodeResult,
+        segAudio: [Float],
+        peakRms: Float,
+        sens: PersonalAISensitivity,
+        inChatterCooldown: Bool,
+        session: UUID
+    ) -> Bool {
+        guard words.count >= 2 && words.count <= 8 else { return false }
+        if words.count == 2 {
+            let pair = "\(words[0]) \(words[1])"
+            if pair == "dạ không" || pair == "không bỏ" || pair == "bỏ không" || pair == "không không" {
+                return false
+            }
+        }
+        var mapped: [(word: String, label: PersonalVoiceCardLabel)] = []
+        mapped.reserveCapacity(words.count)
+        for w in words {
+            guard let lbl = coreCardWordMap[w] else { return false }
+            mapped.append((w, lbl))
+        }
+        
+        // Kiểm tra Khóa Vân Giọng Chủ (nếu bật): trên chuỗi dài >= 0.70s CAM++ tách giọng chủ vs người lạ cực gắt!
+        let ownerEval = evaluateOwnerVoiceMatch(for: segAudio, sens: sens)
+        if ownerEval.active && !ownerEval.allowed {
+            let phrase = words.joined(separator: " ")
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.lastDistance = 1.0
+                self.onRejectedNoise?(
+                    1.0,
+                    peakRms,
+                    String(format: "🔒 Khác giọng chủ (\"%@\", sim=%.2f < %.2f)", phrase, ownerEval.similarity, ownerEval.threshold)
+                )
+            }
+            return true // đã xử lý & chặn sạch người khác đọc nối bài!
+        }
+        
+        var needBurstLP = sens.zipBurstMinLogProb - (ownerEval.boosted ? Float(0.25) : Float(0.0))
+        if inChatterCooldown {
+            needBurstLP = max(needBurstLP, Float(-0.85))
+        }
+        if zipRes.hasLogProb && zipRes.avgLogProb < needBurstLP {
+            return false
+        }
+        let hasWeakSingleLetter = words.contains(where: { $0 == "k" || $0 == "c" || $0 == "j" })
+        if hasWeakSingleLetter && zipRes.hasLogProb && zipRes.avgLogProb < -0.85 {
+            return false
+        }
+        
+        recentOovChatterUntil = 0
+        let conf: Int
+        if zipRes.hasLogProb {
+            let q = max(Float(0.0), min(Float(1.0), Float(1.0) + zipRes.avgLogProb / Float(2.2)))
+            conf = max(76, min(99, Int(round(Float(76.0) + q * Float(23.0)))))
+        } else {
+            conf = 95
+        }
+        for item in mapped {
+            emitAcceptedCard(
+                label: item.label,
+                confidence: conf,
+                distance: 0.04,
+                sourceTag: "burst:\(item.word)",
+                session: session
+            )
+        }
+        return true
+    }
+    
+    /// Xử lý đoạn giọng nói người thật do Fast Silero VAD cắt ra (hỗ trợ thu Vân Giọng Chủ, đọc nối nhanh 2–8 lá & Dual-Pass 6000h)
     private func handleConfirmedSpeechSegment(
         _ segSamples: [Float],
         rawSegSamples: [Float]? = nil,
@@ -2147,32 +2521,176 @@ public final class PersonalVoiceAIService: ObservableObject {
         bgRawFallback: Float = 0.0015,
         session: UUID
     ) {
+        // Nhánh 0: Thu mẫu Vân Giọng Chủ (CAM++ 192-chiều, v8.0)
+        if isEnrollingOwnerOnQueue {
+            guard isSpeakerModelLoadedOnQueue else {
+                DispatchQueue.main.async {
+                    guard self.sessionID == session else { return }
+                    self.onOwnerEnrollCaptured?(false, self.ownerVoiceClipsCount, "⚠️ Đang nạp model vân giọng, vui lòng đợi 1 giây rồi thử lại.")
+                }
+                return
+            }
+            let nfEnroll = segSamples.count / hopSize
+            var enrollPk: Float = 0
+            if nfEnroll >= 5 {
+                for f in 0..<nfEnroll {
+                    let st = f * hopSize
+                    var sq: Float = 0
+                    for i in st..<(st + hopSize) {
+                        let s = segSamples[i]
+                        sq += s * s
+                    }
+                    let r = sqrt(sq / Float(hopSize))
+                    if r > enrollPk { enrollPk = r }
+                }
+            }
+            guard segSamples.count >= 8000 && enrollPk >= 0.012 else {
+                DispatchQueue.main.async {
+                    guard self.sessionID == session else { return }
+                    self.onOwnerEnrollCaptured?(false, self.ownerVoiceClipsCount, "Đoạn đọc hơi ngắn hoặc nhỏ — hãy đọc liền 4–5 lá (vd: \"Một hai ba bốn năm\") rõ tiếng hơn!")
+                }
+                return
+            }
+            let cappedSeg = segSamples.count > 72_000 ? Array(segSamples.prefix(72_000)) : segSamples
+            guard let emb = extractSpeakerEmbedding(from: cappedSeg) else {
+                DispatchQueue.main.async {
+                    guard self.sessionID == session else { return }
+                    self.onOwnerEnrollCaptured?(false, self.ownerVoiceClipsCount, "Chưa trích được vân giọng — vui lòng đọc lại rõ hơn.")
+                }
+                return
+            }
+            templateLock.lock()
+            ownerVoiceClips.append(emb)
+            if ownerVoiceClips.count > maxOwnerVoiceClips {
+                ownerVoiceClips.removeFirst(ownerVoiceClips.count - maxOwnerVoiceClips)
+            }
+            rebuildOwnerVoiceCentroidLocked()
+            let newCount = ownerVoiceClips.count
+            syncedOwnerVoiceLockEnabled = true
+            templateLock.unlock()
+            saveOwnerVoiceprintToDisk()
+            UserDefaults.standard.set(true, forKey: "personal_voice_ai_owner_lock_enabled")
+            let durSec = Float(cappedSeg.count) / Float(targetSampleRate)
+            let msg = String(format: "✅ Đã lưu lượt #%d vân giọng chủ (%.1fs) • Khóa Giọng Chủ ĐÃ BẬT!", newCount, durSec)
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.ownerVoiceClipsCount = newCount
+                self.isOwnerVoiceLockEnabled = true
+                self.lastStatusMessage = msg
+                self.refreshCalibrationSummary()
+                self.onOwnerEnrollCaptured?(true, newCount, msg)
+            }
+            return
+        }
+        
         let pureNoiseRms = computeRobustNoiseRms(from: recentNoise, fallback: bgNoiseFallback)
         let minValleyFrames = (currentTrainingLabel != nil) ? 10 : 8
         let ranges = splitSegmentRangesBySilentValleys(segSamples, noiseFloor: pureNoiseRms, minValleyFrames: minValleyFrames)
         let alignedRaw: [Float]? = (rawSegSamples?.count == segSamples.count) ? rawSegSamples : nil
         
-        // Khiên chặn câu nói chuyện nhiều từ bị tách khe lặng (vd "không biết đâu", "một chút nhé", "sao vậy"):
-        // Nếu tách >= 2 mảnh mà câu tổng hợp có ít nhất 1 từ không thuộc 14 lá -> chặn toàn câu, KHÔNG cắt lẻ từ lạc ra nhảy số!
-        // Ngược lại nếu người dùng đọc dồn nhanh các lá thật ("năm mười bảy", "hai tám già") thì mọi từ đều là lá bài -> vẫn qua 100%!
-        if currentTrainingLabel == nil && ranges.count >= 2 && isZipformerLoadedOnQueue {
-            let sensSnap = currentSensitivitySnapshot()
-            let wholeZip = decodeWithZipformer(segSamples, maxGain: sensSnap.zipMaxDecodeGain)
-            let wholeWords = wholeZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            if wholeWords.count >= 2 && wholeWords.contains(where: { builtInCardLabel(for: $0) == nil }) {
-                recentOovChatterUntil = CACurrentMediaTime() + 0.6
-                var segPeak: Float = 0
-                for s in segSamples {
-                    let a = abs(s)
-                    if a > segPeak { segPeak = a }
+        // Nhánh v8.0 Whole-Burst Fast Path (chế độ trực tiếp):
+        // 1) Kiểm tra cổng nền phòng toàn đoạn (kể cả ngưỡng động rawRoomSnr >= 1.65 cho âm trung bình-to)
+        // 2) Khi đọc nối nhanh nhiều lá liền hơi (>= 0.55s hoặc >= 2 mảnh, <= 4.2s): giải mã trọn chuỗi 1 lần:
+        //    - 100% là lá bài chuẩn -> nhả đủ 2–8 lá đúng thứ tự không bị chặt phụ âm!
+        //    - Lẫn từ nói chuyện ngoài lề -> chặn cả câu 100% + cooldown 0.6s!
+        if currentTrainingLabel == nil && isZipformerLoadedOnQueue {
+            let nfAll = segSamples.count / hopSize
+            if nfAll >= 5 {
+                var segPeakRms: Float = 0
+                for f in 0..<nfAll {
+                    let st = f * hopSize
+                    var sq: Float = 0
+                    for i in st..<(st + hopSize) {
+                        let s = segSamples[i]
+                        sq += s * s
+                    }
+                    let r = sqrt(sq / Float(hopSize))
+                    if r > segPeakRms { segPeakRms = r }
                 }
-                let wholeText = wholeZip.text
-                DispatchQueue.main.async {
-                    guard self.sessionID == session else { return }
-                    self.lastDistance = 1.0
-                    self.onRejectedNoise?(1.0, segPeak, "Câu nói chuyện lọt vào (\"\(wholeText)\")")
+                guard segPeakRms >= max(Float(0.0012), pureNoiseRms * 2.2) else { return }
+                var segRawPeakRms: Float = segPeakRms
+                if let rpAll = alignedRaw, rpAll.count / hopSize >= 5 {
+                    let rnfAll = rpAll.count / hopSize
+                    var rPkAll: Float = 0
+                    for f in 0..<rnfAll {
+                        let st = f * hopSize
+                        var sq: Float = 0
+                        for i in st..<(st + hopSize) {
+                            let s = rpAll[i]
+                            sq += s * s
+                        }
+                        let r = sqrt(sq / Float(hopSize))
+                        if r > rPkAll { rPkAll = r }
+                    }
+                    segRawPeakRms = rPkAll
                 }
-                return
+                let segRawRoomSnr: Float = segRawPeakRms / max(bgRawFallback, Float(0.0005))
+                let sensSnap = currentSensitivitySnapshot()
+                let ownerSnap = currentOwnerVoiceLockSnapshot()
+                let ownerLockActive = ownerSnap.enabled && !ownerSnap.centroid.isEmpty && isSpeakerModelLoadedOnQueue
+                let effMinPk: Float = sensSnap.liveMinPeakRms * (ownerLockActive ? Float(0.70) : Float(1.0))
+                if segPeakRms < effMinPk {
+                    DispatchQueue.main.async {
+                        guard self.sessionID == session else { return }
+                        self.lastDistance = 1.0
+                        self.onRejectedNoise?(1.0, segPeakRms, String(format: "Âm nền quá nhỏ (rms=%.4f < %.4f)", segPeakRms, effMinPk))
+                    }
+                    return
+                }
+                if segPeakRms < sensSnap.liveFaintPeakRms && segRawRoomSnr < sensSnap.liveMinRawRoomSnr {
+                    DispatchQueue.main.async {
+                        guard self.sessionID == session else { return }
+                        self.lastDistance = 1.0
+                        self.onRejectedNoise?(1.0, segPeakRms, String(format: "Tạp âm phòng / TV xa (roomSNR=%.1f < %.1f)", segRawRoomSnr, sensSnap.liveMinRawRoomSnr))
+                    }
+                    return
+                }
+                if segRawRoomSnr < 1.65 {
+                    DispatchQueue.main.async {
+                        guard self.sessionID == session else { return }
+                        self.lastDistance = 1.0
+                        self.onRejectedNoise?(1.0, segPeakRms, String(format: "Tạp âm nền động (roomSNR=%.1f < 1.7)", segRawRoomSnr))
+                    }
+                    return
+                }
+                
+                if (segSamples.count >= 8800 || ranges.count >= 2) && segSamples.count <= 67_200 {
+                    let wholeZip = decodeWithZipformer(segSamples, maxGain: sensSnap.zipMaxDecodeGain)
+                    let wholeWords = wholeZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                    if wholeWords.count >= 2 {
+                        let inCd = (CACurrentMediaTime() < recentOovChatterUntil)
+                        if wholeWords.allSatisfy({ coreCardWordMap[$0] != nil }) {
+                            if tryEmitRapidCardBurst(
+                                words: wholeWords,
+                                zipRes: wholeZip,
+                                segAudio: segSamples,
+                                peakRms: segPeakRms,
+                                sens: sensSnap,
+                                inChatterCooldown: inCd,
+                                session: session
+                            ) {
+                                return
+                            }
+                        } else {
+                            let rescueWords: Set<String> = [
+                                "thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à",
+                                "ngô", "mô", "mộ", "cát", "tắt", "gắt", "app", "ap", "áp", "á", "ad", "đắt", "đất", "ớt",
+                                "cao", "cá", "cà"
+                            ]
+                            let canRescuePerPiece = (ranges.count >= 2 && wholeWords.count == ranges.count && wholeWords.allSatisfy({ coreCardWordMap[$0] != nil || rescueWords.contains($0) }))
+                            if !canRescuePerPiece {
+                                recentOovChatterUntil = CACurrentMediaTime() + 0.6
+                                let wholeText = wholeZip.text
+                                DispatchQueue.main.async {
+                                    guard self.sessionID == session else { return }
+                                    self.lastDistance = 1.0
+                                    self.onRejectedNoise?(1.0, segPeakRms, "Câu nói chuyện lọt vào (\"\(wholeText)\")")
+                                }
+                                return
+                            }
+                        }
+                    }
+                }
             }
         }
         
@@ -2210,12 +2728,13 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             guard let first = firstActive, let last = lastActive else { continue }
             let coreFrames = last - first + 1
-            if coreFrames < 5 || coreFrames > 145 {
+            let maxAllowedCoreFrames = (currentTrainingLabel != nil) ? 145 : 380
+            if coreFrames < 5 || coreFrames > maxAllowedCoreFrames {
                 if currentTrainingLabel != nil {
                     DispatchQueue.main.async {
                         self.onTrainingSampleCaptured?(false, "Đoạn nói quá ngắn (<50ms) hoặc quá dài (>1.45s) — hãy đọc gọn 1 lá bài.")
                     }
-                } else if coreFrames > 145 {
+                } else if coreFrames > maxAllowedCoreFrames {
                     let durSec = Float(coreFrames) * 0.01
                     DispatchQueue.main.async {
                         guard self.sessionID == session else { return }
@@ -2290,7 +2809,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         guard peak > 1e-4 else { return [] }
         
-        let valleyThresh = max(noiseFloor * 1.45, max(peak * 0.14, Float(0.0012)))
+        let valleyThresh = min(Float(0.012), max(noiseFloor * 1.45, max(peak * 0.08, Float(0.0012))))
         var splitPoints: [Int] = []
         var valleyStart: Int? = nil
         var seenSpeech = false
@@ -2514,22 +3033,25 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (PURE DUAL-PASS 6000h v7.5 + KHIÊN CHỐNG NHẢY BẬY KHI IM LẶNG) ---
+        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (PURE DUAL-PASS 6000h v8.0 + KHIÊN CHỐNG TẠP ÂM + ĐỌC NỐI NHANH + KHÓA GIỌNG CHỦ) ---
         let sens = currentSensitivitySnapshot()
         let zipReady = isZipformerLoadedOnQueue
+        let ownerLockSnap = currentOwnerVoiceLockSnapshot()
+        let isOwnerLockActive = ownerLockSnap.enabled && !ownerLockSnap.centroid.isEmpty && isSpeakerModelLoadedOnQueue
+        let effMinPeakRms: Float = sens.liveMinPeakRms * (isOwnerLockActive ? Float(0.70) : Float(1.0))
         
-        // Khiên chặn nhảy bậy khi im lặng / tiếng phòng / TV bàn khác (triệt lỗi GTCRN fake-SNR bg=0.0003 & khuếch đại 24x):
-        // 1) Chặn ngay mọi âm dưới ngưỡng năng lượng đỉnh tối thiểu theo mức độ nhạy (Chặt 0.015 / Cân bằng 0.010 / Nhạy 0.005)
-        if peakRms < sens.liveMinPeakRms {
+        // Khiên chặn nhảy bậy khi im lặng / tiếng phòng / TV bàn khác / tạp âm nền động:
+        // 1) Chặn ngay mọi âm dưới ngưỡng năng lượng đỉnh tối thiểu theo mức độ nhạy (hạ nhẹ 30% khi đã khóa giọng chủ)
+        if peakRms < effMinPeakRms {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
                 self.lastDistance = 1.0
-                self.onRejectedNoise?(1.0, peakRms, String(format: "Âm nền quá nhỏ (rms=%.4f < %.4f)", peakRms, sens.liveMinPeakRms))
+                self.onRejectedNoise?(1.0, peakRms, String(format: "Âm nền quá nhỏ (rms=%.4f < %.4f)", peakRms, effMinPeakRms))
             }
             return
         }
         let isFaintSignal = (peakRms < sens.liveFaintPeakRms)
-        // 2) Với tín hiệu nhỏ/xa, bắt buộc đỉnh thô phải vượt rõ nền phòng THẬT trước GTCRN (không áp cho giọng to trong tiếng quạt!)
+        // 2) Với tín hiệu nhỏ/xa, bắt buộc đỉnh thô phải vượt rõ nền phòng THẬT trước GTCRN
         if isFaintSignal && rawRoomSnr < sens.liveMinRawRoomSnr {
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
@@ -2538,6 +3060,17 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
             return
         }
+        // 3) Cổng nền động toàn dải: kể cả âm >= 0.020 vẫn phải vượt nền phòng thật >= 1.65x (chặn gió quạt/tiếng ồn liên tục!)
+        if rawRoomSnr < 1.65 {
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.lastDistance = 1.0
+                self.onRejectedNoise?(1.0, peakRms, String(format: "Tạp âm nền động (roomSNR=%.1f < 1.7)", rawRoomSnr))
+            }
+            return
+        }
+        // Tách giọng nhỏ nhưng nổi rõ trong phòng yên (`rawRoomSnr >= 7.0`) khỏi tạp âm phòng thực sự (`rawRoomSnr < 7.0`):
+        let isAmbientFaint = isFaintSignal && (rawRoomSnr < 7.0)
         
         // 0. Kiểm tra có mẫu tự train (DTW v4) hay lớp Bỏ qua không (chỉ trích xuất v4 khi thực sự cần để tiết kiệm CPU!)
         templateLock.lock()
@@ -2570,7 +3103,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             )
         }
         
-        // 1. Giải mã 1 từ + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~20ms, pad=80ms, trần gain theo mức độ nhạy)
+        // 1. Giải mã + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~20ms, pad=80ms, trần gain theo mức độ nhạy)
         let decodeGainCap = sens.zipMaxDecodeGain
         let zipRes = decodeWithZipformer(fullPiece, maxGain: decodeGainCap)
         let zipText = zipRes.text
@@ -2595,9 +3128,21 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // B. Chặn TUYỆT ĐỐI câu nói chuyện nhiều từ OOV (>= 2 từ do Zipformer-vi phiên âm) — KHÔNG dùng DTW đoán đè lên câu nói chuyện!
+        // B. Xử lý chuỗi >= 2 từ: nếu 100% là lá bài đọc nối nhanh -> nhả đủ tất cả các lá; nếu có từ nói chuyện -> chặn tuyệt đối + cooldown 0.6s!
         let inChatterCooldown = (CACurrentMediaTime() < recentOovChatterUntil)
         if zipWords.count >= 2 {
+            if zipWords.allSatisfy({ coreCardWordMap[$0] != nil }),
+               tryEmitRapidCardBurst(
+                   words: zipWords,
+                   zipRes: zipRes,
+                   segAudio: fullPiece,
+                   peakRms: peakRms,
+                   sens: sens,
+                   inChatterCooldown: inChatterCooldown,
+                   session: session
+               ) {
+                return
+            }
             recentOovChatterUntil = CACurrentMediaTime() + 0.6
             DispatchQueue.main.async {
                 guard self.sessionID == session else { return }
@@ -2607,18 +3152,49 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
+        // Bộ kiểm tra Khóa Vân Giọng Chủ (chạy tối đa 1 lần/đoạn ~20ms, CHỈ khi có ứng viên lá bài để tiết kiệm CPU!)
+        var cachedOwnerEval: (active: Bool, allowed: Bool, boosted: Bool, similarity: Float, threshold: Float)? = nil
+        func verifyOwnerVoiceIfLocked(candidateText: String) -> (allowed: Bool, boosted: Bool) {
+            if !isOwnerLockActive { return (true, false) }
+            let ev: (active: Bool, allowed: Bool, boosted: Bool, similarity: Float, threshold: Float)
+            if let existing = cachedOwnerEval {
+                ev = existing
+            } else {
+                let computed = evaluateOwnerVoiceMatch(for: fullPiece, sens: sens)
+                cachedOwnerEval = computed
+                ev = computed
+            }
+            if !ev.allowed {
+                DispatchQueue.main.async {
+                    guard self.sessionID == session else { return }
+                    self.lastDistance = 1.0
+                    self.onRejectedNoise?(
+                        1.0,
+                        peakRms,
+                        String(format: "🔒 Khác giọng chủ (\"%@\", sim=%.2f < %.2f)", candidateText, ev.similarity, ev.threshold)
+                    )
+                }
+                return (false, false)
+            }
+            return (true, ev.boosted)
+        }
+        
         // C. Ưu tiên cao nhất: 6000h Zipformer-vi (GTCRN / Mic Apple) — ĐÚNG CHỮ ĐÚNG SỐ mới nhảy (không đồng âm lỏng)!
         var lowConfidenceReason: String? = nil
         let primaryWord: String = (zipWords.count == 1) ? zipWords[0] : ""
         if zipWords.count == 1 {
             let word = zipWords[0]
             if let builtIn = builtInSingle {
-                let blockFaintSingleLetter = isFaintSignal && (word == "k" || word == "c" || word == "j")
+                let blockFaintSingleLetter = isAmbientFaint && (word == "k" || word == "c" || word == "j")
+                let ownerCheck = verifyOwnerVoiceIfLocked(candidateText: word)
+                if !ownerCheck.allowed { return }
                 var baseMinLP: Float = builtIn.isLoose
                     ? sens.zipLooseMinLogProb
                     : (aceMultiSubwordWords.contains(word) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb)
-                if isFaintSignal {
+                if isAmbientFaint {
                     baseMinLP = max(baseMinLP, Float(-0.70))
+                } else if ownerCheck.boosted {
+                    baseMinLP -= 0.25
                 }
                 let minLP = inChatterCooldown ? max(baseMinLP, Float(-0.75)) : baseMinLP
                 if !blockFaintSingleLetter && (!zipRes.hasLogProb || zipRes.avgLogProb >= minLP) {
@@ -2643,19 +3219,22 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C1b. Kiểm lại có chọn lọc với đệm pad=140ms CHỈ khi Pass 1 (80ms) trượt sang từ mờ của lá 2 ("hai") hoặc lá A ("một/xì/át/ách"):
-        //      Không chạy trên tín hiệu quá nhỏ `isFaintSignal`; bắt buộc 140ms phải ra ĐÚNG từ chuẩn mới nhận — 0ms ảnh hưởng mọi lá khác!
+        //      Tắt trên tạp âm nền nhỏ `isAmbientFaint` (vẫn chạy cho giọng đọc nhỏ sạch trong phòng yên!); 0ms ảnh hưởng mọi lá khác!
         let haiBlurWords: Set<String> = ["thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à"]
         let aceBlurWords: Set<String> = ["ngô", "mô", "mộ", "cát", "tắt", "gắt", "app", "ap", "áp", "á", "ad", "đắt", "đất", "ớt"]
         let aceExactWords: Set<String> = ["một", "xì", "sì", "át", "ách"]
         let wantHai140 = haiBlurWords.contains(primaryWord) || primaryWord == "hai"
         let wantAce140 = aceBlurWords.contains(primaryWord) || aceExactWords.contains(primaryWord)
-        if !isFaintSignal && (wantHai140 || wantAce140) {
+        if !isAmbientFaint && (wantHai140 || wantAce140) {
             let zip140 = decodeWithZipformer(fullPiece, padCount: 2240, maxGain: decodeGainCap)
             let w140 = zip140.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             if w140.count == 1 {
                 let w0 = w140[0]
                 if wantHai140 && w0 == "hai" {
-                    let need140LP = inChatterCooldown ? max(sens.zipCoreMinLogProb, Float(-0.75)) : sens.zipCoreMinLogProb
+                    let ownerCheck = verifyOwnerVoiceIfLocked(candidateText: w0)
+                    if !ownerCheck.allowed { return }
+                    let baseHai140LP = sens.zipCoreMinLogProb - (ownerCheck.boosted ? Float(0.25) : Float(0.0))
+                    let need140LP = inChatterCooldown ? max(baseHai140LP, Float(-0.75)) : baseHai140LP
                     let pass140Core = (!zip140.hasLogProb || zip140.avgLogProb >= need140LP)
                     let pass140Agree = (!inChatterCooldown && primaryWord == "hai" && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
                     if pass140Core || pass140Agree {
@@ -2667,7 +3246,9 @@ public final class PersonalVoiceAIService: ObservableObject {
                         return
                     }
                 } else if wantAce140 && aceExactWords.contains(w0) {
-                    let baseAce140LP: Float = aceMultiSubwordWords.contains(w0) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb
+                    let ownerCheck = verifyOwnerVoiceIfLocked(candidateText: w0)
+                    if !ownerCheck.allowed { return }
+                    let baseAce140LP: Float = (aceMultiSubwordWords.contains(w0) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb) - (ownerCheck.boosted ? Float(0.25) : Float(0.0))
                     let needAce140LP = inChatterCooldown ? max(baseAce140LP, Float(-0.75)) : baseAce140LP
                     let passAce140Core = (!zip140.hasLogProb || zip140.avgLogProb >= needAce140LP)
                     let passAce140Agree = (!inChatterCooldown && aceExactWords.contains(primaryWord) && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
@@ -2684,10 +3265,10 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C2. Nhánh 2 — Dual-Pass Consensus trên luồng HP80 thô (`rawRing`, KHÔNG qua GTCRN):
-        //     Cứu các âm bật ngắn ("ca"/"ka"/"k") và lá A ("một"/"át"/"ách"/"xì") khi GTCRN làm yếu; TẮT trên tín hiệu quá nhỏ `isFaintSignal`.
+        //     Cứu các âm bật ngắn ("ca"/"ka"/"k") và lá A ("một"/"át"/"ách"/"xì") khi GTCRN làm yếu; TẮT trên tạp âm nhỏ `isAmbientFaint`.
         //     Khi Pass 1 đã trả rỗng `""` (im lặng), CHỈ cho phép cứu đúng tiếng bật "ca/ka/k" to gần mic (`rawSnr >= 5.5 && rawPeakRms >= 0.025`).
         let minRawSnrForC2: Float = inChatterCooldown ? 6.0 : 4.0
-        if !isFaintSignal, let rp = rawPiece, rawSnr >= minRawSnrForC2 {
+        if !isAmbientFaint, let rp = rawPiece, rawSnr >= minRawSnrForC2 {
             let caFamily: Set<String> = ["k", "ca", "ka", "cao", "cá", "cà"]
             let rawFallbackTriggers: Set<String> = ["", "cao", "cá", "cà", "gian", "thôi", "ờ", "rồi", "ha", "ai", "à"]
             if rawFallbackTriggers.contains(primaryWord) || aceBlurWords.contains(primaryWord) || coreCardWordMap[primaryWord] != nil {
@@ -2698,8 +3279,10 @@ public final class PersonalVoiceAIService: ObservableObject {
                     let agreeLP = sens.zipDualAgreeMinLogProb
                     let passEmptyRawGuard = (primaryWord != "") || ((rw == "k" || rw == "ca" || rw == "ka") && rawSnr >= 5.5 && rawPeakRms >= 0.025)
                     if passEmptyRawGuard, let rawCore = coreCardWordMap[rw] {
+                        let ownerCheck = verifyOwnerVoiceIfLocked(candidateText: rw)
+                        if !ownerCheck.allowed { return }
                         // 2a. HP80 thô đạt ngưỡng logProb chuẩn (riêng "k"/"c" đơn bắt buộc SNR >= 5.0 hoặc GTCRN cũng nghe cùng họ)
-                        let baseRawLP: Float = aceMultiSubwordWords.contains(rw) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb
+                        let baseRawLP: Float = (aceMultiSubwordWords.contains(rw) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb) - (ownerCheck.boosted ? Float(0.25) : Float(0.0))
                         let needRawLP = inChatterCooldown ? max(baseRawLP, Float(-0.85)) : baseRawLP
                         let passRawCoreLP = (!rawZip.hasLogProb || rawZip.avgLogProb >= needRawLP)
                         let passSingleLetterGuard = (rw != "k" || rawSnr >= 5.0 || caFamily.contains(primaryWord))
@@ -2740,11 +3323,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C2b. Bộ xác thực trượt nguyên âm đôi /a->i/ đã train từ 26 mẫu "hai" thật (khử kép EQ mic + âm lượng, <0.1ms):
-        //      Khóa siêu chặt 0.84 / 0.81 / 0.78 (0.85 trong 0.6s sau hội thoại) — KHÔNG chạy trên tín hiệu quá nhỏ, im lặng "" hay câu >= 2 từ!
-        if !isFaintSignal && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
+        //      Khóa siêu chặt 0.84 / 0.81 / 0.78 (0.85 trong 0.6s sau hội thoại) — KHÔNG chạy trên tạp âm nhỏ, im lặng "" hay câu >= 2 từ!
+        if !isAmbientFaint && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
             let needHaiSim = inChatterCooldown ? max(sens.haiGlideMinSim, Float(0.85)) : sens.haiGlideMinSim
             let haiSim = evaluateHaiGlideSimilarity(for: fullPiece)
             if haiSim >= needHaiSim {
+                let ownerCheck = verifyOwnerVoiceIfLocked(candidateText: "hai")
+                if !ownerCheck.allowed { return }
                 recentOovChatterUntil = 0
                 let conf = max(84, min(98, Int(round(haiSim * Float(100.0)))))
                 emitAcceptedCard(
@@ -2759,8 +3344,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C3. Biệt danh tự học từ mẫu train trên máy (vd đọc "ẩn" -> Zipformer nghe "à"):
-        // Bắt buộc không trong cooldown hội thoại + không phải âm nền quá nhỏ + logProb >= -1.50 + khớp sát mẫu giọng thật của chính lá đó (<= 0.18)!
-        if !inChatterCooldown && !isFaintSignal && zipWords.count == 1 && builtInSingle == nil {
+        // Bắt buộc không trong cooldown hội thoại + không phải tạp âm nhỏ + khớp giọng chủ (nếu bật) + logProb >= -1.50 + d <= 0.18!
+        if !inChatterCooldown && !isAmbientFaint && zipWords.count == 1 && builtInSingle == nil {
             let word = zipWords[0]
             templateLock.lock()
             let aliasMatch = learnedAliases[word]
@@ -2776,6 +3361,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                     )
                 }
                 if passAliasLP, let dLbl = exactLabelDist, dLbl <= 0.18 {
+                    let ownerCheck = verifyOwnerVoiceIfLocked(candidateText: word)
+                    if !ownerCheck.allowed { return }
                     let conf = max(85, min(98, Int(round((1.0 - dLbl / 0.30) * 100.0))))
                     emitAcceptedCard(label: aliasLabel, confidence: conf, distance: dLbl, sourceTag: "6000h+v4:\(word)", session: session)
                     return

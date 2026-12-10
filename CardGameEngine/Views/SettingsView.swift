@@ -171,21 +171,23 @@ public struct SettingsView: View {
                         isShowingPersonalAITraining = true
                     }) {
                         HStack {
-                            Image(systemName: "brain.head.profile")
-                                .foregroundColor(.purple)
+                            Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint ? "lock.fill" : "person.wave.2.fill")
+                                .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint ? .green : .purple)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Test & Dạy Thêm Giọng Riêng (Tùy Chọn)")
+                                Text("🔒 Khóa Giọng Chủ & Test Đọc Nhanh")
                                     .fontWeight(.semibold)
                                     .foregroundColor(.primary)
                                 Text(
-                                    viewModel.personalVoiceAI.totalSamplesCount > 0
-                                    ? "🚀 Sẵn sàng • Đã dạy thêm \(viewModel.personalVoiceAI.trainedLabelsCount)/14 lá (\(viewModel.personalVoiceAI.totalSamplesCount) mẫu)"
+                                    viewModel.personalVoiceAI.hasOwnerVoiceprint
+                                    ? (viewModel.personalVoiceAI.isOwnerVoiceLockEnabled
+                                       ? "🔒 Đang khóa vân giọng chủ (\(viewModel.personalVoiceAI.ownerVoiceClipsCount) lượt) • Chống người lạ & tạp âm"
+                                       : "🔓 Đã có vân giọng chủ (\(viewModel.personalVoiceAI.ownerVoiceClipsCount) lượt) • Đang tắt")
                                     : (viewModel.personalVoiceAI.isZipformerReady
-                                       ? "🚀 Đã sẵn sàng đọc ngay 14 lá (không bắt buộc train)"
+                                       ? "🚀 Sẵn sàng đọc nối nhanh 14 lá • Bấm để khóa giọng chủ (5s)"
                                        : "Đang nạp AI Tiếng Việt 6000h...")
                                 )
                                 .font(.caption)
-                                .foregroundColor((viewModel.personalVoiceAI.isZipformerReady || viewModel.personalVoiceAI.trainedLabelsCount >= 13) ? .green : .secondary)
+                                .foregroundColor((viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint) ? .green : (viewModel.personalVoiceAI.isZipformerReady ? .purple : .secondary))
                             }
                             Spacer()
                             Image(systemName: "chevron.right")
@@ -193,6 +195,14 @@ public struct SettingsView: View {
                                 .foregroundColor(.secondary)
                         }
                     }
+                    
+                    Toggle(
+                        viewModel.personalVoiceAI.hasOwnerVoiceprint
+                        ? "🔒 Khóa Vân Giọng Chủ (Chỉ nhận giọng bạn)"
+                        : "🔒 Khóa Vân Giọng Chủ (Thu 5s ở mục trên trước)",
+                        isOn: $viewModel.personalVoiceAI.isOwnerVoiceLockEnabled
+                    )
+                    .disabled(!viewModel.personalVoiceAI.hasOwnerVoiceprint || !viewModel.personalVoiceAI.isSpeakerModelReady)
                     
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Mức lọc tiếng quạt & lời nói ngoài")

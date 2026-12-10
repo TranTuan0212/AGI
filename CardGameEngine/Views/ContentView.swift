@@ -446,7 +446,7 @@ struct VoiceOnlyControlView: View {
                 }
             }
             
-            // Công tắc Chống ồn Mic Apple (Voice Isolation phần cứng đa-mic, vẫn chạy 100% AI 6000h chống ghép chữ)
+            // Công tắc Chống ồn Mic Apple + Khóa Vân Giọng Chủ ngay trên màn chính
             HStack(spacing: 6) {
                 Button(action: {
                     viewModel.personalVoiceAI.useAppleVoiceProcessing.toggle()
@@ -454,7 +454,7 @@ struct VoiceOnlyControlView: View {
                     HStack(spacing: 4) {
                         Image(systemName: viewModel.personalVoiceAI.useAppleVoiceProcessing ? "waveform.circle.fill" : "mic.fill")
                             .font(.system(size: 10.5, weight: .bold))
-                        Text(viewModel.personalVoiceAI.useAppleVoiceProcessing ? "Mic Apple: BẬT" : "Mic Apple: TẮT (Đặt bàn)")
+                        Text(viewModel.personalVoiceAI.useAppleVoiceProcessing ? "Mic Apple: BẬT" : "Mic Apple: TẮT")
                             .font(.system(size: 10.5, weight: .bold))
                     }
                     .foregroundColor(viewModel.personalVoiceAI.useAppleVoiceProcessing ? .white : .secondary)
@@ -464,6 +464,25 @@ struct VoiceOnlyControlView: View {
                     .cornerRadius(10)
                 }
                 .buttonStyle(PlainButtonStyle())
+                
+                if viewModel.personalVoiceAI.hasOwnerVoiceprint && viewModel.personalVoiceAI.isSpeakerModelReady {
+                    Button(action: {
+                        viewModel.personalVoiceAI.isOwnerVoiceLockEnabled.toggle()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "lock.fill" : "lock.open.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                            Text(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "Giọng chủ: BẬT" : "Giọng chủ: TẮT")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? .white : .secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? Color.green : Color(.secondarySystemBackground))
+                        .cornerRadius(10)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
                 
                 if viewModel.personalVoiceAI.useAppleVoiceProcessing {
                     Button(action: {
