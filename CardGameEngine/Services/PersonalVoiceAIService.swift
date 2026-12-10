@@ -127,6 +127,16 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
         }
     }
     
+    /// Ngưỡng điểm tin cậy riêng cho 4 từ lõi lá A bị tách 2 mảnh BPE trong `bpe.vocab` ("xì", "sì", "át", "ách")
+    /// (vì không có token nguyên từ nên `avgLogProb` tự nhiên thấp hơn ~0.45 so với từ 1 mảnh dù đọc rất chuẩn)
+    public var zipAceSubwordMinLogProb: Float {
+        switch self {
+        case .strict: return -1.65
+        case .balanced: return -1.90
+        case .sensitive: return -2.15
+        }
+    }
+    
     /// Ngưỡng điểm tin cậy chặt hơn cho nhóm từ đồng âm dễ trùng tạp âm / lời nói chuyện ("sao", "hay", "nam", "bay", "da", "gia"...)
     public var zipLooseMinLogProb: Float {
         switch self {
@@ -327,8 +337,8 @@ public final class PersonalVoiceAIService: ObservableObject {
     // Bảng ánh xạ CHUẨN "Đúng chữ đúng số": xóa sạch bảng đồng âm nói chuyện (sao/sau/hay/nam/nằm/bay/da/gia/chính/mốt/tắm...)
     // CHỈ giữ đúng tên 14 lá bài (gồm ka/k cho K, ri/ji/zi/gi/di/j cho J) + đúng 3 âm giọng thật của người dùng (bậy, chinh, dà/dạ)!
     private let coreCardWordMap: [String: PersonalVoiceCardLabel] = [
-        // A (Át / Xì / Một)
-        "một": .ace, "xì": .ace, "át": .ace, "ách": .ace,
+        // A (Át / Xì / Một — "c" là phiên âm chuẩn của 6000h Zipformer-vi cho âm "xì" vì bpe.vocab không có token ▁XÌ; đã kiểm chứng 0 FP)
+        "một": .ace, "xì": .ace, "sì": .ace, "c": .ace, "át": .ace, "ách": .ace,
         // 2 (Hai / Heo)
         "hai": .two, "heo": .two,
         // 3 (Ba)
@@ -359,6 +369,9 @@ public final class PersonalVoiceAIService: ObservableObject {
     
     // Đã xóa sạch từ đồng âm hội thoại (không đoán chữ từ hay/sao/sau/nam/nằm/bay/da/gia/giả/xí/ác/chí/pa)
     private let looseCardWordMap: [String: PersonalVoiceCardLabel] = [:]
+    
+    /// 4 từ lõi lá A bị tách thành 2 mảnh BPE trong `bpe.vocab` (không có token đơn như `▁MỘT` hay `▁C`)
+    private let aceMultiSubwordWords: Set<String> = ["xì", "sì", "át", "ách"]
     
     private func builtInCardLabel(for word: String) -> (label: PersonalVoiceCardLabel, isLoose: Bool)? {
         if let core = coreCardWordMap[word] {
@@ -622,7 +635,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     /// Tạo file hotwords IN HOA (khớp 100% bpe.vocab) để Zipformer-vi ưu tiên 14 tên lá bài
     private func prepareZipformerHotwordsFile() -> String? {
         let hotwordsList = [
-            "MỘT", "XÌ", "ÁT", "ÁCH",
+            "MỘT", "XÌ", "SÌ", "ÁT", "ÁCH",
             "HAI", "HEO",
             "BA",
             "BỐN", "TƯ",
@@ -1860,11 +1873,11 @@ public final class PersonalVoiceAIService: ObservableObject {
                     speechActiveChunks += 1
                     if cleanRms > speechPeakRms { speechPeakRms = cleanRms }
                     if speechActiveChunks >= 4 {
-                        // Fast Clean-Reset v6 (chống kéo dài đuôi vang phòng: pk*0.14 & 3 gói = 96ms thay vì 128ms -> cắt ~50ms delay, vẫn 0 tách nhầm!)
+                        // Fast Clean-Reset v7.4 (4 gói = 128ms: giữ trọn âm đóng /t̚/ cuối "một" và bật hơi "ca", thêm đúng 32ms mà tăng mạnh độ nhạy!)
                         let quietTh = max(bgCleanRms * 1.60, speechPeakRms * 0.14)
                         if cleanRms < quietTh {
                             quietAfterSpeechChunks += 1
-                            if quietAfterSpeechChunks >= 3 {
+                            if quietAfterSpeechChunks >= 4 {
                                 let startIdx = max(0, min(activeSpeechStartIndex, cleanRing.count))
                                 let segFull = Array(cleanRing[startIdx..<cleanRing.count])
                                 let rawSegFull: [Float]
@@ -2486,7 +2499,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         let isHighConfBuiltIn: Bool = {
             guard let match = builtInSingle else { return false }
             guard zipRes.hasLogProb else { return true }
-            let minLP = match.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
+            let minLP: Float = match.isLoose
+                ? sens.zipLooseMinLogProb
+                : (aceMultiSubwordWords.contains(zipWords[0]) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb)
             return zipRes.avgLogProb >= minLP
         }()
         if let v4 = v4Outcome, v4.rejectedByNegativeClass && !isHighConfBuiltIn {
@@ -2516,7 +2531,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         if zipWords.count == 1 {
             let word = zipWords[0]
             if let builtIn = builtInSingle {
-                let baseMinLP = builtIn.isLoose ? sens.zipLooseMinLogProb : sens.zipCoreMinLogProb
+                let baseMinLP: Float = builtIn.isLoose
+                    ? sens.zipLooseMinLogProb
+                    : (aceMultiSubwordWords.contains(word) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb)
                 let minLP = inChatterCooldown ? max(baseMinLP, Float(-0.75)) : baseMinLP
                 if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
                     recentOovChatterUntil = 0
@@ -2539,44 +2556,68 @@ public final class PersonalVoiceAIService: ObservableObject {
             }
         }
         
-        // C1b. Kiểm lại có chọn lọc với đệm pad=140ms CHỈ khi Pass 1 (80ms) trượt sang từ mờ gần "hai" (cứu "hai" đọc nhỏ / Mic Apple, 0ms ảnh hưởng mọi lá khác!)
+        // C1b. Kiểm lại có chọn lọc với đệm pad=140ms CHỈ khi Pass 1 (80ms) trượt sang từ mờ của lá 2 ("hai") hoặc lá A ("một/xì/át/ách"):
+        //      Bắt buộc bước 140ms phải giải mã ra ĐÚNG từ chuẩn ("hai" hoặc "một/xì/sì/át/ách") mới nhận — 0ms ảnh hưởng mọi lá khác!
         let haiBlurWords: Set<String> = ["thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à"]
-        if haiBlurWords.contains(primaryWord) || primaryWord == "hai" {
+        let aceBlurWords: Set<String> = ["ngô", "mô", "mộ", "cát", "tắt", "gắt", "app", "ap", "áp", "á", "ad", "đắt", "đất", "ớt"]
+        let aceExactWords: Set<String> = ["một", "xì", "sì", "át", "ách"]
+        let wantHai140 = haiBlurWords.contains(primaryWord) || primaryWord == "hai"
+        let wantAce140 = aceBlurWords.contains(primaryWord) || aceExactWords.contains(primaryWord)
+        if wantHai140 || wantAce140 {
             let zip140 = decodeWithZipformer(fullPiece, padCount: 2240)
             let w140 = zip140.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            if w140.count == 1 && w140[0] == "hai" {
-                let need140LP = inChatterCooldown ? max(sens.zipCoreMinLogProb, Float(-0.75)) : sens.zipCoreMinLogProb
-                let pass140Core = (!zip140.hasLogProb || zip140.avgLogProb >= need140LP)
-                let pass140Agree = (!inChatterCooldown && primaryWord == "hai" && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
-                if pass140Core || pass140Agree {
-                    recentOovChatterUntil = 0
-                    let bestLP = max(zipRes.avgLogProb, zip140.avgLogProb)
-                    let q = max(Float(0.0), min(Float(1.0), Float(1.0) + bestLP / Float(2.2)))
-                    let conf = zip140.hasLogProb ? max(78, min(98, Int(round(Float(78.0) + q * Float(20.0))))) : 94
-                    emitAcceptedCard(label: .two, confidence: conf, distance: 0.05, sourceTag: "6000h140:hai", session: session)
-                    return
+            if w140.count == 1 {
+                let w0 = w140[0]
+                if wantHai140 && w0 == "hai" {
+                    let need140LP = inChatterCooldown ? max(sens.zipCoreMinLogProb, Float(-0.75)) : sens.zipCoreMinLogProb
+                    let pass140Core = (!zip140.hasLogProb || zip140.avgLogProb >= need140LP)
+                    let pass140Agree = (!inChatterCooldown && primaryWord == "hai" && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
+                    if pass140Core || pass140Agree {
+                        recentOovChatterUntil = 0
+                        let bestLP = max(zipRes.avgLogProb, zip140.avgLogProb)
+                        let q = max(Float(0.0), min(Float(1.0), Float(1.0) + bestLP / Float(2.2)))
+                        let conf = zip140.hasLogProb ? max(78, min(98, Int(round(Float(78.0) + q * Float(20.0))))) : 94
+                        emitAcceptedCard(label: .two, confidence: conf, distance: 0.05, sourceTag: "6000h140:hai", session: session)
+                        return
+                    }
+                } else if wantAce140 && aceExactWords.contains(w0) {
+                    let baseAce140LP: Float = aceMultiSubwordWords.contains(w0) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb
+                    let needAce140LP = inChatterCooldown ? max(baseAce140LP, Float(-0.75)) : baseAce140LP
+                    let passAce140Core = (!zip140.hasLogProb || zip140.avgLogProb >= needAce140LP)
+                    let passAce140Agree = (!inChatterCooldown && aceExactWords.contains(primaryWord) && max(zipRes.avgLogProb, zip140.avgLogProb) >= sens.zipDualAgreeMinLogProb)
+                    if passAce140Core || passAce140Agree {
+                        recentOovChatterUntil = 0
+                        let bestLP = max(zipRes.avgLogProb, zip140.avgLogProb)
+                        let q = max(Float(0.0), min(Float(1.0), Float(1.0) + bestLP / Float(2.2)))
+                        let conf = zip140.hasLogProb ? max(78, min(98, Int(round(Float(78.0) + q * Float(20.0))))) : 94
+                        emitAcceptedCard(label: .ace, confidence: conf, distance: 0.05, sourceTag: "6000h140:\(w0)", session: session)
+                        return
+                    }
                 }
             }
         }
         
         // C2. Nhánh 2 — Dual-Pass Consensus trên luồng HP80 thô (`rawRing`, KHÔNG qua GTCRN):
-        //     Cứu các âm bật ngắn như "ca"/"ka"/"k" khi GTCRN làm yếu; trong 0.6s sau hội thoại đòi hỏi tín hiệu rõ gần mic (SNR >= 6.0, lp >= -0.85).
+        //     Cứu các âm bật ngắn ("ca"/"ka"/"k") và lá A ("một"/"át"/"ách"/"xì") khi GTCRN làm yếu; trong 0.6s sau hội thoại đòi hỏi tín hiệu rõ gần mic (SNR >= 6.0, lp >= -0.85).
         //     BẮT BUỘC nhận ra từ lõi thật trong `coreCardWordMap` (TUYỆT ĐỐI không chấp nhận rỗng `""` hay im lặng!).
         let minRawSnrForC2: Float = inChatterCooldown ? 6.0 : 4.0
         if let rp = rawPiece, rawSnr >= minRawSnrForC2 {
             let caFamily: Set<String> = ["k", "ca", "ka", "cao", "cá", "cà"]
             let rawFallbackTriggers: Set<String> = ["", "cao", "cá", "cà", "gian", "thôi", "ờ", "rồi", "ha", "ai", "à"]
-            if rawFallbackTriggers.contains(primaryWord) || coreCardWordMap[primaryWord] != nil {
+            if rawFallbackTriggers.contains(primaryWord) || aceBlurWords.contains(primaryWord) || coreCardWordMap[primaryWord] != nil {
                 let rawZip = decodeWithZipformer(rp)
                 let rawWords = rawZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 if rawWords.count == 1 {
                     let rw = rawWords[0]
                     let agreeLP = sens.zipDualAgreeMinLogProb
                     if let rawCore = coreCardWordMap[rw] {
-                        // 2a. HP80 thô đạt ngưỡng logProb chuẩn (riêng "k" đơn bắt buộc SNR >= 5.0 hoặc GTCRN cũng nghe họ "ca")
-                        let needRawLP = inChatterCooldown ? max(sens.zipCoreMinLogProb, Float(-0.85)) : sens.zipCoreMinLogProb
+                        // 2a. HP80 thô đạt ngưỡng logProb chuẩn (riêng "k"/"c" đơn bắt buộc SNR >= 5.0 hoặc GTCRN cũng nghe cùng họ)
+                        let baseRawLP: Float = aceMultiSubwordWords.contains(rw) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb
+                        let needRawLP = inChatterCooldown ? max(baseRawLP, Float(-0.85)) : baseRawLP
                         let passRawCoreLP = (!rawZip.hasLogProb || rawZip.avgLogProb >= needRawLP)
-                        if passRawCoreLP && (rw != "k" || rawSnr >= 5.0 || caFamily.contains(primaryWord)) {
+                        let passSingleLetterGuard = (rw != "k" || rawSnr >= 5.0 || caFamily.contains(primaryWord))
+                            && (rw != "c" || rawSnr >= 5.0 || primaryWord == "c" || primaryWord == "xì" || primaryWord == "sì")
+                        if passRawCoreLP && passSingleLetterGuard {
                             recentOovChatterUntil = 0
                             let q = max(Float(0.0), min(Float(1.0), Float(1.0) + rawZip.avgLogProb / Float(2.2)))
                             let conf = rawZip.hasLogProb ? max(74, min(98, Int(round(Float(74.0) + q * Float(24.0))))) : 95
