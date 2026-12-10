@@ -181,6 +181,42 @@ public enum PersonalAISensitivity: Int, CaseIterable, Identifiable {
         case .sensitive: return 0.78
         }
     }
+    
+    /// Năng lượng đỉnh tối thiểu khi nhận diện trực tiếp (chặn triệt để tiếng phòng trống / thở / TV xa khi im lặng)
+    public var liveMinPeakRms: Float {
+        switch self {
+        case .strict: return 0.015
+        case .balanced: return 0.010
+        case .sensitive: return 0.005
+        }
+    }
+    
+    /// Ngưỡng phân định tín hiệu nhỏ/xa bàn (dưới mức này buộc vượt nền phòng thật `liveMinRawRoomSnr` & điểm sắc nét >= -0.70)
+    public var liveFaintPeakRms: Float {
+        switch self {
+        case .strict: return 0.026
+        case .balanced: return 0.020
+        case .sensitive: return 0.012
+        }
+    }
+    
+    /// Tỷ số đỉnh thô / nền phòng thật trước GTCRN tối thiểu đối với âm nhỏ (triệt lỗi GTCRN fake-SNR bg=0.0003)
+    public var liveMinRawRoomSnr: Float {
+        switch self {
+        case .strict: return 4.2
+        case .balanced: return 3.5
+        case .sensitive: return 2.6
+        }
+    }
+    
+    /// Trần khuếch đại tối đa trong `decodeWithZipformer` (tránh thổi tạp âm phòng -55 dBFS lên 24x thành chữ ảo)
+    public var zipMaxDecodeGain: Float {
+        switch self {
+        case .strict: return 14.0
+        case .balanced: return 18.0
+        case .sensitive: return 24.0
+        }
+    }
 }
 
 /// Mẫu giọng nói v4: lưu đặc trưng 30 chiều (Area-Norm Mel 100-3800Hz + Global F0 + Delta-F0 + Energy/Onset Weights) + PCM 16kHz + nhãn phát âm Zipformer
@@ -437,9 +473,10 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var speechPeakRms: Float = 0.0
     private var speechActiveChunks: Int = 0
     private var quietAfterSpeechChunks: Int = 0
-    // Chống nhiễm độc nền ồn: hàng đợi trễ 5 gói (160ms) + cổng chặn xung đột biến
-    private var noiseDelayChunks: [(samples: [Float], rms: Float)] = []
+    // Chống nhiễm độc nền ồn: hàng đợi trễ 5 gói (160ms) theo dõi song song nền sạch GTCRN + nền phòng THẬT trước GTCRN
+    private var noiseDelayChunks: [(samples: [Float], rms: Float, rawRms: Float)] = []
     private var bgCleanRms: Float = 0.0015
+    private var bgRawRms: Float = 0.0015
     private var bgCleanInitialized: Bool = false
     private var recentNoiseSamples: [Float] = []
     private let recentNoiseLimit: Int = 6400 // 400ms @ 16kHz nền yên tĩnh do Silero xác nhận (!isSpeechDetected)
@@ -813,6 +850,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             vadGainBootstrapped = false
             vadChunkCounter = 0
             bgCleanRms = 0.0015
+            bgRawRms = 0.0015
             bgCleanInitialized = false
             recentOovChatterUntil = 0
         }
@@ -1769,6 +1807,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             var rawHpChunk = [Float](repeating: 0, count: 512)
             var vadHpChunk = [Float](repeating: 0, count: 512)
             var cleanSq: Float = 0
+            var rawSq: Float = 0
             var vadSq: Float = 0
             var cIn = hp80PrevIn
             var cOut = hp80PrevOut
@@ -1790,6 +1829,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 rIn = rx
                 rOut = ry
                 rawHpChunk[i] = ry
+                rawSq += ry * ry
                 
                 let vy = b0 * x + z1
                 z1 = b1 * x - a1 * vy + z2
@@ -1805,6 +1845,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             vadHp180Z2 = z2
             
             let cleanRms = sqrt(cleanSq / 512.0)
+            let rawRms = sqrt(rawSq / 512.0)
             let vadRms = sqrt(vadSq / 512.0)
             
             cleanRing.append(contentsOf: cleanChunk)
@@ -1917,6 +1958,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                                         rawSegSamples: passRawSeg,
                                         recentNoise: recentNoiseSamples,
                                         bgNoiseFallback: bgCleanRms,
+                                        bgRawFallback: bgRawRms,
                                         session: session
                                     )
                                 }
@@ -1934,17 +1976,25 @@ public final class PersonalVoiceAIService: ObservableObject {
                 speechActiveChunks = 0
                 quietAfterSpeechChunks = 0
                 
-                // Hàng đợi trễ 160ms (5 gói) + cổng chặn xung đột biến -> không bao giờ làm nhiễm độc phổ nền
-                noiseDelayChunks.append((samples: cleanChunk, rms: cleanRms))
+                // Hàng đợi trễ 160ms (5 gói) + cổng chặn xung đột biến -> cập nhật cả nền sạch GTCRN lẫn nền phòng THẬT trước GTCRN
+                noiseDelayChunks.append((samples: cleanChunk, rms: cleanRms, rawRms: rawRms))
                 if noiseDelayChunks.count > 5 {
                     let pure = noiseDelayChunks.removeFirst()
                     if !bgCleanInitialized {
                         bgCleanRms = max(0.0003, min(0.025, pure.rms))
+                        bgRawRms = max(0.0005, min(0.050, pure.rawRms))
                         bgCleanInitialized = true
-                    } else if pure.rms < bgCleanRms {
-                        bgCleanRms = max(0.0003, bgCleanRms * 0.85 + pure.rms * 0.15)
-                    } else if pure.rms < max(bgCleanRms * 1.8, Float(0.006)) {
-                        bgCleanRms = min(0.035, bgCleanRms * 0.96 + pure.rms * 0.04)
+                    } else {
+                        if pure.rms < bgCleanRms {
+                            bgCleanRms = max(0.0003, bgCleanRms * 0.85 + pure.rms * 0.15)
+                        } else if pure.rms < max(bgCleanRms * 1.8, Float(0.006)) {
+                            bgCleanRms = min(0.035, bgCleanRms * 0.96 + pure.rms * 0.04)
+                        }
+                        if pure.rawRms < bgRawRms {
+                            bgRawRms = max(0.0005, bgRawRms * 0.85 + pure.rawRms * 0.15)
+                        } else if pure.rawRms < max(bgRawRms * 1.8, Float(0.012)) {
+                            bgRawRms = min(0.050, bgRawRms * 0.96 + pure.rawRms * 0.04)
+                        }
                     }
                     if pure.rms <= max(bgCleanRms * 2.2, Float(0.006)) {
                         recentNoiseSamples.append(contentsOf: pure.samples)
@@ -1987,6 +2037,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                         rawSegSamples: passRawSeg,
                         recentNoise: recentNoiseSamples,
                         bgNoiseFallback: bgCleanRms,
+                        bgRawFallback: bgRawRms,
                         session: session
                     )
                 }
@@ -2093,6 +2144,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         rawSegSamples: [Float]? = nil,
         recentNoise: [Float],
         bgNoiseFallback: Float,
+        bgRawFallback: Float = 0.0015,
         session: UUID
     ) {
         let pureNoiseRms = computeRobustNoiseRms(from: recentNoise, fallback: bgNoiseFallback)
@@ -2104,7 +2156,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         // Nếu tách >= 2 mảnh mà câu tổng hợp có ít nhất 1 từ không thuộc 14 lá -> chặn toàn câu, KHÔNG cắt lẻ từ lạc ra nhảy số!
         // Ngược lại nếu người dùng đọc dồn nhanh các lá thật ("năm mười bảy", "hai tám già") thì mọi từ đều là lá bài -> vẫn qua 100%!
         if currentTrainingLabel == nil && ranges.count >= 2 && isZipformerLoadedOnQueue {
-            let wholeZip = decodeWithZipformer(segSamples)
+            let sensSnap = currentSensitivitySnapshot()
+            let wholeZip = decodeWithZipformer(segSamples, maxGain: sensSnap.zipMaxDecodeGain)
             let wholeWords = wholeZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             if wholeWords.count >= 2 && wholeWords.contains(where: { builtInCardLabel(for: $0) == nil }) {
                 recentOovChatterUntil = CACurrentMediaTime() + 0.6
@@ -2145,7 +2198,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 frameRms[f] = r
                 if r > peakRms { peakRms = r }
             }
-            // Cổng lọc nền phòng trống (tránh kích hoạt giả trên nền ồn tĩnh)
+            // Cổng lọc nền phòng trống cơ bản (ngưỡng chống im lặng/TV xa chi tiết theo độ nhạy nằm ở Branch 2 live)
             guard peakRms >= max(Float(0.0012), pureNoiseRms * 2.2) else { continue }
             
             let actThresh = max(pureNoiseRms * 1.55, peakRms * 0.14)
@@ -2172,8 +2225,9 @@ public final class PersonalVoiceAIService: ObservableObject {
                 continue
             }
             
-            // Ước lượng SNR đoạn thô HP80 (p15 vs peak) để chỉ mở nhánh thô `rawRing` khi môi trường sạch (tránh lọt ồn nặng!)
+            // Ước lượng đỉnh thô + SNR đoạn thô HP80 (p15 vs peak) + SNR so với nền phòng THẬT trước GTCRN (`bgRawFallback`)
             var rawSnr: Float = 0
+            var rawPeakRms: Float = peakRms
             if let rp = rawPiece {
                 let rnf = rp.count / hopSize
                 if rnf >= 5 {
@@ -2193,8 +2247,10 @@ public final class PersonalVoiceAIService: ObservableObject {
                     rFrms.sort()
                     let rBg = rFrms[Int(Float(rnf - 1) * 0.15)]
                     rawSnr = rPk / max(rBg, Float(1e-5))
+                    rawPeakRms = rPk
                 }
             }
+            let rawRoomSnr: Float = rawPeakRms / max(bgRawFallback, Float(0.0005))
             
             // Giữ trọn nguyên đoạn `piece` (kèm toàn bộ phụ âm gió nhẹ /s/, /tɕ/, /m/) cho Zipformer-vi!
             // (Chỉ cắt lõi gọn bên trong `tightTrimForV4` riêng cho DTW v4)
@@ -2202,6 +2258,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                 fullPiece: piece,
                 rawPiece: rawPiece,
                 rawSnr: rawSnr,
+                rawPeakRms: rawPeakRms,
+                rawRoomSnr: rawRoomSnr,
                 recentNoise: recentNoise,
                 noiseFloor: pureNoiseRms,
                 peakRms: peakRms,
@@ -2314,7 +2372,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         let hasLogProb: Bool
     }
     
-    private func decodeWithZipformer(_ fullPiece: [Float], padCount: Int = 1280) -> ZipformerDecodeResult {
+    private func decodeWithZipformer(_ fullPiece: [Float], padCount: Int = 1280, maxGain: Float = 18.0) -> ZipformerDecodeResult {
         #if canImport(SherpaOnnx)
         guard let rec = self.zipformerRecognizer, fullPiece.count >= frameSize else {
             return ZipformerDecodeResult(text: "", avgLogProb: -9.9, hasLogProb: false)
@@ -2330,7 +2388,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 seg[seg.count - 1 - i] *= g
             }
         }
-        // Chuẩn hóa bền vững theo bách phân vị p95 + giới hạn mềm tanhf (trần gain 24x giúp giọng nói nhỏ/xa bàn vẫn rõ âm hơi /h/ của "hai" mà không khuếch đại quá lố tạp âm xa!)
+        // Chuẩn hóa bền vững theo bách phân vị p95 + giới hạn mềm tanhf (trần gain theo mức độ nhạy 14x/18x/24x chống thổi tạp âm phòng -55dBFS thành chữ ảo!)
         var absSampled: [Float] = []
         absSampled.reserveCapacity((seg.count + 1) / 2)
         var idx = 0
@@ -2341,7 +2399,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         absSampled.sort()
         let p95Idx = min(absSampled.count - 1, max(0, Int(Float(absSampled.count - 1) * 0.95)))
         let p95Amp = absSampled.isEmpty ? Float(0) : absSampled[p95Idx]
-        let gain = min(Float(24.0), Float(0.22) / max(p95Amp, Float(1e-4)))
+        let gain = min(maxGain, Float(0.22) / max(p95Amp, Float(1e-4)))
         let invCeil: Float = 1.0 / 0.92
         for i in 0..<seg.count {
             seg[i] = tanhf(seg[i] * gain * invCeil) * 0.92
@@ -2371,11 +2429,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         #endif
     }
     
-    // MARK: - Hybrid Decision Core v7: Pure Dual-Pass 6000h Zipformer-vi (GTCRN + Raw HP80 Consensus) + Noise-Proof Personal AI v4
+    // MARK: - Hybrid Decision Core v7.5: Pure Dual-Pass 6000h Zipformer-vi + Silence/Room-SNR Shield + Personal AI v4
     private func processFinalUtterancePiece(
         fullPiece: [Float],
         rawPiece: [Float]? = nil,
         rawSnr: Float = 0,
+        rawPeakRms: Float = 0,
+        rawRoomSnr: Float = 999,
         recentNoise: [Float],
         noiseFloor: Float,
         peakRms: Float,
@@ -2454,9 +2514,30 @@ public final class PersonalVoiceAIService: ObservableObject {
             return
         }
         
-        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (PURE DUAL-PASS 6000h v7) ---
+        // --- NHÁNH 2: NHẬN DIỆN TRỰC TIẾP (PURE DUAL-PASS 6000h v7.5 + KHIÊN CHỐNG NHẢY BẬY KHI IM LẶNG) ---
         let sens = currentSensitivitySnapshot()
         let zipReady = isZipformerLoadedOnQueue
+        
+        // Khiên chặn nhảy bậy khi im lặng / tiếng phòng / TV bàn khác (triệt lỗi GTCRN fake-SNR bg=0.0003 & khuếch đại 24x):
+        // 1) Chặn ngay mọi âm dưới ngưỡng năng lượng đỉnh tối thiểu theo mức độ nhạy (Chặt 0.015 / Cân bằng 0.010 / Nhạy 0.005)
+        if peakRms < sens.liveMinPeakRms {
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.lastDistance = 1.0
+                self.onRejectedNoise?(1.0, peakRms, String(format: "Âm nền quá nhỏ (rms=%.4f < %.4f)", peakRms, sens.liveMinPeakRms))
+            }
+            return
+        }
+        let isFaintSignal = (peakRms < sens.liveFaintPeakRms)
+        // 2) Với tín hiệu nhỏ/xa, bắt buộc đỉnh thô phải vượt rõ nền phòng THẬT trước GTCRN (không áp cho giọng to trong tiếng quạt!)
+        if isFaintSignal && rawRoomSnr < sens.liveMinRawRoomSnr {
+            DispatchQueue.main.async {
+                guard self.sessionID == session else { return }
+                self.lastDistance = 1.0
+                self.onRejectedNoise?(1.0, peakRms, String(format: "Tạp âm phòng / TV xa (roomSNR=%.1f < %.1f)", rawRoomSnr, sens.liveMinRawRoomSnr))
+            }
+            return
+        }
         
         // 0. Kiểm tra có mẫu tự train (DTW v4) hay lớp Bỏ qua không (chỉ trích xuất v4 khi thực sự cần để tiết kiệm CPU!)
         templateLock.lock()
@@ -2489,8 +2570,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             )
         }
         
-        // 1. Giải mã 1 từ + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~20ms, pad=80ms)
-        let zipRes = decodeWithZipformer(fullPiece)
+        // 1. Giải mã 1 từ + điểm tin cậy ys_log_probs bằng 6000h Zipformer-vi (~20ms, pad=80ms, trần gain theo mức độ nhạy)
+        let decodeGainCap = sens.zipMaxDecodeGain
+        let zipRes = decodeWithZipformer(fullPiece, maxGain: decodeGainCap)
         let zipText = zipRes.text
         let zipWords = zipText.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         
@@ -2531,11 +2613,15 @@ public final class PersonalVoiceAIService: ObservableObject {
         if zipWords.count == 1 {
             let word = zipWords[0]
             if let builtIn = builtInSingle {
-                let baseMinLP: Float = builtIn.isLoose
+                let blockFaintSingleLetter = isFaintSignal && (word == "k" || word == "c" || word == "j")
+                var baseMinLP: Float = builtIn.isLoose
                     ? sens.zipLooseMinLogProb
                     : (aceMultiSubwordWords.contains(word) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb)
+                if isFaintSignal {
+                    baseMinLP = max(baseMinLP, Float(-0.70))
+                }
                 let minLP = inChatterCooldown ? max(baseMinLP, Float(-0.75)) : baseMinLP
-                if !zipRes.hasLogProb || zipRes.avgLogProb >= minLP {
+                if !blockFaintSingleLetter && (!zipRes.hasLogProb || zipRes.avgLogProb >= minLP) {
                     recentOovChatterUntil = 0
                     let agreesV4 = (v4Outcome?.label == builtIn.label)
                     let conf: Int
@@ -2557,14 +2643,14 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C1b. Kiểm lại có chọn lọc với đệm pad=140ms CHỈ khi Pass 1 (80ms) trượt sang từ mờ của lá 2 ("hai") hoặc lá A ("một/xì/át/ách"):
-        //      Bắt buộc bước 140ms phải giải mã ra ĐÚNG từ chuẩn ("hai" hoặc "một/xì/sì/át/ách") mới nhận — 0ms ảnh hưởng mọi lá khác!
+        //      Không chạy trên tín hiệu quá nhỏ `isFaintSignal`; bắt buộc 140ms phải ra ĐÚNG từ chuẩn mới nhận — 0ms ảnh hưởng mọi lá khác!
         let haiBlurWords: Set<String> = ["thôi", "rồi", "hay", "ha", "ai", "hơi", "ơi", "ờ", "à"]
         let aceBlurWords: Set<String> = ["ngô", "mô", "mộ", "cát", "tắt", "gắt", "app", "ap", "áp", "á", "ad", "đắt", "đất", "ớt"]
         let aceExactWords: Set<String> = ["một", "xì", "sì", "át", "ách"]
         let wantHai140 = haiBlurWords.contains(primaryWord) || primaryWord == "hai"
         let wantAce140 = aceBlurWords.contains(primaryWord) || aceExactWords.contains(primaryWord)
-        if wantHai140 || wantAce140 {
-            let zip140 = decodeWithZipformer(fullPiece, padCount: 2240)
+        if !isFaintSignal && (wantHai140 || wantAce140) {
+            let zip140 = decodeWithZipformer(fullPiece, padCount: 2240, maxGain: decodeGainCap)
             let w140 = zip140.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
             if w140.count == 1 {
                 let w0 = w140[0]
@@ -2598,19 +2684,20 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C2. Nhánh 2 — Dual-Pass Consensus trên luồng HP80 thô (`rawRing`, KHÔNG qua GTCRN):
-        //     Cứu các âm bật ngắn ("ca"/"ka"/"k") và lá A ("một"/"át"/"ách"/"xì") khi GTCRN làm yếu; trong 0.6s sau hội thoại đòi hỏi tín hiệu rõ gần mic (SNR >= 6.0, lp >= -0.85).
-        //     BẮT BUỘC nhận ra từ lõi thật trong `coreCardWordMap` (TUYỆT ĐỐI không chấp nhận rỗng `""` hay im lặng!).
+        //     Cứu các âm bật ngắn ("ca"/"ka"/"k") và lá A ("một"/"át"/"ách"/"xì") khi GTCRN làm yếu; TẮT trên tín hiệu quá nhỏ `isFaintSignal`.
+        //     Khi Pass 1 đã trả rỗng `""` (im lặng), CHỈ cho phép cứu đúng tiếng bật "ca/ka/k" to gần mic (`rawSnr >= 5.5 && rawPeakRms >= 0.025`).
         let minRawSnrForC2: Float = inChatterCooldown ? 6.0 : 4.0
-        if let rp = rawPiece, rawSnr >= minRawSnrForC2 {
+        if !isFaintSignal, let rp = rawPiece, rawSnr >= minRawSnrForC2 {
             let caFamily: Set<String> = ["k", "ca", "ka", "cao", "cá", "cà"]
             let rawFallbackTriggers: Set<String> = ["", "cao", "cá", "cà", "gian", "thôi", "ờ", "rồi", "ha", "ai", "à"]
             if rawFallbackTriggers.contains(primaryWord) || aceBlurWords.contains(primaryWord) || coreCardWordMap[primaryWord] != nil {
-                let rawZip = decodeWithZipformer(rp)
+                let rawZip = decodeWithZipformer(rp, maxGain: decodeGainCap)
                 let rawWords = rawZip.text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 if rawWords.count == 1 {
                     let rw = rawWords[0]
                     let agreeLP = sens.zipDualAgreeMinLogProb
-                    if let rawCore = coreCardWordMap[rw] {
+                    let passEmptyRawGuard = (primaryWord != "") || ((rw == "k" || rw == "ca" || rw == "ka") && rawSnr >= 5.5 && rawPeakRms >= 0.025)
+                    if passEmptyRawGuard, let rawCore = coreCardWordMap[rw] {
                         // 2a. HP80 thô đạt ngưỡng logProb chuẩn (riêng "k"/"c" đơn bắt buộc SNR >= 5.0 hoặc GTCRN cũng nghe cùng họ)
                         let baseRawLP: Float = aceMultiSubwordWords.contains(rw) ? sens.zipAceSubwordMinLogProb : sens.zipCoreMinLogProb
                         let needRawLP = inChatterCooldown ? max(baseRawLP, Float(-0.85)) : baseRawLP
@@ -2653,8 +2740,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C2b. Bộ xác thực trượt nguyên âm đôi /a->i/ đã train từ 26 mẫu "hai" thật (khử kép EQ mic + âm lượng, <0.1ms):
-        //      Khóa siêu chặt 0.84 / 0.81 / 0.78 (0.85 trong 0.6s sau hội thoại) — KHÔNG chạy trên im lặng "" hay câu >= 2 từ!
-        if haiBlurWords.contains(primaryWord) || primaryWord == "hai" {
+        //      Khóa siêu chặt 0.84 / 0.81 / 0.78 (0.85 trong 0.6s sau hội thoại) — KHÔNG chạy trên tín hiệu quá nhỏ, im lặng "" hay câu >= 2 từ!
+        if !isFaintSignal && (haiBlurWords.contains(primaryWord) || primaryWord == "hai") {
             let needHaiSim = inChatterCooldown ? max(sens.haiGlideMinSim, Float(0.85)) : sens.haiGlideMinSim
             let haiSim = evaluateHaiGlideSimilarity(for: fullPiece)
             if haiSim >= needHaiSim {
@@ -2672,8 +2759,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         }
         
         // C3. Biệt danh tự học từ mẫu train trên máy (vd đọc "ẩn" -> Zipformer nghe "à"):
-        // Bắt buộc không trong cooldown hội thoại + logProb >= -1.50 + khớp sát mẫu giọng thật của chính lá đó (<= 0.18)!
-        if !inChatterCooldown && zipWords.count == 1 && builtInSingle == nil {
+        // Bắt buộc không trong cooldown hội thoại + không phải âm nền quá nhỏ + logProb >= -1.50 + khớp sát mẫu giọng thật của chính lá đó (<= 0.18)!
+        if !inChatterCooldown && !isFaintSignal && zipWords.count == 1 && builtInSingle == nil {
             let word = zipWords[0]
             templateLock.lock()
             let aliasMatch = learnedAliases[word]
