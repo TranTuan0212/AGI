@@ -446,65 +446,103 @@ struct VoiceOnlyControlView: View {
                 }
             }
             
-            // Công tắc Chống ồn Mic Apple + Khóa Vân Giọng Chủ ngay trên màn chính
-            HStack(spacing: 6) {
-                Button(action: {
-                    viewModel.personalVoiceAI.useAppleVoiceProcessing.toggle()
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: viewModel.personalVoiceAI.useAppleVoiceProcessing ? "waveform.circle.fill" : "mic.fill")
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text(viewModel.personalVoiceAI.useAppleVoiceProcessing ? "Mic Apple: BẬT" : "Mic Apple: TẮT")
-                            .font(.system(size: 10.5, weight: .bold))
+            // Công tắc AI Tức Thời 0s + Mic Apple + Khóa Vân Giọng Chủ ngay trên màn chính
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if viewModel.personalVoiceAI.isInstantModelReady {
+                        Button(action: {
+                            viewModel.personalVoiceAI.isInstantZeroLatencyEnabled.toggle()
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "bolt.fill" : "waveform")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "AI 0s: BẬT" : "6000h Mọi giọng")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundColor(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? .white : .secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? Color.orange : Color(.secondarySystemBackground))
+                            .cornerRadius(10)
+                        }
+                        .buttonStyle(PlainButtonStyle())
                     }
-                    .foregroundColor(viewModel.personalVoiceAI.useAppleVoiceProcessing ? .white : .secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(viewModel.personalVoiceAI.useAppleVoiceProcessing ? Color.purple : Color(.secondarySystemBackground))
-                    .cornerRadius(10)
-                }
-                .buttonStyle(PlainButtonStyle())
-                
-                if viewModel.personalVoiceAI.hasOwnerVoiceprint && viewModel.personalVoiceAI.isSpeakerModelReady {
+                    
                     Button(action: {
-                        viewModel.personalVoiceAI.isOwnerVoiceLockEnabled.toggle()
+                        viewModel.personalVoiceAI.useAppleVoiceProcessing.toggle()
                     }) {
                         HStack(spacing: 4) {
-                            Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "lock.fill" : "lock.open.fill")
+                            Image(systemName: viewModel.personalVoiceAI.useAppleVoiceProcessing ? "waveform.circle.fill" : "mic.fill")
                                 .font(.system(size: 10.5, weight: .bold))
-                            Text(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "Giọng chủ: BẬT" : "Giọng chủ: TẮT")
+                            Text(viewModel.personalVoiceAI.useAppleVoiceProcessing ? "Mic Apple: BẬT" : "Mic Apple: TẮT")
                                 .font(.system(size: 10.5, weight: .bold))
                         }
-                        .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? .white : .secondary)
-                        .padding(.horizontal, 9)
+                        .foregroundColor(viewModel.personalVoiceAI.useAppleVoiceProcessing ? .white : .secondary)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 5)
-                        .background(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? Color.green : Color(.secondarySystemBackground))
+                        .background(viewModel.personalVoiceAI.useAppleVoiceProcessing ? Color.purple : Color(.secondarySystemBackground))
                         .cornerRadius(10)
                     }
                     .buttonStyle(PlainButtonStyle())
-                }
-                
-                if viewModel.personalVoiceAI.useAppleVoiceProcessing {
-                    Button(action: {
-                        viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: true)
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? "checkmark.seal.fill" : "slider.horizontal.3")
-                                .font(.system(size: 10.5, weight: .bold))
-                            Text(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? "Tách giọng Apple ✓" : "Chọn Tách giọng iOS")
-                                .font(.system(size: 10.5, weight: .bold))
+                    
+                    if viewModel.personalVoiceAI.isInstantModelReady && viewModel.personalVoiceAI.isInstantZeroLatencyEnabled && viewModel.personalVoiceAI.isSpeakerModelReady {
+                        Button(action: {
+                            viewModel.personalVoiceAI.isInstantOwnerLockEnabled.toggle()
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? "lock.fill" : "lock.open.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? "Khóa giọng: BẬT" : "Khóa giọng: TẮT")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundColor(viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? .white : .secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? Color.green : Color(.secondarySystemBackground))
+                            .cornerRadius(10)
                         }
-                        .foregroundColor(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? .green : .orange)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? Color.green.opacity(0.14) : Color.orange.opacity(0.14))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10)
-                                .stroke(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? Color.green.opacity(0.45) : Color.orange.opacity(0.45), lineWidth: 1)
-                        )
-                        .cornerRadius(10)
+                        .buttonStyle(PlainButtonStyle())
+                    } else if viewModel.personalVoiceAI.hasOwnerVoiceprint && viewModel.personalVoiceAI.isSpeakerModelReady {
+                        Button(action: {
+                            viewModel.personalVoiceAI.isOwnerVoiceLockEnabled.toggle()
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "lock.fill" : "lock.open.fill")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "Giọng chủ: BẬT" : "Giọng chủ: TẮT")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? .white : .secondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? Color.green : Color(.secondarySystemBackground))
+                            .cornerRadius(10)
+                        }
+                        .buttonStyle(PlainButtonStyle())
                     }
-                    .buttonStyle(PlainButtonStyle())
+                    
+                    if viewModel.personalVoiceAI.useAppleVoiceProcessing {
+                        Button(action: {
+                            viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: true)
+                        }) {
+                            HStack(spacing: 4) {
+                                Image(systemName: viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? "checkmark.seal.fill" : "slider.horizontal.3")
+                                    .font(.system(size: 10.5, weight: .bold))
+                                Text(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? "Tách giọng Apple ✓" : "Chọn Tách giọng iOS")
+                                    .font(.system(size: 10.5, weight: .bold))
+                            }
+                            .foregroundColor(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? .green : .orange)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? Color.green.opacity(0.14) : Color.orange.opacity(0.14))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? Color.green.opacity(0.45) : Color.orange.opacity(0.45), lineWidth: 1)
+                            )
+                            .cornerRadius(10)
+                        }
+                        .buttonStyle(PlainButtonStyle())
+                    }
                 }
             }
             

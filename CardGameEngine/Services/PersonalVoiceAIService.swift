@@ -324,6 +324,32 @@ public final class PersonalVoiceAIService: ObservableObject {
     @Published public var isNeuralDenoiserActive: Bool = false
     @Published public var isZipformerReady: Bool = false
     @Published public var isSpeakerModelReady: Bool = false
+    @Published public var isInstantModelReady: Bool = false
+    /// Chế độ AI Tức Thời 0s (InstantVoiceCNN train riêng theo giọng chuẩn, hop 20ms, độ trễ ~10ms, chống nói chuyện & tạp âm)
+    @Published public var isInstantZeroLatencyEnabled: Bool {
+        didSet {
+            guard oldValue != isInstantZeroLatencyEnabled else { return }
+            templateLock.lock()
+            syncedInstantZeroLatencyEnabled = isInstantZeroLatencyEnabled
+            templateLock.unlock()
+            UserDefaults.standard.set(isInstantZeroLatencyEnabled, forKey: "personal_voice_ai_instant_0s_enabled")
+            processingQueue.async { [weak self] in
+                self?.resetStreamingVadStateOnQueue(clearNoiseProfile: false)
+            }
+            refreshCalibrationSummary()
+        }
+    }
+    /// Khóa đúng vân giọng CAM++ tích hợp sẵn trong model 0s (chống người lạ đọc xen & câu hội thoại)
+    @Published public var isInstantOwnerLockEnabled: Bool {
+        didSet {
+            guard oldValue != isInstantOwnerLockEnabled else { return }
+            templateLock.lock()
+            syncedInstantOwnerLockEnabled = isInstantOwnerLockEnabled
+            templateLock.unlock()
+            UserDefaults.standard.set(isInstantOwnerLockEnabled, forKey: "personal_voice_ai_instant_owner_lock_enabled")
+            refreshCalibrationSummary()
+        }
+    }
     @Published public var ownerVoiceClipsCount: Int = 0
     @Published public var isEnrollingOwnerVoice: Bool = false
     @Published public var lastOwnerSimilarity: Float = 0.0
@@ -371,6 +397,16 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var syncedSensitivity: PersonalAISensitivity = .balanced
     private var syncedUseAppleVoiceProcessing: Bool = false
     private var syncedOwnerVoiceLockEnabled: Bool = false
+    private var syncedInstantZeroLatencyEnabled: Bool = true
+    private var syncedInstantOwnerLockEnabled: Bool = true
+    
+    private func currentInstantModeSnapshot() -> (enabled: Bool, ownerLock: Bool) {
+        templateLock.lock()
+        let e = syncedInstantZeroLatencyEnabled
+        let l = syncedInstantOwnerLockEnabled
+        templateLock.unlock()
+        return (e, l)
+    }
     
     private func currentSensitivitySnapshot() -> PersonalAISensitivity {
         templateLock.lock()
@@ -395,9 +431,9 @@ public final class PersonalVoiceAIService: ObservableObject {
         return (enabled, clips, centroid)
     }
     
-    /// Cho phép mở mic đọc bài ngay khi Zipformer 6000h đã sẵn sàng hoặc đã có mẫu tự train
+    /// Cho phép mở mic đọc bài ngay khi AI Tức Thời 0s hoặc Zipformer 6000h đã sẵn sàng hoặc đã có mẫu tự train
     public var isReadyForLiveRecognition: Bool {
-        return isZipformerReady || totalSamplesCount > 0 || isNeuralVadActive
+        return isInstantModelReady || isZipformerReady || totalSamplesCount > 0 || isNeuralVadActive
     }
     
     // Constants cho DSP v4 @ 16kHz (dải giọng người chuẩn 100–3800Hz, chuẩn hóa diện tích băng Mel)
@@ -515,6 +551,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var zipformerRecognizer: SherpaOnnxOfflineRecognizer? = nil
     private var speakerExtractor: SherpaOnnxSpeakerEmbeddingExtractorWrapper? = nil
     #endif
+    private var instantVoiceEngine: InstantVoiceZeroLatencyEngine? = nil
     private var sileroPending512: [Float] = []
     private var isAppleVpioActiveOnQueue: Bool = false
     // Nhánh sạch HP80 (bảo toàn F0 76–421Hz cho YIN/MFCC/Zipformer) đồng bộ 1:1 với Silero + nhánh HP80 thô trước GTCRN (bảo toàn âm bật /k/ của "ca"!)
@@ -588,6 +625,12 @@ public final class PersonalVoiceAIService: ObservableObject {
         let savedOwnerLock = UserDefaults.standard.bool(forKey: "personal_voice_ai_owner_lock_enabled")
         self.isOwnerVoiceLockEnabled = savedOwnerLock
         self.syncedOwnerVoiceLockEnabled = savedOwnerLock
+        let savedInstant0s = (UserDefaults.standard.object(forKey: "personal_voice_ai_instant_0s_enabled") as? Bool) ?? true
+        self.isInstantZeroLatencyEnabled = savedInstant0s
+        self.syncedInstantZeroLatencyEnabled = savedInstant0s
+        let savedInstantLock = (UserDefaults.standard.object(forKey: "personal_voice_ai_instant_owner_lock_enabled") as? Bool) ?? true
+        self.isInstantOwnerLockEnabled = savedInstantLock
+        self.syncedInstantOwnerLockEnabled = savedInstantLock
         
         self.fftSetup = vDSP_create_fftsetup(fftLog2N, FFTRadix(kFFTRadix2))
         buildDSPMatrices()
@@ -883,19 +926,35 @@ public final class PersonalVoiceAIService: ObservableObject {
                 }
             }
             
+            // 5. Nạp AI Streaming Tức Thời 0s (InstantVoiceCNN IVC2, 396KB, <0.4ms/hop bằng Apple Accelerate)
+            var instantLoaded = false
+            if let instantPath = self.findBundleResource(name: "instant_voice_v1", ext: "bin", dirs: ["InstantVoiceModel", "SpeakerModel", "SherpaModel", "SileroVAD"]),
+               let engine = InstantVoiceZeroLatencyEngine(modelPath: instantPath) {
+                self.instantVoiceEngine = engine
+                instantLoaded = true
+            }
+            
             DispatchQueue.main.async {
                 self.isNeuralVadActive = vadLoaded
                 self.isNeuralDenoiserActive = denoiserLoaded
                 self.isZipformerReady = zipLoaded
                 self.isSpeakerModelReady = spkLoaded
+                self.isInstantModelReady = instantLoaded
                 self.refreshCalibrationSummary()
             }
             #else
+            var instantLoaded = false
+            if let instantPath = self.findBundleResource(name: "instant_voice_v1", ext: "bin", dirs: ["InstantVoiceModel", "SpeakerModel", "SherpaModel", "SileroVAD"]),
+               let engine = InstantVoiceZeroLatencyEngine(modelPath: instantPath) {
+                self.instantVoiceEngine = engine
+                instantLoaded = true
+            }
             DispatchQueue.main.async {
                 self.isNeuralVadActive = false
                 self.isNeuralDenoiserActive = false
                 self.isZipformerReady = false
                 self.isSpeakerModelReady = false
+                self.isInstantModelReady = instantLoaded
                 self.refreshCalibrationSummary()
             }
             #endif
@@ -928,6 +987,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     
     /// Làm sạch toàn bộ trạng thái Fast Silero VAD Streaming & bộ đệm nền trên processingQueue
     private func resetStreamingVadStateOnQueue(clearNoiseProfile: Bool) {
+        instantVoiceEngine?.reset(clearNoiseFloor: clearNoiseProfile)
         sileroPending512.removeAll(keepingCapacity: true)
         rawPreDenoiserQueue.removeAll(keepingCapacity: true)
         rawPending512.removeAll(keepingCapacity: true)
@@ -1352,7 +1412,12 @@ public final class PersonalVoiceAIService: ObservableObject {
         let quietTh = baseQuietThreshold()
         let apply = {
             let coreBadge: String
-            if self.useAppleVoiceProcessing && self.isZipformerReady && self.isNeuralVadActive {
+            if self.isInstantModelReady && self.isInstantZeroLatencyEnabled {
+                let micTag = self.useAppleVoiceProcessing ? "Mic Apple" : "GTCRN"
+                let lockTag = (self.isInstantOwnerLockEnabled && self.isSpeakerModelReady) ? "🔒 Khóa giọng ON" : "🔓 Khóa giọng TẮT"
+                self.calibrationSummary = "⚡ AI Tức Thời 0s (\(micTag)) • \(lockTag) • Chống nói chuyện & tạp âm"
+                return
+            } else if self.useAppleVoiceProcessing && self.isZipformerReady && self.isNeuralVadActive {
                 if self.isAppleVoiceIsolationActive {
                     coreBadge = "🎙️ Mic Apple (Tách giọng nói) + AI 6000h ON"
                 } else {
@@ -1678,9 +1743,13 @@ public final class PersonalVoiceAIService: ObservableObject {
         DispatchQueue.main.async {
             self.isTrainingMode = false
             self.isEnrollingOwnerVoice = false
-            self.lastStatusMessage = self.isZipformerReady
-                ? "🚀 AI Tiếng Việt 6000h + Fast Silero đang nghe..."
-                : "🧠 AI Giọng Nói đang nghe..."
+            if self.isInstantModelReady && self.isInstantZeroLatencyEnabled {
+                self.lastStatusMessage = "⚡ AI Tức Thời 0s (Giọng đã train) đang nghe..."
+            } else if self.isZipformerReady {
+                self.lastStatusMessage = "🚀 AI Tiếng Việt 6000h + Fast Silero đang nghe..."
+            } else {
+                self.lastStatusMessage = "🧠 AI Giọng Nói đang nghe..."
+            }
         }
         startAudioEngineInternal()
     }
@@ -1873,7 +1942,7 @@ public final class PersonalVoiceAIService: ObservableObject {
                 self.resetStreamingVadStateOnQueue(clearNoiseProfile: true)
             }
             
-            let tapBufferSize: AVAudioFrameCount = vpioEnabledNow ? 1024 : 512
+            let tapBufferSize: AVAudioFrameCount = (vpioEnabledNow || format.sampleRate > 24000) ? 960 : 320
             inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: format) { [weak self] buffer, _ in
                 guard let self = self else { return }
                 self.handleAudioTapBuffer(buffer, session: activeSession)
@@ -1891,7 +1960,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             let devName = self.currentInputDeviceName
             let syncCb = self.onExternalStatusSync
             let statusMsg: String
-            if vpioEnabledNow && self.isZipformerReady {
+            if self.isInstantModelReady && self.isInstantZeroLatencyEnabled {
+                statusMsg = vpioEnabledNow ? "⚡ AI 0s (Mic Apple) đang nghe..." : "⚡ AI Tức Thời 0s đang nghe..."
+            } else if vpioEnabledNow && self.isZipformerReady {
                 statusMsg = "🎙️ Mic Apple + AI 6000h đang nghe..."
             } else if self.isZipformerReady {
                 statusMsg = "🚀 AI 6000h + Fast Silero đang nghe..."
@@ -2037,17 +2108,22 @@ public final class PersonalVoiceAIService: ObservableObject {
     private func processIncomingAudio16k(_ samples16k: [Float], session: UUID) {
         guard self.sessionID == session else { return }
         let isRejectTrain = (self.currentTrainingLabel?.isRejectClass == true)
+        let instantSnap = currentInstantModeSnapshot()
+        let useInstant0sNow = instantSnap.enabled
+            && (self.instantVoiceEngine != nil)
+            && (self.currentTrainingLabel == nil)
+            && !self.isEnrollingOwnerOnQueue
+            && (self.onCardRecognized != nil)
         
-        if isRejectTrain || !isSileroVadLoadedOnQueue {
+        if isRejectTrain || (!useInstant0sNow && !isSileroVadLoadedOnQueue) {
             feedFallbackEnergyVAD(samples16k, session: session, isRejectClass: isRejectTrain)
             return
         }
         
         #if canImport(SherpaOnnx)
-        guard let vad = self.sileroVad else { return }
-        // Khử ồn nơ-ron GTCRN thời gian thực (535KB, ~3ms/gói 32ms) trước cả Silero VAD lẫn Zipformer-vi!
+        // Khử ồn nơ-ron GTCRN thời gian thực (535KB, ~3ms/gói) trước cả AI 0s lẫn Silero/Zipformer!
         // Khi người dùng bật Chống ồn Mic Apple (VPIO phần cứng đang hoạt động): BỎ QUA GTCRN để tránh lọc chồng làm méo phụ âm ngắn!
-        // Khi dùng chế độ Đặt bàn mặc định: GTCRN chạy liên tục đồng bộ 1:1 với `rawPreDenoiserQueue` cho Dual-Pass 6000h Consensus.
+        // Khi dùng chế độ Đặt bàn mặc định: GTCRN chạy liên tục đồng bộ 1:1 với `rawPreDenoiserQueue`.
         let useSoftwareDenoiser = !isAppleVpioActiveOnQueue
         let feedSamples: [Float]
         let alignedRawSamples: [Float]
@@ -2077,6 +2153,39 @@ public final class PersonalVoiceAIService: ObservableObject {
             rawPreDenoiserQueue.removeAll(keepingCapacity: true)
         }
         guard !feedSamples.isEmpty else { return }
+        
+        // NHÁNH TỨC THỜI ~0s (InstantVoiceCNN, hop 20ms, không chờ 512 mẫu Silero hay 160ms im lặng!)
+        if useInstant0sNow, let instant = self.instantVoiceEngine {
+            let sens = currentSensitivitySnapshot()
+            let useLock = instantSnap.ownerLock && self.isSpeakerModelLoadedOnQueue
+            let detections = instant.processSamples(
+                cleanSamples: feedSamples,
+                rawSamples: alignedRawSamples,
+                sensitivity: sens,
+                ownerLockEnabled: useLock,
+                computeOwnerEmbedding: useLock ? { [weak self] winSamples in
+                    self?.extractSpeakerEmbedding(from: winSamples)
+                } : nil
+            )
+            for det in detections {
+                let tag = det.usedOwnerLock
+                    ? String(format: "⚡0s🔒 %.2f", det.ownerSimilarity)
+                    : "⚡0s"
+                DispatchQueue.main.async {
+                    self.lastOwnerSimilarity = det.ownerSimilarity
+                }
+                self.emitAcceptedCard(
+                    label: det.label,
+                    confidence: det.confidence,
+                    distance: max(0.0, 1.0 - det.probability),
+                    sourceTag: tag,
+                    session: session
+                )
+            }
+            return
+        }
+        
+        guard let vad = self.sileroVad else { return }
         sileroPending512.append(contentsOf: feedSamples)
         rawPending512.append(contentsOf: alignedRawSamples)
         
@@ -3436,7 +3545,7 @@ public final class PersonalVoiceAIService: ObservableObject {
         guard count >= frameSize else { return nil }
         var out = [Float](repeating: 0, count: count)
         let inv = 1.0 / Float(Int16.max)
-        data.withUnsafeBytes { rawBuf in
+        data.withUnsafeBytes { (rawBuf: UnsafeRawBufferPointer) in
             for i in 0..<count {
                 let b0 = UInt16(rawBuf[i * 2])
                 let b1 = UInt16(rawBuf[i * 2 + 1])

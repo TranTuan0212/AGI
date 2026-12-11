@@ -24,6 +24,8 @@ targets:
           - "Resources/SherpaModel/**"
           - Resources/SpeakerModel
           - "Resources/SpeakerModel/**"
+          - Resources/InstantVoiceModel
+          - "Resources/InstantVoiceModel/**"
       - path: CardGameEngine/Resources/SileroVAD
         type: folder
         buildPhase: resources
@@ -31,6 +33,9 @@ targets:
         type: folder
         buildPhase: resources
       - path: CardGameEngine/Resources/SpeakerModel
+        type: folder
+        buildPhase: resources
+      - path: CardGameEngine/Resources/InstantVoiceModel
         type: folder
         buildPhase: resources
     dependencies:

@@ -163,8 +163,16 @@ public struct SettingsView: View {
                 }
                 
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("Chế Độ Giọng Nói (AI 6000h + Fast Silero)")) {
+                    Section(header: Text("Chế Độ Giọng Nói (⚡ AI 0s + AI 6000h)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
+                    
+                    if viewModel.personalVoiceAI.isInstantModelReady {
+                        Toggle("⚡ Nhận diện tức thời 0s (Giọng đã train)", isOn: $viewModel.personalVoiceAI.isInstantZeroLatencyEnabled)
+                        if viewModel.personalVoiceAI.isInstantZeroLatencyEnabled {
+                            Toggle("🔒 Khóa đúng giọng đã train (Chống nói chuyện)", isOn: $viewModel.personalVoiceAI.isInstantOwnerLockEnabled)
+                                .disabled(!viewModel.personalVoiceAI.isSpeakerModelReady)
+                        }
+                    }
                     
                     Button(action: {
                         viewModel.stopAllVoiceRecording()
