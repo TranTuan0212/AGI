@@ -256,7 +256,7 @@ public class GameViewModel: ObservableObject {
            let savedFeedback = VoiceFeedbackMode(rawValue: UserDefaults.standard.integer(forKey: "voice_feedback_mode")) {
             self.voiceFeedbackMode = savedFeedback
         } else {
-            self.voiceFeedbackMode = .ting
+            self.voiceFeedbackMode = .off
         }
         if UserDefaults.standard.object(forKey: "announce_results_enabled") != nil {
             self.announceResultsEnabled = UserDefaults.standard.bool(forKey: "announce_results_enabled")
@@ -286,6 +286,7 @@ public class GameViewModel: ObservableObject {
         }
         VoiceFeedbackAudioService.shared.onSpeakerTTSStateChanged = { [weak self] active in
             self?.personalVoiceAI.setTTSPlaybackActive(active)
+            self?.remoteVoiceStream.setTTSPlaybackActive(active)
         }
         setupInitialPlayers()
         setupVoiceServiceObservation()
@@ -569,8 +570,16 @@ public class GameViewModel: ObservableObject {
     }
     
     private var pendingLeadingCardForResult: Card? = nil
+    private var isHandlingServerVoiceCard: Bool = false
     
     private func triggerCardEnteredFeedback(card: Card) {
+        // Khi đang dùng Mic Server1 hoặc nhận lá bài từ Server1 Voice AI:
+        // Không phát tiếng "Ting" và không đọc lại tên lá bài (vì số đã hiển thị trực tiếp lên Web,
+        // đồng thời loại bỏ 100% nguy cơ dội âm thanh iPhone quay ngược vào micro).
+        if remoteVoiceStream.isStreaming || isHandlingServerVoiceCard || (useServerVoiceAI && isVoiceMode) {
+            pendingLeadingCardForResult = nil
+            return
+        }
         let willShowResults = isReadyToCalculate && gameType != .xiTo2
         let willCombineWithResult = willShowResults && announceResultsEnabled
         if willCombineWithResult && voiceFeedbackMode == .speakCard {
@@ -1120,7 +1129,9 @@ public class GameViewModel: ObservableObject {
         let tag = "☁️ Server1 AI (\(confidence)%\(latNote)) [\(sourceTag)]"
         voiceService.appendExternalPacketLog(engineTag: tag, text: rawWord ?? cardValue, segmentID: seq)
         voiceBannerText = "☁️ Server1: \"\(rawWord ?? cardValue)\""
+        isHandlingServerVoiceCard = true
         processRemoteCardInput(cardValue)
+        isHandlingServerVoiceCard = false
 
         if isReadyToCalculate && isAnyVoiceRecording {
             stopAllVoiceRecording()

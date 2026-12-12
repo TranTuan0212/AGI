@@ -111,6 +111,28 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
     private var activeProbeMode: Bool = false
     private var hasReceivedReady: Bool = false
     private var isStoppingIntentionally: Bool = false
+    private let ttsMuteLock = NSLock()
+    private var isSpeakerTTSMuted: Bool = false
+    private var speakerTTSMuteUntil: CFTimeInterval = 0
+
+    /// Tự động gửi khung im lặng lên Server1 khi loa ngoài iPhone đang đọc TTS (+240ms đuôi vang) để không bao giờ dội âm nhảy chữ thừa
+    public func setTTSPlaybackActive(_ active: Bool) {
+        ttsMuteLock.lock()
+        if active {
+            isSpeakerTTSMuted = true
+        } else {
+            isSpeakerTTSMuted = false
+            speakerTTSMuteUntil = CFAbsoluteTimeGetCurrent() + 0.24
+        }
+        ttsMuteLock.unlock()
+    }
+
+    private func isSpeakerTTSMutedNow() -> Bool {
+        ttsMuteLock.lock()
+        let muted = isSpeakerTTSMuted || (CFAbsoluteTimeGetCurrent() < speakerTTSMuteUntil)
+        ttsMuteLock.unlock()
+        return muted
+    }
 
     // Callbacks
     private var onCardRecognized: ((_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int, _ voiceSessionId: String) -> Void)?
@@ -678,7 +700,11 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
             while self.pcmStaging.count >= self.chunkByteSize {
                 let packet = self.pcmStaging.prefix(self.chunkByteSize)
                 self.pcmStaging.removeFirst(self.chunkByteSize)
-                self.sendBinaryPCM(Data(packet), session: session)
+                if self.isSpeakerTTSMutedNow() {
+                    self.sendBinaryPCM(Data(count: self.chunkByteSize), session: session)
+                } else {
+                    self.sendBinaryPCM(Data(packet), session: session)
+                }
             }
         }
     }
