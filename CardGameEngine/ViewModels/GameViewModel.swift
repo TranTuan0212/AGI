@@ -933,9 +933,16 @@ public class GameViewModel: ObservableObject {
                 self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
                 return
             }
-            self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
-                ? "🎙️ Mic Apple + AI 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
-                : "🚀 AI Tiếng Việt 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+            let devName = self.personalVoiceAI.currentInputDeviceName
+            if self.personalVoiceAI.isInstantModelReady && self.personalVoiceAI.isInstantZeroLatencyEnabled {
+                self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
+                    ? "⚡🎙️ AI 0s + Mic Apple [\(devName)]... Hãy đọc bài"
+                    : "⚡ AI 0s + 6000h [\(devName)]... Hãy đọc bài"
+            } else {
+                self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
+                    ? "🎙️ Mic Apple + AI 6000h [\(devName)]... Hãy đọc bài"
+                    : "🚀 AI Tiếng Việt 6000h [\(devName)]... Hãy đọc bài"
+            }
             self.personalVoiceAI.startLiveRecognition(
                 onCardRecognized: { [weak self] label, confidence, distance in
                     DispatchQueue.main.async {
@@ -984,7 +991,8 @@ public class GameViewModel: ObservableObject {
             }
             return
         }
-        let tag = String(format: "🚀 AI 6000h (%d%%, d=%.2f)", confidence, distance)
+        let enginePrefix = personalVoiceAI.lastStatusMessage.hasPrefix("⚡") ? "⚡ AI 0s" : "🚀 AI 6000h"
+        let tag = String(format: "%@ (%d%%, d=%.2f)", enginePrefix, confidence, distance)
         voiceService.appendExternalPacketLog(engineTag: tag, text: label.displaySymbol, segmentID: 0)
         let card = ParsedVoiceCard(rank: label.rank ?? .two, isHidden: label.isHidden)
         executePlaceVoiceCard(card)

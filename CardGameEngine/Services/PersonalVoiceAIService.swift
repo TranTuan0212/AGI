@@ -339,14 +339,14 @@ public final class PersonalVoiceAIService: ObservableObject {
             refreshCalibrationSummary()
         }
     }
-    /// Khóa đúng vân giọng CAM++ tích hợp sẵn trong model 0s (chống người lạ đọc xen & câu hội thoại)
+    /// Khóa đúng vân giọng CAM++ (tắt mặc định để không chặn oan khi đổi phòng/mic; tự hòa trộn vân giọng mic live nếu đã thu 5s)
     @Published public var isInstantOwnerLockEnabled: Bool {
         didSet {
             guard oldValue != isInstantOwnerLockEnabled else { return }
             templateLock.lock()
             syncedInstantOwnerLockEnabled = isInstantOwnerLockEnabled
             templateLock.unlock()
-            UserDefaults.standard.set(isInstantOwnerLockEnabled, forKey: "personal_voice_ai_instant_owner_lock_enabled")
+            UserDefaults.standard.set(isInstantOwnerLockEnabled, forKey: "personal_voice_ai_instant_owner_lock_v2")
             refreshCalibrationSummary()
         }
     }
@@ -398,7 +398,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var syncedUseAppleVoiceProcessing: Bool = false
     private var syncedOwnerVoiceLockEnabled: Bool = false
     private var syncedInstantZeroLatencyEnabled: Bool = true
-    private var syncedInstantOwnerLockEnabled: Bool = true
+    private var syncedInstantOwnerLockEnabled: Bool = false
     
     private func currentInstantModeSnapshot() -> (enabled: Bool, ownerLock: Bool) {
         templateLock.lock()
@@ -552,6 +552,13 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var speakerExtractor: SherpaOnnxSpeakerEmbeddingExtractorWrapper? = nil
     #endif
     private var instantVoiceEngine: InstantVoiceZeroLatencyEngine? = nil
+    // Đồng bộ song song AI 0s + AI 6000h cứu dự phòng (chống nhảy đúp chính xác tới từng mẫu 16kHz)
+    private var streamSampleCursor: Int64 = 0
+    private var lastInstantFireSamplePos: Int64 = -100_000
+    private var recentInstantEmissions: [(label: PersonalVoiceCardLabel, samplePos: Int64)] = []
+    private var activeSegmentStartSample: Int64 = 0
+    private var activeSegmentEndSample: Int64 = 0
+    private var activeSegmentIsBurst: Bool = false
     private var sileroPending512: [Float] = []
     private var isAppleVpioActiveOnQueue: Bool = false
     // Nhánh sạch HP80 (bảo toàn F0 76–421Hz cho YIN/MFCC/Zipformer) đồng bộ 1:1 với Silero + nhánh HP80 thô trước GTCRN (bảo toàn âm bật /k/ của "ca"!)
@@ -628,7 +635,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         let savedInstant0s = (UserDefaults.standard.object(forKey: "personal_voice_ai_instant_0s_enabled") as? Bool) ?? true
         self.isInstantZeroLatencyEnabled = savedInstant0s
         self.syncedInstantZeroLatencyEnabled = savedInstant0s
-        let savedInstantLock = (UserDefaults.standard.object(forKey: "personal_voice_ai_instant_owner_lock_enabled") as? Bool) ?? true
+        // Cố ý dùng key v2 với mặc định FALSE (KHÔNG bật khóa cứng 0.41 mặc định vì dễ chặn giọng chủ khi đổi phòng/mic live — xem DEBUG_LOG.md)
+        let savedInstantLock = (UserDefaults.standard.object(forKey: "personal_voice_ai_instant_owner_lock_v2") as? Bool) ?? false
         self.isInstantOwnerLockEnabled = savedInstantLock
         self.syncedInstantOwnerLockEnabled = savedInstantLock
         
@@ -988,6 +996,12 @@ public final class PersonalVoiceAIService: ObservableObject {
     /// Làm sạch toàn bộ trạng thái Fast Silero VAD Streaming & bộ đệm nền trên processingQueue
     private func resetStreamingVadStateOnQueue(clearNoiseProfile: Bool) {
         instantVoiceEngine?.reset(clearNoiseFloor: clearNoiseProfile)
+        streamSampleCursor = 0
+        lastInstantFireSamplePos = -100_000
+        recentInstantEmissions.removeAll(keepingCapacity: true)
+        activeSegmentStartSample = 0
+        activeSegmentEndSample = 0
+        activeSegmentIsBurst = false
         sileroPending512.removeAll(keepingCapacity: true)
         rawPreDenoiserQueue.removeAll(keepingCapacity: true)
         rawPending512.removeAll(keepingCapacity: true)
@@ -1415,7 +1429,8 @@ public final class PersonalVoiceAIService: ObservableObject {
             if self.isInstantModelReady && self.isInstantZeroLatencyEnabled {
                 let micTag = self.useAppleVoiceProcessing ? "Mic Apple" : "GTCRN"
                 let lockTag = (self.isInstantOwnerLockEnabled && self.isSpeakerModelReady) ? "🔒 Khóa giọng ON" : "🔓 Khóa giọng TẮT"
-                self.calibrationSummary = "⚡ AI Tức Thời 0s (\(micTag)) • \(lockTag) • Chống nói chuyện & tạp âm"
+                let rescueTag = self.isZipformerReady ? " + 🚀 6000h Tự cứu" : ""
+                self.calibrationSummary = "⚡ AI 0s v4\(rescueTag) (\(micTag)) • \(lockTag)"
                 return
             } else if self.useAppleVoiceProcessing && self.isZipformerReady && self.isNeuralVadActive {
                 if self.isAppleVoiceIsolationActive {
@@ -1645,27 +1660,40 @@ public final class PersonalVoiceAIService: ObservableObject {
         #endif
     }
     
-    /// So khớp vân giọng hiện tại với hồ sơ chủ máy (0.60 * tâm + 0.40 * mẫu gần nhất) — CHỈ gọi trên processingQueue
+    /// So khớp vân giọng hiện tại với hồ sơ chủ máy (hỗ trợ cả vân giọng thu trên mic live lẫn vân giọng nhúng trong AI 0s v4) — CHỈ gọi trên processingQueue
     private func evaluateOwnerVoiceMatch(
         for samples: [Float],
         sens: PersonalAISensitivity
     ) -> (active: Bool, allowed: Bool, boosted: Bool, similarity: Float, threshold: Float) {
         let snap = currentOwnerVoiceLockSnapshot()
-        guard snap.enabled, !snap.centroid.isEmpty, isSpeakerModelLoadedOnQueue else {
+        let instantSnap = currentInstantModeSnapshot()
+        let hasLiveEnrolled = snap.enabled && !snap.centroid.isEmpty
+        let hasEmbeddedLock = instantSnap.enabled && instantSnap.ownerLock && (self.instantVoiceEngine != nil)
+        guard (hasLiveEnrolled || hasEmbeddedLock), isSpeakerModelLoadedOnQueue else {
             return (false, true, false, 1.0, 0.0)
         }
-        guard let emb = extractSpeakerEmbedding(from: samples), emb.count == snap.centroid.count else {
+        guard let emb = extractSpeakerEmbedding(from: samples), !emb.isEmpty else {
             return (true, false, false, 0.0, sens.ownerMinSimShort)
         }
-        var centDot: Float = 0
-        for i in 0..<emb.count { centDot += emb[i] * snap.centroid[i] }
-        var maxClipDot: Float = -1.0
-        for clip in snap.clips where clip.count == emb.count {
-            var d: Float = 0
-            for i in 0..<emb.count { d += emb[i] * clip[i] }
-            if d > maxClipDot { maxClipDot = d }
+        var bestSim: Float = -1.0
+        if !snap.centroid.isEmpty && emb.count == snap.centroid.count {
+            var centDot: Float = 0
+            for i in 0..<emb.count { centDot += emb[i] * snap.centroid[i] }
+            var maxClipDot: Float = -1.0
+            for clip in snap.clips where clip.count == emb.count {
+                var d: Float = 0
+                for i in 0..<emb.count { d += emb[i] * clip[i] }
+                if d > maxClipDot { maxClipDot = d }
+            }
+            let liveSim: Float = (maxClipDot > -0.9) ? (0.60 * centDot + 0.40 * maxClipDot) : centDot
+            if liveSim > bestSim { bestSim = liveSim }
         }
-        let sim: Float = (maxClipDot > -0.9) ? (0.60 * centDot + 0.40 * maxClipDot) : centDot
+        if hasEmbeddedLock, let embCent = self.instantVoiceEngine?.embeddedGlobalOwnerCentroid(), embCent.count == emb.count {
+            var embDot: Float = 0
+            for i in 0..<emb.count { embDot += emb[i] * embCent[i] }
+            if embDot > bestSim { bestSim = embDot }
+        }
+        let sim = max(Float(0.0), bestSim)
         let req: Float = (samples.count >= 11200) ? sens.ownerMinSimBurst : sens.ownerMinSimShort
         DispatchQueue.main.async {
             self.lastOwnerSimilarity = sim
@@ -1744,7 +1772,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             self.isTrainingMode = false
             self.isEnrollingOwnerVoice = false
             if self.isInstantModelReady && self.isInstantZeroLatencyEnabled {
-                self.lastStatusMessage = "⚡ AI Tức Thời 0s (Giọng đã train) đang nghe..."
+                self.lastStatusMessage = self.isZipformerReady
+                    ? "⚡ AI 0s + 🚀 6000h Song Song đang nghe..."
+                    : "⚡ AI Tức Thời 0s đang nghe..."
             } else if self.isZipformerReady {
                 self.lastStatusMessage = "🚀 AI Tiếng Việt 6000h + Fast Silero đang nghe..."
             } else {
@@ -1961,7 +1991,7 @@ public final class PersonalVoiceAIService: ObservableObject {
             let syncCb = self.onExternalStatusSync
             let statusMsg: String
             if self.isInstantModelReady && self.isInstantZeroLatencyEnabled {
-                statusMsg = vpioEnabledNow ? "⚡ AI 0s (Mic Apple) đang nghe..." : "⚡ AI Tức Thời 0s đang nghe..."
+                statusMsg = vpioEnabledNow ? "⚡ AI 0s + Mic Apple đang nghe..." : "⚡ AI 0s + 6000h đang nghe..."
             } else if vpioEnabledNow && self.isZipformerReady {
                 statusMsg = "🎙️ Mic Apple + AI 6000h đang nghe..."
             } else if self.isZipformerReady {
@@ -2153,36 +2183,86 @@ public final class PersonalVoiceAIService: ObservableObject {
             rawPreDenoiserQueue.removeAll(keepingCapacity: true)
         }
         guard !feedSamples.isEmpty else { return }
+        let chunkStartCursor = streamSampleCursor
+        streamSampleCursor += Int64(feedSamples.count)
         
-        // NHÁNH TỨC THỜI ~0s (InstantVoiceCNN, hop 20ms, không chờ 512 mẫu Silero hay 160ms im lặng!)
+        // NHÁNH SONG SONG LAI: AI TỨC THỜI ~0s v4 + AI 6000h TỰ ĐỘNG CỨU DỰ PHÒNG
+        // - Nếu AI 0s khớp chắc chắn -> nổ ngay tức thời (~10ms) & xả sạch bộ đệm Silero để tuyệt đối không nhảy đúp!
+        // - Nếu AI 0s chưa khớp (đọc cực chậm, đổi phòng/mic lạ, từ đồng nghĩa xì/át/tư/ri/ẩn) -> tự rơi xuống Silero + 6000h cứu ngay!
         if useInstant0sNow, let instant = self.instantVoiceEngine {
             let sens = currentSensitivitySnapshot()
             let useLock = instantSnap.ownerLock && self.isSpeakerModelLoadedOnQueue
-            let detections = instant.processSamples(
+            let ownerSnap = currentOwnerVoiceLockSnapshot()
+            let liveCent: [Float]? = ownerSnap.centroid.isEmpty ? nil : ownerSnap.centroid
+            let stepOut = instant.processSamples(
                 cleanSamples: feedSamples,
                 rawSamples: alignedRawSamples,
                 sensitivity: sens,
                 ownerLockEnabled: useLock,
+                liveOwnerCentroid: liveCent,
                 computeOwnerEmbedding: useLock ? { [weak self] winSamples in
                     self?.extractSpeakerEmbedding(from: winSamples)
                 } : nil
             )
-            for det in detections {
-                let tag = det.usedOwnerLock
-                    ? String(format: "⚡0s🔒 %.2f", det.ownerSimilarity)
-                    : "⚡0s"
-                DispatchQueue.main.async {
-                    self.lastOwnerSimilarity = det.ownerSimilarity
+            if !stepOut.rejectionLogs.isEmpty {
+                for item in stepOut.rejectionLogs {
+                    DispatchQueue.main.async {
+                        guard self.sessionID == session else { return }
+                        self.onRejectedNoise?(1.0, item.rms, item.reason)
+                    }
                 }
-                self.emitAcceptedCard(
-                    label: det.label,
-                    confidence: det.confidence,
-                    distance: max(0.0, 1.0 - det.probability),
-                    sourceTag: tag,
-                    session: session
-                )
             }
-            return
+            if !stepOut.detections.isEmpty {
+                for det in stepOut.detections {
+                    let emitPos = chunkStartCursor + Int64(det.sampleOffsetInChunk)
+                    lastInstantFireSamplePos = emitPos
+                    recentInstantEmissions.append((label: det.label, samplePos: emitPos))
+                    let pruneFloor = emitPos - 72_000
+                    if recentInstantEmissions.count > 12 {
+                        recentInstantEmissions.removeAll(where: { $0.samplePos < pruneFloor })
+                    }
+                    let tag = det.usedOwnerLock
+                        ? String(format: "⚡0s🔒 %.2f", det.ownerSimilarity)
+                        : "⚡0s"
+                    DispatchQueue.main.async {
+                        self.lastOwnerSimilarity = det.ownerSimilarity
+                    }
+                    self.emitAcceptedCard(
+                        label: det.label,
+                        confidence: det.confidence,
+                        distance: max(0.0, 1.0 - det.probability),
+                        sourceTag: tag,
+                        session: session,
+                        isInstant0s: true
+                    )
+                }
+                // Xả sạch bộ đệm Silero ngay tại rìa kết thúc từ vừa nổ 0s để chống nhảy đúp mà vẫn giữ 64ms đệm đầu cho lá kế tiếp!
+                if let vad = self.sileroVad {
+                    vad.reset()
+                    vad.clear()
+                }
+                sileroPending512.removeAll(keepingCapacity: true)
+                rawPending512.removeAll(keepingCapacity: true)
+                let keepTail = min(1024, cleanRing.count)
+                if keepTail > 0 {
+                    cleanRing = Array(cleanRing[(cleanRing.count - keepTail)..<cleanRing.count])
+                    if rawRing.count >= keepTail {
+                        rawRing = Array(rawRing[(rawRing.count - keepTail)..<rawRing.count])
+                    } else {
+                        rawRing = cleanRing
+                    }
+                } else {
+                    cleanRing.removeAll(keepingCapacity: true)
+                    rawRing.removeAll(keepingCapacity: true)
+                }
+                cleanRingBaseSample = -cleanRing.count
+                inActiveSpeech = false
+                activeSpeechStartIndex = 0
+                speechPeakRms = 0.0
+                speechActiveChunks = 0
+                quietAfterSpeechChunks = 0
+                return
+            }
         }
         
         guard let vad = self.sileroVad else { return }
@@ -2362,6 +2442,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                                 
                                 guard self.sessionID == session else { return }
                                 if segFull.count >= frameSize {
+                                    let segEndSample = streamSampleCursor - Int64(sileroPending512.count)
+                                    let segStartSample = segEndSample - Int64(segFull.count)
                                     let passRawSeg: [Float]? = useSoftwareDenoiser ? rawSegFull : nil
                                     handleConfirmedSpeechSegment(
                                         segFull,
@@ -2369,6 +2451,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                                         recentNoise: recentNoiseSamples,
                                         bgNoiseFallback: bgCleanRms,
                                         bgRawFallback: bgRawRms,
+                                        segStartSample: segStartSample,
+                                        segEndSample: segEndSample,
                                         session: session
                                     )
                                 }
@@ -2442,6 +2526,16 @@ public final class PersonalVoiceAIService: ObservableObject {
                     rawSegSamples = fallbackSamples
                 }
                 if cleanSegSamples.count >= frameSize {
+                    let ringEndSample = streamSampleCursor - Int64(sileroPending512.count)
+                    let segEndSample: Int64
+                    let segStartSample: Int64
+                    if rawLocalStart >= 0 && localEnd > localStart && localEnd <= cleanRing.count {
+                        segEndSample = ringEndSample - Int64(cleanRing.count - localEnd)
+                        segStartSample = segEndSample - Int64(cleanSegSamples.count)
+                    } else {
+                        segEndSample = ringEndSample
+                        segStartSample = ringEndSample - Int64(cleanSegSamples.count)
+                    }
                     let passRawSeg: [Float]? = useSoftwareDenoiser ? rawSegSamples : nil
                     handleConfirmedSpeechSegment(
                         cleanSegSamples,
@@ -2449,6 +2543,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                         recentNoise: recentNoiseSamples,
                         bgNoiseFallback: bgCleanRms,
                         bgRawFallback: bgRawRms,
+                        segStartSample: segStartSample,
+                        segEndSample: segEndSample,
                         session: session
                     )
                 }
@@ -2628,8 +2724,16 @@ public final class PersonalVoiceAIService: ObservableObject {
         recentNoise: [Float],
         bgNoiseFallback: Float,
         bgRawFallback: Float = 0.0015,
+        segStartSample: Int64 = 0,
+        segEndSample: Int64 = 0,
         session: UUID
     ) {
+        // Chống vang đuôi khi AI 0s vừa nổ ngay trước đó (< 130ms) trên 1 mẩu ngắn (< 260ms): bỏ qua đuôi vang tàn!
+        if currentTrainingLabel == nil && !isEnrollingOwnerOnQueue && segEndSample > 0 {
+            if segSamples.count < 4200 && segStartSample < (lastInstantFireSamplePos + 2080) {
+                return
+            }
+        }
         // Nhánh 0: Thu mẫu Vân Giọng Chủ (CAM++ 192-chiều, v8.0)
         if isEnrollingOwnerOnQueue {
             guard isSpeakerModelLoadedOnQueue else {
@@ -2736,7 +2840,8 @@ public final class PersonalVoiceAIService: ObservableObject {
                 let segRawRoomSnr: Float = segRawPeakRms / max(bgRawFallback, Float(0.0005))
                 let sensSnap = currentSensitivitySnapshot()
                 let ownerSnap = currentOwnerVoiceLockSnapshot()
-                let ownerLockActive = ownerSnap.enabled && !ownerSnap.centroid.isEmpty && isSpeakerModelLoadedOnQueue
+                let instantSnap = currentInstantModeSnapshot()
+                let ownerLockActive = ((ownerSnap.enabled && !ownerSnap.centroid.isEmpty) || (instantSnap.enabled && instantSnap.ownerLock && self.instantVoiceEngine != nil)) && isSpeakerModelLoadedOnQueue
                 let effMinPk: Float = sensSnap.liveMinPeakRms * (ownerLockActive ? Float(0.70) : Float(1.0))
                 if segPeakRms < effMinPk {
                     DispatchQueue.main.async {
@@ -2769,6 +2874,9 @@ public final class PersonalVoiceAIService: ObservableObject {
                     if wholeWords.count >= 2 {
                         let inCd = (CACurrentMediaTime() < recentOovChatterUntil)
                         if wholeWords.allSatisfy({ coreCardWordMap[$0] != nil }) {
+                            activeSegmentStartSample = segStartSample
+                            activeSegmentEndSample = segEndSample
+                            activeSegmentIsBurst = true
                             if tryEmitRapidCardBurst(
                                 words: wholeWords,
                                 zipRes: wholeZip,
@@ -2882,6 +2990,9 @@ public final class PersonalVoiceAIService: ObservableObject {
             
             // Giữ trọn nguyên đoạn `piece` (kèm toàn bộ phụ âm gió nhẹ /s/, /tɕ/, /m/) cho Zipformer-vi!
             // (Chỉ cắt lõi gọn bên trong `tightTrimForV4` riêng cho DTW v4)
+            activeSegmentStartSample = segStartSample + Int64(range.lowerBound)
+            activeSegmentEndSample = segStartSample + Int64(range.upperBound)
+            activeSegmentIsBurst = false
             processFinalUtterancePiece(
                 fullPiece: piece,
                 rawPiece: rawPiece,
@@ -3146,7 +3257,8 @@ public final class PersonalVoiceAIService: ObservableObject {
         let sens = currentSensitivitySnapshot()
         let zipReady = isZipformerLoadedOnQueue
         let ownerLockSnap = currentOwnerVoiceLockSnapshot()
-        let isOwnerLockActive = ownerLockSnap.enabled && !ownerLockSnap.centroid.isEmpty && isSpeakerModelLoadedOnQueue
+        let instantSnap = currentInstantModeSnapshot()
+        let isOwnerLockActive = ((ownerLockSnap.enabled && !ownerLockSnap.centroid.isEmpty) || (instantSnap.enabled && instantSnap.ownerLock && self.instantVoiceEngine != nil)) && isSpeakerModelLoadedOnQueue
         let effMinPeakRms: Float = sens.liveMinPeakRms * (isOwnerLockActive ? Float(0.70) : Float(1.0))
         
         // Khiên chặn nhảy bậy khi im lặng / tiếng phòng / TV bàn khác / tạp âm nền động:
@@ -3517,14 +3629,32 @@ public final class PersonalVoiceAIService: ObservableObject {
         confidence: Int,
         distance: Float,
         sourceTag: String,
-        session: UUID
+        session: UUID,
+        isInstant0s: Bool = false
     ) {
+        // Cổng khử trùng lặp chính xác tới từng mẫu 16kHz khi AI 0s & AI 6000h chạy song song:
+        // Nếu AI 0s đã nổ đúng lá này trong cùng khung âm thanh -> bỏ qua bản 6000h để tuyệt đối không nhảy đúp 2 lần!
+        if !isInstant0s && currentTrainingLabel == nil && activeSegmentEndSample > 0 {
+            let loBound = activeSegmentStartSample - 3200 // -200ms
+            let hiBound = activeSegmentEndSample + 1600   // +100ms
+            if let matchIdx = recentInstantEmissions.firstIndex(where: { $0.label == label && $0.samplePos >= loBound && $0.samplePos <= hiBound }) {
+                recentInstantEmissions.remove(at: matchIdx)
+                return
+            }
+            // Nếu 6000h đang chốt 1 từ đơn (< 550ms) mà AI 0s đã chốt 1 lá nằm gọn bên trong chính từ đơn đó -> không bắn thêm lá xung đột!
+            let segLen = activeSegmentEndSample - activeSegmentStartSample
+            if !activeSegmentIsBurst && segLen < 8800 {
+                if recentInstantEmissions.contains(where: { $0.samplePos >= (activeSegmentStartSample + 400) && $0.samplePos <= activeSegmentEndSample }) {
+                    return
+                }
+            }
+        }
         DispatchQueue.main.async {
             guard self.sessionID == session else { return }
             self.lastPredictedLabel = label
             self.lastConfidence = confidence
             self.lastDistance = distance
-            self.lastStatusMessage = "🚀 Nhận: \(label.displaySymbol) (\(confidence)%, \(sourceTag))"
+            self.lastStatusMessage = "\(isInstant0s ? "⚡" : "🚀") Nhận: \(label.displaySymbol) (\(confidence)%, \(sourceTag))"
             self.onCardRecognized?(label, confidence, distance)
         }
     }

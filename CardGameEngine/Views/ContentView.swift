@@ -134,21 +134,63 @@ public struct ContentView: View {
                         if licenseService.isVoiceUnlocked && viewModel.isVoiceMode {
                             VoiceOnlyControlView(viewModel: viewModel, voiceService: viewModel.voiceService)
                         } else {
-                            // Voice Banner Notification (Chỉ hiện khi đã kích hoạt)
+                            // Voice Banner Notification + Nút chuyển nhanh AI 0s / Khóa giọng ngay khi đang bật mic (không phải ẩn bàn phím!)
                             if licenseService.isVoiceUnlocked, let banner = viewModel.voiceBannerText {
-                                HStack(spacing: 6) {
-                                    Image(systemName: viewModel.voiceService.isRecording ? "waveform" : "mic.fill")
-                                        .font(.system(size: 11, weight: .bold))
-                                    Text(banner)
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .lineLimit(1)
+                                VStack(spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: viewModel.voiceService.isRecording ? "waveform" : "mic.fill")
+                                            .font(.system(size: 11, weight: .bold))
+                                        Text(banner)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(viewModel.voiceService.isRecording ? Color.red : Color.blue)
+                                    .cornerRadius(12)
+                                    .animation(.easeInOut, value: viewModel.voiceService.isRecording)
+                                    
+                                    if viewModel.voiceService.isRecording && viewModel.personalVoiceAI.isInstantModelReady {
+                                        HStack(spacing: 6) {
+                                            Button(action: {
+                                                viewModel.personalVoiceAI.isInstantZeroLatencyEnabled.toggle()
+                                            }) {
+                                                HStack(spacing: 3) {
+                                                    Image(systemName: viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "bolt.fill" : "waveform")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                    Text(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "AI 0s+6000h" : "6000h Thuần")
+                                                        .font(.system(size: 10, weight: .bold))
+                                                }
+                                                .foregroundColor(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? .white : .secondary)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 3)
+                                                .background(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? Color.orange : Color(.secondarySystemBackground))
+                                                .cornerRadius(9)
+                                            }
+                                            .buttonStyle(PlainButtonStyle())
+                                            
+                                            if viewModel.personalVoiceAI.isInstantZeroLatencyEnabled && viewModel.personalVoiceAI.isSpeakerModelReady {
+                                                Button(action: {
+                                                    viewModel.personalVoiceAI.isInstantOwnerLockEnabled.toggle()
+                                                }) {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? "lock.fill" : "lock.open.fill")
+                                                            .font(.system(size: 10, weight: .bold))
+                                                        Text(viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? "Khóa giọng: BẬT" : "Khóa giọng: TẮT")
+                                                            .font(.system(size: 10, weight: .bold))
+                                                    }
+                                                    .foregroundColor(viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? .white : .secondary)
+                                                    .padding(.horizontal, 8)
+                                                    .padding(.vertical, 3)
+                                                    .background(viewModel.personalVoiceAI.isInstantOwnerLockEnabled ? Color.green : Color(.secondarySystemBackground))
+                                                    .cornerRadius(9)
+                                                }
+                                                .buttonStyle(PlainButtonStyle())
+                                            }
+                                        }
+                                    }
                                 }
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4)
-                                .background(viewModel.voiceService.isRecording ? Color.red : Color.blue)
-                                .cornerRadius(12)
-                                .animation(.easeInOut, value: viewModel.voiceService.isRecording)
                             }
                             
                             // Action Buttons: Balanced Row (Hoàn tác - Giọng nói to bản - KHÔNG THẤY - Làm mới)
@@ -456,7 +498,7 @@ struct VoiceOnlyControlView: View {
                             HStack(spacing: 4) {
                                 Image(systemName: viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "bolt.fill" : "waveform")
                                     .font(.system(size: 10.5, weight: .bold))
-                                Text(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "AI 0s: BẬT" : "6000h Mọi giọng")
+                                Text(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? "AI 0s+6000h" : "6000h Thuần")
                                     .font(.system(size: 10.5, weight: .bold))
                             }
                             .foregroundColor(viewModel.personalVoiceAI.isInstantZeroLatencyEnabled ? .white : .secondary)

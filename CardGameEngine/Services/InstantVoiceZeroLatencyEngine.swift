@@ -1,13 +1,20 @@
 import Foundation
 import Accelerate
 
-/// Kết quả nhận diện tức thời ~0s từ mạng streaming InstantVoiceCNN (IVC2)
+/// Kết quả nhận diện tức thời ~0s từ mạng streaming InstantVoiceCNN v4 (IVC2, 80-4000Hz)
 public struct InstantVoiceDetection {
     public let label: PersonalVoiceCardLabel
     public let confidence: Int
     public let probability: Float
     public let ownerSimilarity: Float
     public let usedOwnerLock: Bool
+    public let sampleOffsetInChunk: Int
+}
+
+/// Đầu ra từng gói xử lý streaming kèm nhật ký chẩn đoán (không bao giờ im lặng mù thông tin)
+public struct InstantVoiceStepOutput {
+    public let detections: [InstantVoiceDetection]
+    public let rejectionLogs: [(rms: Float, reason: String)]
 }
 
 /// Bộ giải mã streaming tức thời ~0s (hop 20ms, cửa sổ 415ms, chạy <0.4ms bằng Apple Accelerate vDSP)
@@ -109,6 +116,15 @@ final class InstantVoiceZeroLatencyEngine {
     private var noneCount: Int = 0
     private var nonCardSpeechHops: Int = 0
     private var chatterGuardUntilHop: Int = -1
+    private var burstBestLabel: Int = 0
+    private var burstBestProb: Float = 0.0
+    private var burstBestRms: Float = 0.0
+    private var burstDidEmit: Bool = false
+
+    /// Trả về vector tâm vân giọng toàn cục 192 chiều (đã chuẩn hóa L2) để chia sẻ với nhánh 6000h khi bật Khóa giọng
+    func embeddedGlobalOwnerCentroid() -> [Float] {
+        return ownerCentroids[0]
+    }
 
     init?(modelPath: String) {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: modelPath)) else {
@@ -283,6 +299,10 @@ final class InstantVoiceZeroLatencyEngine {
         noneCount = 0
         nonCardSpeechHops = 0
         chatterGuardUntilHop = -1
+        burstBestLabel = 0
+        burstBestProb = 0
+        burstBestRms = 0
+        burstDidEmit = false
         noiseDelay.removeAll(keepingCapacity: true)
         if clearNoiseFloor {
             bgRawRms = 0.0020
@@ -290,19 +310,23 @@ final class InstantVoiceZeroLatencyEngine {
         }
     }
 
-    /// Nạp luồng âm thanh 16kHz liên tục (đã qua GTCRN hoặc Mic Apple) và trả ngay các lá bài phát hiện tức thời (~0s)
+    /// Nạp luồng âm thanh 16kHz liên tục (đã qua GTCRN hoặc Mic Apple) và trả ngay các lá bài phát hiện tức thời (~0s) + log chẩn đoán
     func processSamples(
         cleanSamples: [Float],
         rawSamples: [Float],
         sensitivity: PersonalAISensitivity,
         ownerLockEnabled: Bool,
+        liveOwnerCentroid: [Float]? = nil,
         computeOwnerEmbedding: (([Float]) -> [Float]?)?
-    ) -> [InstantVoiceDetection] {
-        guard !cleanSamples.isEmpty else { return [] }
+    ) -> InstantVoiceStepOutput {
+        guard !cleanSamples.isEmpty else {
+            return InstantVoiceStepOutput(detections: [], rejectionLogs: [])
+        }
         let count = cleanSamples.count
         let rawMatches = (rawSamples.count == count)
+        let pendingBefore = cleanPending.count
 
-        // Lọc HP80 liên tục (0.969) khớp tuyệt đối tập huấn luyện
+        // Lọc HP80 liên tục (0.969) khớp tuyệt đối tập huấn luyện v4 (80-4000Hz)
         var cIn = cleanHpPrevIn
         var cOut = cleanHpPrevOut
         var rIn = rawHpPrevIn
@@ -327,7 +351,7 @@ final class InstantVoiceZeroLatencyEngine {
         rawHpPrevIn = rIn
         rawHpPrevOut = rOut
 
-        // Ngưỡng hiệu chuẩn theo 3 mức độ nhạy (đã xác minh trên 18 file + 191s hội thoại + 60s quạt)
+        // Ngưỡng v4 đã kiểm chứng trên mic live (RIR + đọc chậm 0.55x-0.80x + mic sáng HP500/BT + 0 FP hội thoại & quạt)
         let probTh: Float
         let marginTh: Float
         let ownerTh: Float
@@ -335,31 +359,36 @@ final class InstantVoiceZeroLatencyEngine {
         let minRoomSnr: Float
         switch sensitivity {
         case .strict:
-            probTh = 0.88
-            marginTh = 0.50
-            ownerTh = 0.43
-            minPk = 0.011
-            minRoomSnr = 4.0
+            probTh = 0.90
+            marginTh = 0.56
+            ownerTh = 0.36
+            minPk = 0.0090
+            minRoomSnr = 3.5
         case .balanced:
+            probTh = 0.88
+            marginTh = 0.52
+            ownerTh = 0.33
+            minPk = 0.0060
+            minRoomSnr = 2.8
+        case .sensitive:
             probTh = 0.84
             marginTh = 0.45
-            ownerTh = 0.41
-            minPk = 0.008
-            minRoomSnr = 3.5
-        case .sensitive:
-            probTh = 0.80
-            marginTh = 0.40
-            ownerTh = 0.37
-            minPk = 0.006
-            minRoomSnr = 2.8
+            ownerTh = 0.29
+            minPk = 0.0045
+            minRoomSnr = 2.4
         }
 
+        // Cố ý dùng 28 hop (560ms), KHÔNG dùng 16 hop (320ms) vì đọc rõ chậm 350-450ms sẽ tự kích hoạt khóa chính mình (xem DEBUG_LOG.md)
+        let nonCardChatterLimit: Int = 28
         var detections = [InstantVoiceDetection]()
+        var rejectionLogs = [(rms: Float, reason: String)]()
         var fRms = [Float](repeating: 0, count: Self.nFrames)
+        var consumedSamples = 0
 
         while cleanPending.count >= Self.streamHop {
             let hopC = Array(cleanPending.prefix(Self.streamHop))
             cleanPending.removeFirst(Self.streamHop)
+            consumedSamples += Self.streamHop
             let hopR: [Float]
             if rawPending.count >= Self.streamHop {
                 hopR = Array(rawPending.prefix(Self.streamHop))
@@ -444,25 +473,36 @@ final class InstantVoiceZeroLatencyEngine {
             }
 
             if !armed {
-                if cRms < max(0.008, peakWinRms * 0.24) {
+                if cRms < max(0.007, peakWinRms * 0.24) {
                     dippedSinceFire = true
                 }
             }
 
             // Cổng chặn im lặng & nhiễu nền (bỏ qua CNN để tiết kiệm pin & đảm bảo 0 FP khi yên)
             let isFaint = (winPk < minPk * 2.2)
-            if winPk < minPk || roomSnr < 1.8 || (isFaint && roomSnr < minRoomSnr) {
+            if winPk < minPk || roomSnr < 1.7 || (isFaint && roomSnr < minRoomSnr) {
                 consecClass = 0
                 consecProbs.removeAll(keepingCapacity: true)
                 noneCount += 1
                 nonCardSpeechHops = 0
+                if noneCount == 2 {
+                    if !burstDidEmit && burstBestProb >= 0.45 && burstBestLabel > 0,
+                       let nearLbl = Self.mergedClassLabels[burstBestLabel] {
+                        let reason = String(format: "⚡0s chưa đủ chắc (%@ p=%.2f, rms=%.4f) -> chuyển 6000h", nearLbl.displaySymbol, burstBestProb, burstBestRms)
+                        rejectionLogs.append((rms: burstBestRms, reason: reason))
+                    }
+                    burstBestLabel = 0
+                    burstBestProb = 0
+                    burstBestRms = 0
+                    burstDidEmit = false
+                }
                 if noneCount >= 2 {
                     armed = true
                 }
                 continue
             }
 
-            // Trích Log-Mel 40x40 và chạy mạng InstantVoiceCNN (<0.4ms!)
+            // Trích Log-Mel 40x40 (80-4000Hz) và chạy mạng InstantVoiceCNN v4 (<0.4ms!)
             extractLogMel40x40(from: cleanRing, startOffset: winStart)
             runForwardPassMerged15()
 
@@ -482,14 +522,20 @@ final class InstantVoiceZeroLatencyEngine {
             let margin = p1 - p2
             let isLoudSpeechHop = (cRms >= max(0.024, bgRawRms * 4.5))
 
+            if top1 > 0 && p1 > burstBestProb {
+                burstBestProb = p1
+                burstBestLabel = top1
+                burstBestRms = winPk
+            }
+
             if top1 == 0 {
                 consecClass = 0
                 consecProbs.removeAll(keepingCapacity: true)
                 noneCount += 1
                 if isLoudSpeechHop {
                     nonCardSpeechHops += 1
-                    if nonCardSpeechHops >= 16 {
-                        chatterGuardUntilHop = hi + 32
+                    if nonCardSpeechHops >= nonCardChatterLimit {
+                        chatterGuardUntilHop = hi + 30
                     }
                 } else {
                     nonCardSpeechHops = max(0, nonCardSpeechHops - 2)
@@ -503,8 +549,8 @@ final class InstantVoiceZeroLatencyEngine {
             // Ứng viên lá bài 1..14
             noneCount = 0
             let inChatter = (hi < chatterGuardUntilHop)
-            let reqP: Float = inChatter ? max(probTh, 0.95) : probTh
-            let reqM: Float = inChatter ? max(marginTh, 0.70) : marginTh
+            let reqP: Float = inChatter ? max(probTh, 0.94) : probTh
+            let reqM: Float = inChatter ? max(marginTh, 0.68) : marginTh
 
             if p1 >= (reqP - 0.14) && margin >= (reqM - 0.10) {
                 if top1 == consecClass {
@@ -528,7 +574,7 @@ final class InstantVoiceZeroLatencyEngine {
                 for f in 10..<38 {
                     if fRms[f] > bodyPk { bodyPk = fRms[f] }
                 }
-                let wordEnding = (tailRms < bodyPk * 0.88) || (nC >= 3)
+                let wordEnding = (tailRms < bodyPk * 0.90) || (nC >= 3)
                 let fast2 = (nC >= 2 && avg2 >= reqP && max2 >= (reqP + 0.02) && margin >= reqM)
                 let crisp3 = (!inChatter && nC >= 3 && avg3 >= (reqP - 0.08) && margin >= (reqM - 0.07))
 
@@ -542,16 +588,26 @@ final class InstantVoiceZeroLatencyEngine {
                         var ownerOk = true
                         var ownerSim: Float = 1.0
                         var usedLock = false
+                        var effThUsed: Float = ownerTh
                         if ownerLockEnabled, let embFn = computeOwnerEmbedding {
                             let winSlice = Array(cleanRing[winStart..<(winStart + Self.winSamples)])
                             if let emb = embFn(winSlice), emb.count == Self.spkDim {
                                 usedLock = true
-                                var gSim: Float = 0
+                                var embGlobalSim: Float = 0
                                 var cSim: Float = 0
-                                vDSP_dotpr(emb, 1, ownerCentroids[0], 1, &gSim, vDSP_Length(Self.spkDim))
+                                vDSP_dotpr(emb, 1, ownerCentroids[0], 1, &embGlobalSim, vDSP_Length(Self.spkDim))
                                 vDSP_dotpr(emb, 1, ownerCentroids[top1], 1, &cSim, vDSP_Length(Self.spkDim))
+                                // Nếu chủ máy đã thu thêm vân giọng trực tiếp trên mic iPhone -> lấy độ khớp cao nhất giữa mẫu nhúng & mic live!
+                                var gSim = embGlobalSim
+                                if let liveC = liveOwnerCentroid, liveC.count == Self.spkDim {
+                                    var liveSim: Float = 0
+                                    vDSP_dotpr(emb, 1, liveC, 1, &liveSim, vDSP_Length(Self.spkDim))
+                                    if liveSim > gSim { gSim = liveSim }
+                                    if liveSim > cSim { cSim = liveSim }
+                                }
                                 ownerSim = 0.65 * gSim + 0.35 * cSim
-                                let effTh: Float = (roomSnr < 12.0) ? (ownerTh - 0.05) : ownerTh
+                                let effTh: Float = (roomSnr < 12.0) ? (ownerTh - 0.04) : ownerTh
+                                effThUsed = effTh
                                 ownerOk = (ownerSim >= effTh && gSim >= (effTh - 0.06))
                             }
                         }
@@ -566,14 +622,21 @@ final class InstantVoiceZeroLatencyEngine {
                         if ownerOk, let label = Self.mergedClassLabels[top1] {
                             nonCardSpeechHops = 0
                             chatterGuardUntilHop = -1
+                            burstDidEmit = true
                             let confPct = max(70, min(99, Int(roundf(p1 * 100.0))))
+                            let offsetInChunk = max(0, min(count, consumedSamples - pendingBefore))
                             detections.append(InstantVoiceDetection(
                                 label: label,
                                 confidence: confPct,
                                 probability: p1,
                                 ownerSimilarity: ownerSim,
-                                usedOwnerLock: usedLock
+                                usedOwnerLock: usedLock,
+                                sampleOffsetInChunk: offsetInChunk
                             ))
+                        } else if !ownerOk, let blockedLbl = Self.mergedClassLabels[top1] {
+                            burstDidEmit = true
+                            let reason = String(format: "🔒 [AI 0s] Khác giọng chủ (%@, sim=%.2f < %.2f)", blockedLbl.displaySymbol, ownerSim, effThUsed)
+                            rejectionLogs.append((rms: bodyPk, reason: reason))
                         }
                     }
                 }
@@ -582,14 +645,14 @@ final class InstantVoiceZeroLatencyEngine {
                 consecProbs.removeAll(keepingCapacity: true)
                 if isLoudSpeechHop {
                     nonCardSpeechHops += 1
-                    if nonCardSpeechHops >= 16 {
-                        chatterGuardUntilHop = hi + 32
+                    if nonCardSpeechHops >= nonCardChatterLimit {
+                        chatterGuardUntilHop = hi + 30
                     }
                 }
             }
         }
 
-        return detections
+        return InstantVoiceStepOutput(detections: detections, rejectionLogs: rejectionLogs)
     }
 
     // MARK: - Frontend Log-Mel 40x40 khớp tuyệt đối Python (vDSP FFT 512)

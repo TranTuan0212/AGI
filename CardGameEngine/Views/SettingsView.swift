@@ -167,9 +167,9 @@ public struct SettingsView: View {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
                     
                     if viewModel.personalVoiceAI.isInstantModelReady {
-                        Toggle("⚡ Nhận diện tức thời 0s (Giọng đã train)", isOn: $viewModel.personalVoiceAI.isInstantZeroLatencyEnabled)
+                        Toggle("⚡ AI Tức Thời 0s + Tự cứu 6000h", isOn: $viewModel.personalVoiceAI.isInstantZeroLatencyEnabled)
                         if viewModel.personalVoiceAI.isInstantZeroLatencyEnabled {
-                            Toggle("🔒 Khóa đúng giọng đã train (Chống nói chuyện)", isOn: $viewModel.personalVoiceAI.isInstantOwnerLockEnabled)
+                            Toggle("🔒 Khóa giọng chủ (Bật khi chỗ đông người)", isOn: $viewModel.personalVoiceAI.isInstantOwnerLockEnabled)
                                 .disabled(!viewModel.personalVoiceAI.isSpeakerModelReady)
                         }
                     }
