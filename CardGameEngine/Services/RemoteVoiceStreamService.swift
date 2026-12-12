@@ -74,6 +74,21 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
         }
     }
 
+    /// Từ đồng âm riêng của từng lá bài đã lưu trên Server1 (key: "1".."13", "__hidden__" -> ["dạ", "da", "gia"...])
+    @Published public var serverAliases: [String: [String]] = [:]
+    @Published public var isSyncingAliases: Bool = false
+
+    /// Tổng số từ đồng âm riêng đang kích hoạt trên Server1
+    public var totalServerAliasWordsCount: Int {
+        serverAliases.values.reduce(0) { $0 + $1.count }
+    }
+
+    public func aliasesForCard(_ cardValue: String) -> [String] {
+        return serverAliases[cardValue] ?? []
+    }
+
+    private let serverAliasesCacheKey = "server1_voice_custom_aliases_v1"
+
     private let audioQueue = DispatchQueue(label: "com.trantuan.server1.remote_voice_stream", qos: .userInteractive)
     private var audioEngine: AVAudioEngine?
     private var isTapInstalled: Bool = false
@@ -93,11 +108,13 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
     private var activeToken: String = ""
     private var activeRoomId: String = ""
     private var activeSensitivity: String = "balanced"
+    private var activeProbeMode: Bool = false
     private var hasReceivedReady: Bool = false
     private var isStoppingIntentionally: Bool = false
 
     // Callbacks
     private var onCardRecognized: ((_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int, _ voiceSessionId: String) -> Void)?
+    private var onProbeWordRecognized: ((_ word: String, _ matchedCard: String?, _ coreCard: String?, _ logProb: Double, _ rms: Float) -> Void)?
     private var onRejectedNoise: ((_ reason: String, _ rms: Float) -> Void)?
     private var onStatusChange: ((_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void)?
     private var onFallbackNeeded: ((_ reason: String) -> Void)?
@@ -106,9 +123,10 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
         let savedMode = UserDefaults.standard.string(forKey: "server1_voice_denoise_mode") ?? ServerVoiceDenoiseMode.auto.rawValue
         self.denoiseMode = ServerVoiceDenoiseMode(rawValue: savedMode) ?? .auto
         self.isMicOnlyMode = UserDefaults.standard.bool(forKey: "server1_voice_mic_only_mode")
-        self.isServerOwnerLockEnabled = UserDefaults.standard.bool(forKey: "server1_voice_owner_lock")
+        self.isServerOwnerLockEnabled = false
         super.init()
 
+        loadCachedServerAliases()
         updateAudioInputDevice()
         refreshAppleMicModeStatus()
 
@@ -222,10 +240,37 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
         self.activeToken = token
         self.activeRoomId = roomId
         self.activeSensitivity = sensitivity
+        self.activeProbeMode = false
         self.onCardRecognized = onCardRecognized
+        self.onProbeWordRecognized = nil
         self.onRejectedNoise = onRejectedNoise
         self.onStatusChange = onStatusChange
         self.onFallbackNeeded = onFallbackNeeded
+
+        startInternal()
+    }
+
+    /// Chế độ Học Từ Đồng Âm (đọc 10 lần trên màn hình học từ): stream mic lên Server1 với probeMode=true
+    /// để lấy đúng từng từ AI Zipformer-vi nghe ra (vd: "già" -> "già, dạ, da, gia") mà KHÔNG làm nhảy bài trên bàn chơi / Web!
+    public func startProbeStreaming(
+        serverURL: String,
+        token: String,
+        roomId: String,
+        sensitivity: String = "balanced",
+        onProbeWord: @escaping (_ word: String, _ matchedCard: String?, _ coreCard: String?, _ logProb: Double, _ rms: Float) -> Void,
+        onStatusChange: @escaping (_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void,
+        onError: @escaping (_ reason: String) -> Void
+    ) {
+        self.activeServerURL = serverURL
+        self.activeToken = token
+        self.activeRoomId = roomId
+        self.activeSensitivity = sensitivity
+        self.activeProbeMode = true
+        self.onCardRecognized = nil
+        self.onProbeWordRecognized = onProbeWord
+        self.onRejectedNoise = nil
+        self.onStatusChange = onStatusChange
+        self.onFallbackNeeded = onError
 
         startInternal()
     }
@@ -324,7 +369,8 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
             URLQueryItem(name: "appleVoiceIsolation", value: wantAppleVpio ? "true" : "false"),
             URLQueryItem(name: "isBluetooth", value: isBluetoothInput ? "true" : "false"),
             URLQueryItem(name: "sensitivity", value: activeSensitivity),
-            URLQueryItem(name: "ownerLock", value: isServerOwnerLockEnabled ? "true" : "false"),
+            URLQueryItem(name: "ownerLock", value: "false"),
+            URLQueryItem(name: "probeMode", value: activeProbeMode ? "true" : "false"),
             URLQueryItem(name: "deviceName", value: currentInputDeviceName)
         ]
 
@@ -442,6 +488,16 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
                 let voiceSessionId = (json["voiceSessionId"] as? String) ?? ""
                 if !cardVal.isEmpty {
                     self.onCardRecognized?(cardVal, display, rawWord, conf, sourceTag, latMs, seq, voiceSessionId)
+                }
+
+            case "probe_word":
+                let word = (json["word"] as? String) ?? ""
+                let matchedCard = json["matchedCard"] as? String
+                let coreCard = json["coreCard"] as? String
+                let lp = (json["logProb"] as? Double) ?? -1.0
+                let rms = Float((json["rms"] as? Double) ?? 0.0)
+                if !word.isEmpty {
+                    self.onProbeWordRecognized?(word, matchedCard, coreCard, lp, rms)
                 }
 
             case "rejected":
@@ -640,5 +696,143 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
                 restartStreamingPreservingCallbacks()
             }
         }
+    }
+
+    // MARK: - Server1 Custom Card Homophones Sync (/api/voice/aliases)
+    private func loadCachedServerAliases() {
+        guard let data = UserDefaults.standard.data(forKey: serverAliasesCacheKey),
+              let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) else {
+            return
+        }
+        self.serverAliases = decoded
+    }
+
+    public func applyServerAliasesPayload(_ map: [String: [String]]) {
+        let saveWork = {
+            self.serverAliases = map
+            if let data = try? JSONEncoder().encode(map) {
+                UserDefaults.standard.set(data, forKey: self.serverAliasesCacheKey)
+            }
+        }
+        if Thread.isMainThread { saveWork() } else { DispatchQueue.main.async(execute: saveWork) }
+    }
+
+    public func fetchServerAliases(completion: ((Bool) -> Void)? = nil) {
+        let auth = AppAuthManager.shared
+        let base = AppAuthManager.normalizeURL(auth.serverURL)
+        guard auth.isAuthenticated, let token = auth.authToken, !token.isEmpty,
+              let url = URL(string: "\(base)/api/voice/aliases") else {
+            completion?(false)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 6.0
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            guard let self = self, error == nil,
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let ok = json["ok"] as? Bool, ok,
+                  let rawAliases = json["aliases"] as? [String: [String]] else {
+                DispatchQueue.main.async { completion?(false) }
+                return
+            }
+            DispatchQueue.main.async {
+                self.applyServerAliasesPayload(rawAliases)
+                completion?(true)
+            }
+        }.resume()
+    }
+
+    public func saveServerAliases(cardValue: String, words: [String], completion: @escaping (Bool, String) -> Void) {
+        let auth = AppAuthManager.shared
+        let base = AppAuthManager.normalizeURL(auth.serverURL)
+        guard auth.isAuthenticated, let token = auth.authToken, !token.isEmpty,
+              let url = URL(string: "\(base)/api/voice/aliases") else {
+            completion(false, "Chưa đăng nhập Server1.")
+            return
+        }
+        let body: [String: Any] = [
+            "cardValue": cardValue,
+            "words": words,
+            "merge": true
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(false, "Dữ liệu từ đồng âm không hợp lệ.")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = bodyData
+
+        DispatchQueue.main.async { self.isSyncingAliases = true }
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                self?.isSyncingAliases = false
+                if let error = error {
+                    completion(false, "Lỗi mạng: \(error.localizedDescription)")
+                    return
+                }
+                guard let http = response as? HTTPURLResponse,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    completion(false, "Server1 không phản hồi hợp lệ.")
+                    return
+                }
+                if http.statusCode == 200, let ok = json["ok"] as? Bool, ok,
+                   let rawAliases = json["aliases"] as? [String: [String]] {
+                    self?.applyServerAliasesPayload(rawAliases)
+                    let cnt = (json["wordCount"] as? Int) ?? rawAliases.values.reduce(0) { $0 + $1.count }
+                    completion(true, "✅ Đã lưu lên Server1 (\(cnt) từ đồng âm đang hoạt động)!")
+                } else {
+                    let msg = (json["error"] as? String) ?? "Lỗi HTTP \(http.statusCode)"
+                    completion(false, "⚠️ \(msg)")
+                }
+            }
+        }.resume()
+    }
+
+    public func deleteServerAliases(cardValue: String? = nil, completion: @escaping (Bool, String) -> Void) {
+        let auth = AppAuthManager.shared
+        let base = AppAuthManager.normalizeURL(auth.serverURL)
+        var urlStr = "\(base)/api/voice/aliases"
+        if let cv = cardValue, let enc = cv.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            urlStr += "?cardValue=\(enc)"
+        }
+        guard auth.isAuthenticated, let token = auth.authToken, !token.isEmpty,
+              let url = URL(string: urlStr) else {
+            completion(false, "Chưa đăng nhập Server1.")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 6.0
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+
+        DispatchQueue.main.async { self.isSyncingAliases = true }
+        URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                self?.isSyncingAliases = false
+                if let error = error {
+                    completion(false, "Lỗi mạng: \(error.localizedDescription)")
+                    return
+                }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                      let data = data,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let rawAliases = json["aliases"] as? [String: [String]] else {
+                    completion(false, "Không xóa được từ đồng âm trên Server1.")
+                    return
+                }
+                self?.applyServerAliasesPayload(rawAliases)
+                completion(true, "Đã xóa từ đồng âm trên Server1.")
+            }
+        }.resume()
     }
 }

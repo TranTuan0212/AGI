@@ -34,6 +34,10 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
     public var onRemoteCardReceived: ((_ cardValue: String?, _ action: String) -> Void)?
     /// Callback chi tiết khi nhận số trực tiếp từ Server1 Voice AI (có kèm seq/voiceSessionId/rawWord/confidence chống trùng & hiển thị log)
     public var onServerVoiceCardReceived: ((_ cardValue: String, _ rawWord: String?, _ confidence: Int?, _ seq: Int?, _ sourceTag: String?, _ voiceSessionId: String?) -> Void)?
+    /// Callback khi vừa nối lại Socket.IO và Server1 gửi danh sách số đang có sẵn trong phòng (chống hụt lá đầu ở chế độ 2 máy)
+    public var onInitialStateCardsReceived: ((_ cards: [String], _ updatedAtMs: Double) -> Void)?
+    /// Callback khi từ đồng âm của phòng vừa được cập nhật trên Server1
+    public var onVoiceAliasesUpdated: ((_ aliases: [String: [String]]) -> Void)?
     /// Callback khi trạng thái kết nối thay đổi
     public var onConnectionStatusChanged: ((Bool) -> Void)?
 
@@ -82,6 +86,17 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         openSocketConnection()
+    }
+
+    /// Chủ động nối lại ngay (khi người dùng bấm vào đèn trạng thái Server1 trên thanh công cụ)
+    public func forceReconnect() {
+        let auth = AppAuthManager.shared
+        guard auth.isAuthenticated else { return }
+        connect(
+            serverURL: auth.serverURL,
+            token: auth.authToken,
+            roomId: auth.currentUserId ?? auth.currentUsername
+        )
     }
 
     private func openSocketConnection() {
@@ -202,14 +217,35 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
     private func handleSocketIOPacket(_ packet: String) {
         guard !packet.isEmpty else { return }
 
-        // Gói tin bắt đầu bằng '0': Server Engine.IO Handshake
+        // Gói tin bắt đầu bằng '0': Server Engine.IO Handshake -> gửi Socket.IO CONNECT kèm auth.token chuẩn v4
         if packet.hasPrefix("0") {
-            sendRaw("40")
+            let tok = lastToken ?? AppAuthManager.shared.authToken ?? ""
+            if !tok.isEmpty,
+               let authData = try? JSONSerialization.data(withJSONObject: ["token": tok]),
+               let authJson = String(data: authData, encoding: .utf8) {
+                sendRaw("40\(authJson)")
+            } else {
+                sendRaw("40")
+            }
             startHeartbeat()
         }
         // Gói tin '2': Ping từ Server -> Phản hồi '3' (Pong)
         else if packet.hasPrefix("2") {
             sendRaw("3")
+        }
+        // Gói tin '44': Socket.IO CONNECT_ERROR (Token lỗi/hết hạn) -> hiển thị rõ & thử nối lại với token mới
+        else if packet.hasPrefix("44") {
+            isConnecting = false
+            let errBody = String(packet.dropFirst(2))
+            print("[LiveRemoteSocketService] CONNECT_ERROR:", errBody)
+            if let latestToken = AppAuthManager.shared.authToken, !latestToken.isEmpty {
+                self.lastToken = latestToken
+            }
+            DispatchQueue.main.async {
+                self.isConnected = false
+                self.connectionStatus = "🔴 Lỗi xác thực Socket — đang thử nối lại..."
+            }
+            scheduleReconnect()
         }
         // Gói tin '40': Socket.IO Connected thành công
         else if packet.hasPrefix("40") {
@@ -225,7 +261,7 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
 
             DispatchQueue.main.async {
                 self.isConnected = true
-                self.connectionStatus = "🟢 Đã kết nối Live Realtime"
+                self.connectionStatus = "🟢 Đã kết nối Server1"
                 self.flushPendingOutgoingPackets()
             }
         }
@@ -270,6 +306,20 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
                         voiceHandler(cv, rawWord, confidence, seq, sourceTag, voiceSessionId)
                     } else {
                         self.onRemoteCardReceived?(cardValue, action)
+                    }
+                }
+            } else if eventName == "initial_state", array.count > 1, let payload = array[1] as? [String: Any] {
+                let liveCards = (payload["liveCards"] as? [Any])?.map { "\($0)" } ?? []
+                let updatedAtMs = (payload["liveCardsUpdatedAt"] as? Double) ?? Double((payload["liveCardsUpdatedAt"] as? Int) ?? 0)
+                if !liveCards.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onInitialStateCardsReceived?(liveCards, updatedAtMs)
+                    }
+                }
+            } else if eventName == "voice_aliases_updated", array.count > 1, let payload = array[1] as? [String: Any] {
+                if let rawMap = payload["aliases"] as? [String: [String]] {
+                    DispatchQueue.main.async {
+                        self.onVoiceAliasesUpdated?(rawMap)
                     }
                 }
             } else if eventName == "viewer_limit_reached", array.count > 1, let payload = array[1] as? [String: Any] {

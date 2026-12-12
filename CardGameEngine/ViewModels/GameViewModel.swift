@@ -16,6 +16,23 @@ public enum InputMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 3 chế độ hiển thị chính đồng nhất trên thanh điều hướng App Nhập
+public enum AppInputViewMode: String, CaseIterable, Identifiable {
+    case keyboard = "keyboard"
+    case voice = "voice"
+    case remote = "remote"
+
+    public var id: String { rawValue }
+
+    public var shortTitle: String {
+        switch self {
+        case .keyboard: return "⌨️ Bàn phím"
+        case .voice: return "🎙️ Giọng nói"
+        case .remote: return "📡 Nhận từ xa"
+        }
+    }
+}
+
 public class GameViewModel: ObservableObject {
     @Published public var gameType: GameType = .lieng3 {
         didSet {
@@ -279,6 +296,10 @@ public class GameViewModel: ObservableObject {
                 if self.isLiveSyncEnabled || self.isOnlineRemoteMode || self.useServerVoiceAI {
                     self.startRemoteSocketConnection()
                 }
+                self.remoteVoiceStream.fetchServerAliases { [weak self] _ in
+                    guard let self = self else { return }
+                    self.personalVoiceAI.applySyncedServerAliases(self.remoteVoiceStream.serverAliases)
+                }
             }
             .store(in: &cancellables)
         NotificationCenter.default.publisher(for: .licenseLost)
@@ -296,6 +317,58 @@ public class GameViewModel: ObservableObject {
             .store(in: &cancellables)
         if self.isLiveSyncEnabled || self.useServerVoiceAI {
             startLiveSyncSession()
+        }
+        // Đồng bộ ngay từ đồng âm đã lưu trên Server1 về cả bộ giải mã Offline trên máy
+        self.personalVoiceAI.applySyncedServerAliases(self.remoteVoiceStream.serverAliases)
+        self.remoteVoiceStream.fetchServerAliases { [weak self] _ in
+            guard let self = self else { return }
+            self.personalVoiceAI.applySyncedServerAliases(self.remoteVoiceStream.serverAliases)
+        }
+    }
+
+    public var activeInputViewMode: AppInputViewMode {
+        get {
+            if isOnlineRemoteMode { return .remote }
+            if isVoiceMode && LicenseService.shared.isVoiceUnlocked { return .voice }
+            return .keyboard
+        }
+        set {
+            switch newValue {
+            case .keyboard:
+                if isOnlineRemoteMode { isOnlineRemoteMode = false }
+                if isVoiceMode { isVoiceMode = false }
+            case .voice:
+                if !LicenseService.shared.isVoiceUnlocked {
+                    showVoiceLicenseModal = true
+                    return
+                }
+                if isOnlineRemoteMode { isOnlineRemoteMode = false }
+                if !isVoiceMode { isVoiceMode = true }
+            case .remote:
+                if isVoiceMode { isVoiceMode = false }
+                if !isOnlineRemoteMode { isOnlineRemoteMode = true }
+            }
+        }
+    }
+
+    public func cycleVoiceFeedbackMode() {
+        switch voiceFeedbackMode {
+        case .ting: voiceFeedbackMode = .speakCard
+        case .speakCard: voiceFeedbackMode = .off
+        case .off: voiceFeedbackMode = .ting
+        }
+    }
+
+    public func reconnectServerSync() {
+        isLiveSyncEnabled = true
+        if LiveRemoteSocketService.shared.onServerVoiceCardReceived == nil {
+            startRemoteSocketConnection()
+        } else {
+            LiveRemoteSocketService.shared.forceReconnect()
+        }
+        remoteVoiceStream.fetchServerAliases { [weak self] _ in
+            guard let self = self else { return }
+            self.personalVoiceAI.applySyncedServerAliases(self.remoteVoiceStream.serverAliases)
         }
     }
     
@@ -915,6 +988,27 @@ public class GameViewModel: ObservableObject {
                 voiceSessionId: voiceSessionId ?? ""
             )
         }
+        LiveRemoteSocketService.shared.onInitialStateCardsReceived = { [weak self] cards, updatedAtMs in
+            guard let self = self else { return }
+            // Nếu App Nhập đang trống bàn và vừa nối lại giữa ván (<= 90s), tự đồng bộ bù các lá đã đọc từ phòng Server1
+            guard !self.remoteVoiceStream.isMicOnlyMode,
+                  self.actionHistory.isEmpty,
+                  !self.hasCalculatedResults,
+                  !cards.isEmpty else { return }
+            let nowMs = Date().timeIntervalSince1970 * 1000.0
+            if updatedAtMs > 0 && (nowMs - updatedAtMs) > 90_000 {
+                return
+            }
+            for cardVal in cards {
+                if self.isReadyToCalculate { break }
+                self.processRemoteCardInput(cardVal)
+            }
+        }
+        LiveRemoteSocketService.shared.onVoiceAliasesUpdated = { [weak self] aliases in
+            guard let self = self else { return }
+            self.remoteVoiceStream.applyServerAliasesPayload(aliases)
+            self.personalVoiceAI.applySyncedServerAliases(aliases)
+        }
         LiveRemoteSocketService.shared.onConnectionStatusChanged = { [weak self] connected in
             DispatchQueue.main.async {
                 self?.isOnlineRemoteConnected = connected
@@ -1005,16 +1099,21 @@ public class GameViewModel: ObservableObject {
         }
 
         if isReadyToCalculate {
-            if isAnyVoiceRecording {
-                stopAllVoiceRecording()
-                self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                    if self?.isAnyVoiceRecording == false {
-                        self?.voiceBannerText = nil
+            if !isShowResultModal {
+                // Người dùng đã đóng bảng kết quả ván cũ -> tự dọn bàn cục bộ để nhận ngay lá bài đầu của ván mới (không bị nuốt số!)
+                clearLocalTableForNextIncomingRound()
+            } else {
+                if isAnyVoiceRecording {
+                    stopAllVoiceRecording()
+                    self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        if self?.isAnyVoiceRecording == false {
+                            self?.voiceBannerText = nil
+                        }
                     }
                 }
+                return
             }
-            return
         }
 
         let latNote = latencyMs.map { String(format: ", %.0fms", $0) } ?? ""
@@ -1032,6 +1131,22 @@ public class GameViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Dọn sạch bàn cục bộ để đón lá đầu của ván mới đến từ Server1 mà không tắt mic đang thu
+    private func clearLocalTableForNextIncomingRound() {
+        for i in 0..<players.count {
+            players[i].clearCards()
+        }
+        communityCards.removeAll()
+        actionHistory.removeAll()
+        roundRobinPointer = 0
+        selectedPlayerIndex = 0
+        isSelectingCommunity = false
+        hasCalculatedResults = false
+        isShowResultModal = false
+        showdownSummary = ""
+        confrontationMatrix.removeAll()
     }
 
     // MARK: - Voice Recognition Handling
@@ -1232,16 +1347,21 @@ public class GameViewModel: ObservableObject {
     private func handlePersonalAIRecognizedCard(label: PersonalVoiceCardLabel, confidence: Int, distance: Float) {
         guard !label.isRejectClass else { return }
         if isReadyToCalculate {
-            if isAnyVoiceRecording {
-                stopAllVoiceRecording()
-                self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                    if self?.isAnyVoiceRecording == false {
-                        self?.voiceBannerText = nil
+            if !isShowResultModal {
+                // Người dùng đã đóng bảng kết quả ván cũ -> tự dọn bàn cục bộ để nhận ngay lá bài đầu của ván mới (không bị nuốt số!)
+                clearLocalTableForNextIncomingRound()
+            } else {
+                if isAnyVoiceRecording {
+                    stopAllVoiceRecording()
+                    self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                        if self?.isAnyVoiceRecording == false {
+                            self?.voiceBannerText = nil
+                        }
                     }
                 }
+                return
             }
-            return
         }
         let enginePrefix = personalVoiceAI.lastStatusMessage.hasPrefix("⚡") ? "⚡ AI 0s" : "🚀 AI 6000h"
         let tag = String(format: "%@ (%d%%, d=%.2f)", enginePrefix, confidence, distance)

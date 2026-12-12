@@ -163,7 +163,7 @@ public struct SettingsView: View {
                 }
                 
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("☁️ Mic iPhone -> Server1 AI (Chống ồn Discord & Apple)")) {
+                    Section(header: Text("☁️ Mic iPhone ➔ Server1 AI (Chống ồn Discord 16kHz & Apple)")) {
                         Toggle("☁️ Dùng Server1 xử lý giọng nói (Không ghép chữ)", isOn: $viewModel.useServerVoiceAI)
 
                         if viewModel.useServerVoiceAI {
@@ -204,125 +204,73 @@ public struct SettingsView: View {
                                 .buttonStyle(PlainButtonStyle())
                             }
 
-                            Toggle("🎙️ Chế độ Chỉ Làm Mic (dùng cho máy iPhone thứ 2)", isOn: $viewModel.remoteVoiceStream.isMicOnlyMode)
+                            Toggle("🎙️ Chế độ Chỉ Làm Mic (chỉ bật cho máy iPhone thứ 2)", isOn: $viewModel.remoteVoiceStream.isMicOnlyMode)
                         }
 
-                        Text("iPhone thu âm sạch (Apple Voice Isolation hoặc 48kHz nguyên bản) đẩy lên Server1 lọc chuẩn Discord (DPDFNet2 48kHz) và tách từng số rời không ghép chữ. Tự động đồng bộ số & Top 3 nhà cao nhất lên Web Server1; tự chuyển AI offline nếu mất mạng.")
+                        Button(action: {
+                            viewModel.stopAllVoiceRecording()
+                            isShowingPersonalAITraining = true
+                        }) {
+                            HStack {
+                                Image(systemName: "text.bubble.fill")
+                                    .foregroundColor(.blue)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("🗣️ Học Từ Đồng Âm 10 Lần ➔ Lưu Server1")
+                                        .fontWeight(.semibold)
+                                        .foregroundColor(.primary)
+                                    Text(
+                                        viewModel.remoteVoiceStream.totalServerAliasWordsCount > 0
+                                        ? "✅ Đang kích hoạt \(viewModel.remoteVoiceStream.totalServerAliasWordsCount) từ đồng âm riêng trên Server1"
+                                        : "Đọc 10 lần từng lá (vd: 'Già' ➔ 'dạ, da, gia') rồi bấm Lưu lên Server1"
+                                    )
+                                    .font(.caption)
+                                    .foregroundColor(viewModel.remoteVoiceStream.totalServerAliasWordsCount > 0 ? .green : .secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+
+                        Text("iPhone thu âm sạch (Apple Voice Isolation hoặc 16kHz nguyên bản siêu nhẹ) đẩy lên Server1 lọc chuẩn Discord (DPDFNet2 16kHz) và tách từng số rời không ghép chữ. Tự động nạp bài về App Nhập & đẩy Top 3 nhà cao nhất lên Web Server1.")
                             .font(.caption2)
                             .foregroundColor(.secondary)
                     }
 
-                    Section(header: Text("Chế Độ Giọng Nói Offline (⚡ AI 0s + AI 6000h)")) {
-                    Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
-                    
-                    if viewModel.personalVoiceAI.isInstantModelReady {
-                        Toggle("⚡ AI Tức Thời 0s + Tự cứu 6000h", isOn: $viewModel.personalVoiceAI.isInstantZeroLatencyEnabled)
-                        if viewModel.personalVoiceAI.isInstantZeroLatencyEnabled {
-                            Toggle("🔒 Khóa giọng chủ (Bật khi chỗ đông người)", isOn: $viewModel.personalVoiceAI.isInstantOwnerLockEnabled)
-                                .disabled(!viewModel.personalVoiceAI.isSpeakerModelReady)
+                    Section(header: Text("📱 Tùy Chọn Dự Phòng Offline (Khi Mất Mạng)")) {
+                        if viewModel.personalVoiceAI.isInstantModelReady {
+                            Toggle("⚡ AI Tức Thời 0s + Tự cứu 6000h", isOn: $viewModel.personalVoiceAI.isInstantZeroLatencyEnabled)
                         }
-                    }
-                    
-                    Button(action: {
-                        viewModel.stopAllVoiceRecording()
-                        isShowingPersonalAITraining = true
-                    }) {
-                        HStack {
-                            Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint ? "lock.fill" : "person.wave.2.fill")
-                                .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint ? .green : .purple)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("🔒 Khóa Giọng Chủ & Test Đọc Nhanh")
-                                    .fontWeight(.semibold)
-                                    .foregroundColor(.primary)
-                                Text(
-                                    viewModel.personalVoiceAI.hasOwnerVoiceprint
-                                    ? (viewModel.personalVoiceAI.isOwnerVoiceLockEnabled
-                                       ? "🔒 Đang khóa vân giọng chủ (\(viewModel.personalVoiceAI.ownerVoiceClipsCount) lượt) • Chống người lạ & tạp âm"
-                                       : "🔓 Đã có vân giọng chủ (\(viewModel.personalVoiceAI.ownerVoiceClipsCount) lượt) • Đang tắt")
-                                    : (viewModel.personalVoiceAI.isZipformerReady
-                                       ? "🚀 Sẵn sàng đọc nối nhanh 14 lá • Bấm để khóa giọng chủ (5s)"
-                                       : "Đang nạp AI Tiếng Việt 6000h...")
-                                )
-                                .font(.caption)
-                                .foregroundColor((viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint) ? .green : (viewModel.personalVoiceAI.isZipformerReady ? .purple : .secondary))
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Mức lọc tiếng quạt & lời nói ngoài")
+                                .font(.subheadline)
+                            Picker("Mức lọc tiếng quạt & lời nói ngoài", selection: $viewModel.personalVoiceAI.sensitivity) {
+                                ForEach(PersonalAISensitivity.allCases) { mode in
+                                    Text(mode.title).tag(mode)
+                                }
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption)
+                            .pickerStyle(SegmentedPickerStyle())
+                        }
+                        .padding(.vertical, 2)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Toggle("🎙️ Chống ồn Mic Apple khi chạy Offline", isOn: $viewModel.personalVoiceAI.useAppleVoiceProcessing)
+                            Text("Bật khi ngồi phòng ồn (dùng lọc đa-mic phần cứng Apple). Tắt khi đặt máy xa trên bàn để thu nhạy tối đa.")
+                                .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
-                    }
-                    
-                    Toggle(
-                        viewModel.personalVoiceAI.hasOwnerVoiceprint
-                        ? "🔒 Khóa Vân Giọng Chủ (Chỉ nhận giọng bạn)"
-                        : "🔒 Khóa Vân Giọng Chủ (Thu 5s ở mục trên trước)",
-                        isOn: $viewModel.personalVoiceAI.isOwnerVoiceLockEnabled
-                    )
-                    .disabled(!viewModel.personalVoiceAI.hasOwnerVoiceprint || !viewModel.personalVoiceAI.isSpeakerModelReady)
-                    
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("Mức lọc tiếng quạt & lời nói ngoài")
-                            .font(.subheadline)
-                        Picker("Mức lọc tiếng quạt & lời nói ngoài", selection: $viewModel.personalVoiceAI.sensitivity) {
-                            ForEach(PersonalAISensitivity.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                        .pickerStyle(SegmentedPickerStyle())
-                        
-                        Text(viewModel.personalVoiceAI.calibrationSummary)
-                            .font(.caption2.bold())
-                            .foregroundColor(.purple)
-                    }
-                    .padding(.vertical, 2)
-                    
-                    VStack(alignment: .leading, spacing: 6) {
-                        Toggle("🎙️ Chống ồn Mic Apple (Voice Isolation)", isOn: $viewModel.personalVoiceAI.useAppleVoiceProcessing)
-                        
-                        if viewModel.personalVoiceAI.useAppleVoiceProcessing {
-                            HStack {
-                                Text("Chế độ Mic iOS: \(viewModel.personalVoiceAI.appleMicModeName)")
-                                    .font(.caption.bold())
-                                    .foregroundColor(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? .green : .orange)
-                                Spacer()
-                                Button(action: {
-                                    viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: false)
-                                }) {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "slider.horizontal.3")
-                                        Text("Chọn Tách giọng")
-                                    }
-                                    .font(.caption.bold())
-                                    .foregroundColor(.purple)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 4)
-                                    .background(Color.purple.opacity(0.12))
-                                    .cornerRadius(8)
-                                }
-                                .buttonStyle(PlainButtonStyle())
-                            }
-                        }
-                        
-                        Text("Bật khi ngồi phòng ồn/nhiều người nói (dùng lọc đa-mic phần cứng Apple, vẫn chạy 100% AI 6000h chống ghép chữ). Tắt khi đặt máy xa trên bàn để thu nhạy tối đa. Bấm \"Chọn Tách giọng\" khi đang bật mic để khóa chế độ Tách giọng nói của iOS.")
-                            .font(.caption2)
-                            .foregroundColor(.secondary)
-                    }
-                    .padding(.vertical, 2)
-                    
-                    HStack {
-                        Text("Thiết bị thu âm")
-                        Spacer()
+                        .padding(.vertical, 2)
 
-                        Text(viewModel.personalVoiceAI.currentInputDeviceName)
-                            .font(.subheadline)
-                            .foregroundColor(.blue)
+                        HStack {
+                            Text("Thiết bị thu âm")
+                            Spacer()
+                            Text(viewModel.remoteVoiceStream.currentInputDeviceName)
+                                .font(.subheadline)
+                                .foregroundColor(.blue)
+                        }
                     }
-                    
-                    Text("Đang chạy 100% offline 🚀 Fast Silero VAD (~0.15s) + AI Tiếng Việt 6000h Dual-Pass + Tự học giọng riêng v4 (tùy chọn chống ồn đa-mic Apple Voice Isolation, không ghép số Apple, chặn tạp âm & lời nói ngoài).")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
                 
                 Section(header: Text("🎯 Nút Đóng Thứ 2 (Bảng Điểm)")) {
                     Toggle("Bật nút đóng thứ 2 trong bảng điểm", isOn: $viewModel.isFloatingCloseButtonEnabled)

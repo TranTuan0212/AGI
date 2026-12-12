@@ -458,6 +458,7 @@ public final class PersonalVoiceAIService: ObservableObject {
     private var rawTemplatesByLabel: [PersonalVoiceCardLabel: [VoiceFeatureTemplateV4]] = [:]
     private var normTemplatesByLabel: [PersonalVoiceCardLabel: [CosineNormalizedTemplateV4]] = [:]
     private var learnedAliases: [String: PersonalVoiceCardLabel] = [:]
+    private var syncedServerAliases: [String: PersonalVoiceCardLabel] = [:]
     private var speakerMean: [Float] = []
     private var speakerStd: [Float] = []
     private var speakerPitchMedian: Float = 6.78 // ~110Hz mặc định (log2(110))
@@ -517,10 +518,51 @@ public final class PersonalVoiceAIService: ObservableObject {
         if let core = coreCardWordMap[word] {
             return (core, false)
         }
+        templateLock.lock()
+        let customAlias = syncedServerAliases[word]
+        templateLock.unlock()
+        if let custom = customAlias {
+            return (custom, false)
+        }
         if let loose = looseCardWordMap[word] {
             return (loose, true)
         }
         return nil
+    }
+
+    /// Đồng bộ bảng từ đồng âm đã lưu trên Server1 vào cả AI Offline trên iPhone
+    public func applySyncedServerAliases(_ map: [String: [String]]) {
+        var rebuilt: [String: PersonalVoiceCardLabel] = [:]
+        for (cardVal, words) in map {
+            let label: PersonalVoiceCardLabel?
+            switch cardVal {
+            case "1", "A": label = .ace
+            case "2": label = .two
+            case "3": label = .three
+            case "4": label = .four
+            case "5": label = .five
+            case "6": label = .six
+            case "7": label = .seven
+            case "8": label = .eight
+            case "9": label = .nine
+            case "10": label = .ten
+            case "11", "J": label = .jack
+            case "12", "Q": label = .queen
+            case "13", "K": label = .king
+            case "__hidden__", "0": label = .hidden
+            default: label = nil
+            }
+            guard let target = label else { continue }
+            for raw in words {
+                let w = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !w.isEmpty else { continue }
+                if let core = coreCardWordMap[w], core != target { continue }
+                rebuilt[w] = target
+            }
+        }
+        templateLock.lock()
+        self.syncedServerAliases = rebuilt
+        templateLock.unlock()
     }
     
     // Danh sách từ đệm trò chuyện phổ biến tuyệt đối không tự học thành biệt danh lá bài
