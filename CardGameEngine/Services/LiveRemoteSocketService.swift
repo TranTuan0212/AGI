@@ -30,8 +30,10 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
     // Hàng đợi tạm các gói gửi lên Web khi socket đang kết nối lại (tối đa 30 gói, hết hạn sau 8s)
     private var pendingOutgoingPackets: [(packet: String, createdAt: Date)] = []
 
-    /// Callback khi nhận số từ Web Live: cardValue ("1"..."13", "0", "__hidden__"), action ("ADD", "DELETE", "CLEAR")
+    /// Callback khi nhận số từ Web Live hoặc Server Voice AI: cardValue ("1"..."13", "0", "__hidden__"), action ("ADD", "DELETE", "CLEAR")
     public var onRemoteCardReceived: ((_ cardValue: String?, _ action: String) -> Void)?
+    /// Callback chi tiết khi nhận số trực tiếp từ Server1 Voice AI (có kèm seq/rawWord/confidence chống trùng & hiển thị log)
+    public var onServerVoiceCardReceived: ((_ cardValue: String, _ rawWord: String?, _ confidence: Int?, _ seq: Int?, _ sourceTag: String?) -> Void)?
     /// Callback khi trạng thái kết nối thay đổi
     public var onConnectionStatusChanged: ((Bool) -> Void)?
 
@@ -249,10 +251,18 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
 
                 let cardValue = payload["cardValue"] as? String
                 let action = (payload["action"] as? String) ?? "ADD"
+                let rawWord = payload["rawWord"] as? String
+                let confidence = payload["confidence"] as? Int
+                let seq = payload["seq"] as? Int
+                let sourceTag = payload["sourceTag"] as? String
 
                 DispatchQueue.main.async {
                     self.lastReceivedCard = cardValue
-                    self.onRemoteCardReceived?(cardValue, action)
+                    if source == "SERVER_VOICE", action == "ADD", let cv = cardValue, let voiceHandler = self.onServerVoiceCardReceived {
+                        voiceHandler(cv, rawWord, confidence, seq, sourceTag)
+                    } else {
+                        self.onRemoteCardReceived?(cardValue, action)
+                    }
                 }
             }
         }
@@ -308,11 +318,51 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
             return
         }
         let packet = "42[\"live_remote_card\",\(jsonStr)]"
+        enqueueOrSend(packet)
+    }
 
+    /// Gửi Top 3 nhà cao nhất sau khi tính ra kết quả lên Server1 để hiển thị tức thì trên Web
+    public func sendRoundResult(
+        gameType: String,
+        showdownSummary: String,
+        topPlayers: [[String: Any]],
+        totalPlayers: Int,
+        roomId: String? = nil
+    ) {
+        let targetRoom = roomId ?? AppAuthManager.shared.currentUserId ?? self.activeRoomId ?? AppAuthManager.shared.currentUsername ?? "viewer"
+        let dict: [String: Any] = [
+            "roomId": targetRoom,
+            "gameType": gameType,
+            "showdownSummary": showdownSummary,
+            "topPlayers": Array(topPlayers.prefix(3)),
+            "totalPlayers": totalPlayers,
+            "timestamp": Int(Date().timeIntervalSince1970 * 1000)
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+              let jsonStr = String(data: jsonData, encoding: .utf8) else {
+            return
+        }
+        let packet = "42[\"live_round_result\",\(jsonStr)]"
+        enqueueOrSend(packet)
+    }
+
+    /// Xóa bảng kết quả Top 3 trên Web khi sang ván mới / Undo / Reset
+    public func sendClearRoundResult(roomId: String? = nil) {
+        let targetRoom = roomId ?? AppAuthManager.shared.currentUserId ?? self.activeRoomId ?? AppAuthManager.shared.currentUsername ?? "viewer"
+        let dict: [String: Any] = ["roomId": targetRoom]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+              let jsonStr = String(data: jsonData, encoding: .utf8) else {
+            return
+        }
+        let packet = "42[\"live_round_result_clear\",\(jsonStr)]"
+        enqueueOrSend(packet)
+    }
+
+    private func enqueueOrSend(_ packet: String) {
         if isConnected && webSocketTask != nil {
             sendRaw(packet)
         } else {
-            // Lưu vào hàng đợi tạm và kích hoạt kết nối lại để không rơi số trên Web
+            // Lưu vào hàng đợi tạm và kích hoạt kết nối lại để không rơi gói trên Web
             pendingOutgoingPackets.append((packet: packet, createdAt: Date()))
             if pendingOutgoingPackets.count > 30 {
                 pendingOutgoingPackets.removeFirst(pendingOutgoingPackets.count - 30)

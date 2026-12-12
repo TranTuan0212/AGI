@@ -62,9 +62,28 @@ public class GameViewModel: ObservableObject {
     // Voice Recognition - Realtime Confirmed Cards Snapshot
     @Published public var voiceService = SpeechRecognitionService()
     @Published public var personalVoiceAI = PersonalVoiceAIService()
+    @Published public var remoteVoiceStream = RemoteVoiceStreamService.shared
     @Published public var voiceBannerText: String? = nil
+
+    /// Sử dụng iPhone làm Mic chống ồn phần cứng (Apple VPIO / 48kHz raw) -> Server1 xử lý chống ồn Discord + AI giải mã số không ghép chữ
+    @Published public var useServerVoiceAI: Bool {
+        didSet {
+            guard oldValue != useServerVoiceAI else { return }
+            UserDefaults.standard.set(useServerVoiceAI, forKey: "server1_use_server_voice_ai")
+            if isAnyVoiceRecording {
+                stopAllVoiceRecording()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.startVoiceRecordingNow()
+                }
+            }
+        }
+    }
+
+    // Chống trùng gói khi cùng 1 máy iPhone nhận đồng thời qua /ws/voice và Socket.IO
+    private var recentServerVoiceSeqs: Set<Int> = []
+    private var lastServerVoiceCardStamp: (value: String, time: CFAbsoluteTime)? = nil
     
-    // Chỉ sử dụng AI Tự Train (đã tắt hoàn toàn Apple Speech)
+    // Chỉ sử dụng AI Tự Train / Server AI (đã tắt hoàn toàn Apple Speech ghép chữ)
     public var usePersonalTrainedAI: Bool { true }
     
     // Âm thanh phản hồi khi nhập/nhận lá bài (Mặc định: Đọc tên lá có/không chất tương ứng)
@@ -88,7 +107,7 @@ public class GameViewModel: ObservableObject {
     }
     
     public var isAnyVoiceRecording: Bool {
-        return voiceService.isRecording || personalVoiceAI.isRecording
+        return voiceService.isRecording || personalVoiceAI.isRecording || remoteVoiceStream.isStreaming
     }
     private struct SegmentMirrorSlot {
         let rank: Rank
@@ -243,6 +262,11 @@ public class GameViewModel: ObservableObject {
         } else {
             self.isLiveSyncEnabled = true // Mặc định BẬT để sẵn sàng đồng bộ sang Web
         }
+        if UserDefaults.standard.object(forKey: "server1_use_server_voice_ai") != nil {
+            self.useServerVoiceAI = UserDefaults.standard.bool(forKey: "server1_use_server_voice_ai")
+        } else {
+            self.useServerVoiceAI = true // Mặc định dùng Mic iPhone -> Server1 Voice AI (tự fallback Offline nếu mất mạng)
+        }
         VoiceFeedbackAudioService.shared.onSpeakerTTSStateChanged = { [weak self] active in
             self?.personalVoiceAI.setTTSPlaybackActive(active)
         }
@@ -288,10 +312,19 @@ public class GameViewModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+        remoteVoiceStream.objectWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
     }
     
     public func stopAllVoiceRecording() {
         personalVoiceAI.stopRecording()
+        if remoteVoiceStream.isStreaming {
+            remoteVoiceStream.stopStreaming()
+        }
         // Apple Speech đã tắt hoàn toàn: chỉ đồng bộ lại trạng thái UI của voiceService,
         // KHÔNG gọi voiceService.stopRecording() để tránh luồng nền gọi AVAudioSession.setActive(false) làm tắt mic AI mới mở.
         if voiceService.isRecording {
@@ -300,7 +333,7 @@ public class GameViewModel: ObservableObject {
                 audioLevel: 0.0,
                 clarityStatus: "⚪ Sẵn sàng",
                 clarityColor: "gray",
-                inputDeviceName: personalVoiceAI.currentInputDeviceName
+                inputDeviceName: useServerVoiceAI ? remoteVoiceStream.currentInputDeviceName : personalVoiceAI.currentInputDeviceName
             )
         }
     }
@@ -355,6 +388,11 @@ public class GameViewModel: ObservableObject {
         lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
+        recentServerVoiceSeqs.removeAll()
+        lastServerVoiceCardStamp = nil
+        if remoteVoiceStream.isConnected {
+            remoteVoiceStream.sendResetRound()
+        }
         
         if shouldAutoRecord {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
@@ -363,6 +401,7 @@ public class GameViewModel: ObservableObject {
         }
         if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
+            LiveRemoteSocketService.shared.sendClearRoundResult()
         }
     }
     
@@ -399,6 +438,11 @@ public class GameViewModel: ObservableObject {
         lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
+        recentServerVoiceSeqs.removeAll()
+        lastServerVoiceCardStamp = nil
+        if remoteVoiceStream.isConnected {
+            remoteVoiceStream.sendResetRound()
+        }
         
         if shouldAutoRecord {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
@@ -407,6 +451,7 @@ public class GameViewModel: ObservableObject {
         }
         if isLiveSyncEnabled || isOnlineRemoteMode {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
+            LiveRemoteSocketService.shared.sendClearRoundResult()
         }
     }
     
@@ -585,6 +630,9 @@ public class GameViewModel: ObservableObject {
         
         if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
             triggerCardEnteredFeedback(card: added)
+            if isLiveSyncEnabled || isOnlineRemoteMode {
+                syncSingleCardToWeb(added)
+            }
         }
         
         // Auto-calculate immediately when all cards are dealt (no need to press "So bài")
@@ -602,7 +650,7 @@ public class GameViewModel: ObservableObject {
     }
 
     // Rank-Only Tap Handler (allows multiple taps of the same rank without locking)
-    public func onRankTapped(_ rank: Rank) {
+    public func onRankTapped(_ rank: Rank, isFromRemote: Bool = false) {
         clearResultsState()
         
         let historyCountBefore = actionHistory.count
@@ -617,6 +665,9 @@ public class GameViewModel: ObservableObject {
             isSelectingCommunity = communityCards.count < commTargetCount
             if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
                 triggerCardEnteredFeedback(card: added)
+                if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+                    syncSingleCardToWeb(added)
+                }
             }
             if isReadyToCalculate {
                 calculateResults()
@@ -687,6 +738,9 @@ public class GameViewModel: ObservableObject {
         
         if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
             triggerCardEnteredFeedback(card: added)
+            if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+                syncSingleCardToWeb(added)
+            }
         }
         
         if isReadyToCalculate {
@@ -695,7 +749,7 @@ public class GameViewModel: ObservableObject {
     }
     
     // Hidden Card Tap Handler ("Không thấy" button - allows multiple taps without locking)
-    public func onHiddenCardTapped() {
+    public func onHiddenCardTapped(isFromRemote: Bool = false) {
         clearResultsState()
         
         let historyCountBefore = actionHistory.count
@@ -710,6 +764,9 @@ public class GameViewModel: ObservableObject {
             isSelectingCommunity = communityCards.count < commTargetCount
             if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
                 triggerCardEnteredFeedback(card: added)
+                if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+                    syncSingleCardToWeb(added)
+                }
             }
             if isReadyToCalculate {
                 calculateResults()
@@ -780,11 +837,30 @@ public class GameViewModel: ObservableObject {
         
         if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
             triggerCardEnteredFeedback(card: added)
+            if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+                syncSingleCardToWeb(added)
+            }
         }
         
         if isReadyToCalculate {
             calculateResults()
         }
+    }
+
+    private func syncSingleCardToWeb(_ card: Card) {
+        let cardValStr: String
+        if card.isHidden {
+            cardValStr = "__hidden__"
+        } else {
+            switch card.rank {
+            case .ace: cardValStr = "1"
+            case .jack: cardValStr = "11"
+            case .queen: cardValStr = "12"
+            case .king: cardValStr = "13"
+            default: cardValStr = "\(card.rank.rawValue)"
+            }
+        }
+        LiveRemoteSocketService.shared.sendRemoteCard(cardValue: cardValStr, action: "ADD")
     }
     
     // MARK: - Online Remote Live Keypad Session & Live Web Sync
@@ -827,6 +903,17 @@ public class GameViewModel: ObservableObject {
                 self.processRemoteCardInput(cardVal)
             }
         }
+        LiveRemoteSocketService.shared.onServerVoiceCardReceived = { [weak self] cardValue, rawWord, confidence, seq, sourceTag in
+            guard let self = self, self.isOnlineRemoteMode || self.isLiveSyncEnabled else { return }
+            self.handleIncomingServerVoiceCard(
+                cardValue: cardValue,
+                rawWord: rawWord,
+                confidence: confidence ?? 95,
+                seq: seq ?? 0,
+                sourceTag: sourceTag ?? "server",
+                latencyMs: nil
+            )
+        }
         LiveRemoteSocketService.shared.onConnectionStatusChanged = { [weak self] connected in
             DispatchQueue.main.async {
                 self?.isOnlineRemoteConnected = connected
@@ -843,7 +930,7 @@ public class GameViewModel: ObservableObject {
     public func processRemoteCardInput(_ rawValue: String) {
         let clean = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean == "0" || clean == "__hidden__" {
-            onHiddenCardTapped()
+            onHiddenCardTapped(isFromRemote: true)
         } else if let num = Int(clean) {
             let rank: Rank?
             switch num {
@@ -863,7 +950,71 @@ public class GameViewModel: ObservableObject {
             default: rank = nil
             }
             if let r = rank {
-                onRankTapped(r)
+                onRankTapped(r, isFromRemote: true)
+            }
+        }
+    }
+
+    private func handleIncomingServerVoiceCard(
+        cardValue: String,
+        rawWord: String?,
+        confidence: Int,
+        seq: Int,
+        sourceTag: String,
+        latencyMs: Double?
+    ) {
+        // Chế độ "Chỉ làm Mic" (2 máy iPhone): máy này chỉ đẩy Mic lên Server1, không tự nạp bài cục bộ
+        if remoteVoiceStream.isStreaming && remoteVoiceStream.isMicOnlyMode {
+            let displayStr = (cardValue == "__hidden__" || cardValue == "0") ? "0" : cardValue
+            let wordNote = rawWord ?? displayStr
+            voiceBannerText = "🎙️ Đã gửi Server1: \(displayStr) (\"\(wordNote)\")"
+            return
+        }
+
+        // Khử trùng lặp khi cùng 1 máy iPhone nhận song song từ /ws/voice và Socket.IO
+        if seq > 0 {
+            if recentServerVoiceSeqs.contains(seq) {
+                return
+            }
+            recentServerVoiceSeqs.insert(seq)
+            if recentServerVoiceSeqs.count > 120 {
+                recentServerVoiceSeqs.removeAll()
+                recentServerVoiceSeqs.insert(seq)
+            }
+        } else {
+            let now = CFAbsoluteTimeGetCurrent()
+            if let prev = lastServerVoiceCardStamp, prev.value == cardValue, (now - prev.time) < 0.12 {
+                return
+            }
+            lastServerVoiceCardStamp = (value: cardValue, time: now)
+        }
+
+        if isReadyToCalculate {
+            if isAnyVoiceRecording {
+                stopAllVoiceRecording()
+                self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    if self?.isAnyVoiceRecording == false {
+                        self?.voiceBannerText = nil
+                    }
+                }
+            }
+            return
+        }
+
+        let latNote = latencyMs.map { String(format: ", %.0fms", $0) } ?? ""
+        let tag = "☁️ Server1 AI (\(confidence)%\(latNote)) [\(sourceTag)]"
+        voiceService.appendExternalPacketLog(engineTag: tag, text: rawWord ?? cardValue, segmentID: seq)
+        voiceBannerText = "☁️ Server1: \"\(rawWord ?? cardValue)\""
+        processRemoteCardInput(cardValue)
+
+        if isReadyToCalculate && isAnyVoiceRecording {
+            stopAllVoiceRecording()
+            self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
+                }
             }
         }
     }
@@ -903,6 +1054,20 @@ public class GameViewModel: ObservableObject {
     
     /// Mở bảng hệ thống iOS để chọn "Tách giọng nói (Voice Isolation)" chính chủ Apple (chỉ lọc âm thanh, KHÔNG dùng Apple Speech ghép chữ)
     public func openAppleMicrophoneModesUI(autoStartMicIfNeeded: Bool = true) {
+        if useServerVoiceAI {
+            if remoteVoiceStream.denoiseMode == .discordServer {
+                remoteVoiceStream.denoiseMode = .appleHardware
+            }
+            if autoStartMicIfNeeded && !isAnyVoiceRecording && LicenseService.shared.isVoiceUnlocked {
+                startVoiceRecordingNow()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                    self?.remoteVoiceStream.presentAppleMicrophoneModesUI()
+                }
+            } else {
+                remoteVoiceStream.presentAppleMicrophoneModesUI()
+            }
+            return
+        }
         if !personalVoiceAI.useAppleVoiceProcessing {
             personalVoiceAI.useAppleVoiceProcessing = true
         }
@@ -926,55 +1091,124 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startActiveVoiceEngine(errorDuration: Double) {
-        // Fast Hybrid AI 6000h Zipformer-vi + Fast Silero VAD + Personal AI v4 (đọc ngay không bắt buộc phải train trước!)
         personalVoiceAI.requestMicrophonePermission { [weak self] granted in
             guard let self = self else { return }
             guard granted else {
                 self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
                 return
             }
-            let devName = self.personalVoiceAI.currentInputDeviceName
-            if self.personalVoiceAI.isInstantModelReady && self.personalVoiceAI.isInstantZeroLatencyEnabled {
-                self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
-                    ? "⚡🎙️ AI 0s + Mic Apple [\(devName)]... Hãy đọc bài"
-                    : "⚡ AI 0s + 6000h [\(devName)]... Hãy đọc bài"
-            } else {
-                self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
-                    ? "🎙️ Mic Apple + AI 6000h [\(devName)]... Hãy đọc bài"
-                    : "🚀 AI Tiếng Việt 6000h [\(devName)]... Hãy đọc bài"
+
+            if self.useServerVoiceAI,
+               AppAuthManager.shared.isAuthenticated,
+               let token = AppAuthManager.shared.authToken,
+               !token.isEmpty {
+                self.startServerVoiceStreaming(token: token, errorDuration: errorDuration)
+                return
             }
-            self.personalVoiceAI.startLiveRecognition(
-                onCardRecognized: { [weak self] label, confidence, distance in
-                    DispatchQueue.main.async {
-                        self?.handlePersonalAIRecognizedCard(label: label, confidence: confidence, distance: distance)
-                    }
-                },
-                onRejectedNoise: { [weak self] distance, peakRms, reason in
-                    let note = String(format: "🛡️ [AI Chặn] %@ (d=%.2f rms=%.4f)", reason, distance, peakRms)
-                    self?.voiceService.appendActionLog(note)
-                },
-                onStatusChange: { [weak self] recording, level, status, color, devName in
-                    self?.voiceService.syncExternalStatus(
-                        isRecording: recording,
-                        audioLevel: level,
-                        clarityStatus: status,
-                        clarityColor: color,
-                        inputDeviceName: devName
-                    )
-                },
-                onError: { [weak self] errorMsg in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceBannerText = errorMsg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
-                            if self?.isAnyVoiceRecording == false {
-                                self?.voiceBannerText = nil
-                            }
+
+            self.startLocalPersonalVoiceAI(errorDuration: errorDuration)
+        }
+    }
+
+    private func startServerVoiceStreaming(token: String, errorDuration: Double) {
+        let auth = AppAuthManager.shared
+        let targetRoom = auth.currentUserId ?? auth.currentUsername ?? "viewer"
+        let sensStr: String
+        switch personalVoiceAI.sensitivity {
+        case .strict: sensStr = "strict"
+        case .balanced: sensStr = "balanced"
+        case .sensitive: sensStr = "sensitive"
+        }
+
+        // Đảm bảo Socket.IO phòng đang nối để đồng bộ Web & Top 3
+        if isLiveSyncEnabled || isOnlineRemoteMode {
+            LiveRemoteSocketService.shared.reconnectIfNeeded()
+        }
+
+        recentServerVoiceSeqs.removeAll()
+        let modeTitle = remoteVoiceStream.denoiseMode.shortTitle
+        let rolePrefix = remoteVoiceStream.isMicOnlyMode ? "🎙️ Mic rời -> Server1" : "☁️ Mic iPhone -> Server1"
+        self.voiceBannerText = "\(rolePrefix) [\(modeTitle)]... Hãy đọc bài"
+
+        remoteVoiceStream.startStreaming(
+            serverURL: auth.serverURL,
+            token: token,
+            roomId: targetRoom,
+            sensitivity: sensStr,
+            onCardRecognized: { [weak self] cardVal, _, rawWord, conf, sourceTag, latMs, seq in
+                self?.handleIncomingServerVoiceCard(
+                    cardValue: cardVal,
+                    rawWord: rawWord,
+                    confidence: conf,
+                    seq: seq,
+                    sourceTag: sourceTag,
+                    latencyMs: latMs
+                )
+            },
+            onRejectedNoise: { [weak self] reason, rms in
+                let note = String(format: "🛡️ [Server1 Chặn] %@ (rms=%.4f)", reason, rms)
+                self?.voiceService.appendActionLog(note)
+            },
+            onStatusChange: { [weak self] recording, level, status, color, devName in
+                self?.voiceService.syncExternalStatus(
+                    isRecording: recording,
+                    audioLevel: level,
+                    clarityStatus: status,
+                    clarityColor: color,
+                    inputDeviceName: devName
+                )
+            },
+            onFallbackNeeded: { [weak self] reason in
+                guard let self = self else { return }
+                self.voiceService.appendActionLog("⚠️ [Fallback Offline] \(reason)")
+                self.voiceBannerText = "⚠️ \(reason)"
+                self.startLocalPersonalVoiceAI(errorDuration: errorDuration)
+            }
+        )
+    }
+
+    private func startLocalPersonalVoiceAI(errorDuration: Double) {
+        let devName = self.personalVoiceAI.currentInputDeviceName
+        if self.personalVoiceAI.isInstantModelReady && self.personalVoiceAI.isInstantZeroLatencyEnabled {
+            self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
+                ? "⚡🎙️ AI 0s + Mic Apple [\(devName)]... Hãy đọc bài"
+                : "⚡ AI 0s + 6000h [\(devName)]... Hãy đọc bài"
+        } else {
+            self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
+                ? "🎙️ Mic Apple + AI 6000h [\(devName)]... Hãy đọc bài"
+                : "🚀 AI Tiếng Việt 6000h [\(devName)]... Hãy đọc bài"
+        }
+        self.personalVoiceAI.startLiveRecognition(
+            onCardRecognized: { [weak self] label, confidence, distance in
+                DispatchQueue.main.async {
+                    self?.handlePersonalAIRecognizedCard(label: label, confidence: confidence, distance: distance)
+                }
+            },
+            onRejectedNoise: { [weak self] distance, peakRms, reason in
+                let note = String(format: "🛡️ [AI Chặn] %@ (d=%.2f rms=%.4f)", reason, distance, peakRms)
+                self?.voiceService.appendActionLog(note)
+            },
+            onStatusChange: { [weak self] recording, level, status, color, devName in
+                self?.voiceService.syncExternalStatus(
+                    isRecording: recording,
+                    audioLevel: level,
+                    clarityStatus: status,
+                    clarityColor: color,
+                    inputDeviceName: devName
+                )
+            },
+            onError: { [weak self] errorMsg in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    self.voiceBannerText = errorMsg
+                    DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
+                        if self?.isAnyVoiceRecording == false {
+                            self?.voiceBannerText = nil
                         }
                     }
                 }
-            )
-        }
+            }
+        )
     }
 
     private func handlePersonalAIRecognizedCard(label: PersonalVoiceCardLabel, confidence: Int, distance: Float) {
@@ -1428,6 +1662,9 @@ public class GameViewModel: ObservableObject {
         // Ghi lại lịch sử ván đấu (Match History)
         recordMatchToHistory()
         
+        // Đồng bộ Top 3 nhà cao nhất lên Web Server1 tức thì
+        syncTopThreeResultsToServer()
+        
         let leadingCard = pendingLeadingCardForResult
         pendingLeadingCardForResult = nil
         
@@ -1477,6 +1714,39 @@ public class GameViewModel: ObservableObject {
         if history.count > 50 {
             history.removeLast()
         }
+    }
+
+    /// Gửi Top 3 nhà cao nhất sau khi tính bài lên Server1 để hiển thị trực tiếp trên Web
+    private func syncTopThreeResultsToServer() {
+        guard isLiveSyncEnabled || isOnlineRemoteMode else { return }
+        let sorted = players.sorted { lhs, rhs in
+            let lRank = lhs.rankOrder ?? 99
+            let rRank = rhs.rankOrder ?? 99
+            if lRank != rRank { return lRank < rRank }
+            return lhs.score > rhs.score
+        }
+        let topThreePayload: [[String: Any]] = sorted.prefix(3).enumerated().map { idx, player in
+            let cardLabels: [String] = player.cards.map { card in
+                if card.isHidden { return "0" }
+                if card.isRankOnly { return card.rank.displaySymbol }
+                return "\(card.rank.displaySymbol)\(card.suit.rawValue)"
+            }
+            return [
+                "rank": player.rankOrder ?? (idx + 1),
+                "name": player.name,
+                "resultTitle": player.resultTitle,
+                "resultDetail": player.resultDetail,
+                "score": player.score,
+                "cards": cardLabels,
+                "isLung": player.isLung
+            ]
+        }
+        LiveRemoteSocketService.shared.sendRoundResult(
+            gameType: gameType.rawValue,
+            showdownSummary: showdownSummary,
+            topPlayers: topThreePayload,
+            totalPlayers: players.count
+        )
     }
 
     

@@ -51,6 +51,10 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Ứng dụng cần quyền sử dụng microphone để ghi nhận giọng nói tiếng Việt khi nhập liệu số liệu.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

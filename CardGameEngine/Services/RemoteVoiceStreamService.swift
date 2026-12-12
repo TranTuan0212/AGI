@@ -1,0 +1,632 @@
+import Foundation
+import AVFoundation
+import UIKit
+
+/// Chế độ chống ồn cho luồng Mic iPhone -> Server1 Voice AI
+/// - auto: Tự dùng Apple Hardware Voice Isolation nếu đang bật trên mic thân máy; ngược lại dùng Discord DPDFNet 48kHz trên Server1 (tuyệt đối không lọc kép).
+/// - discordServer: Thu 48kHz thô sạch từ phần cứng iPhone (.measurement) để Server1 lọc chuẩn Discord (DPDFNet2 48kHz HR).
+/// - appleHardware: Bật Hardware VPIO + iOS Voice Isolation ngay trên iPhone rồi gửi 16kHz sạch lên Server1 (bypass lọc ồn lần 2 trên Server).
+public enum ServerVoiceDenoiseMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case discordServer = "discord_server"
+    case appleHardware = "apple_hw"
+
+    public var id: String { rawValue }
+
+    public var shortTitle: String {
+        switch self {
+        case .auto: return "Tự động"
+        case .discordServer: return "Discord 48k"
+        case .appleHardware: return "Mic Apple"
+        }
+    }
+
+    public var descriptionVN: String {
+        switch self {
+        case .auto:
+            return "Tự nhận diện: có Tách giọng Apple thì dùng chip Apple; đặt bàn/tai nghe thì tự bật chống ồn Discord 48kHz trên Server1 (0 lọc kép)."
+        case .discordServer:
+            return "Thu 48kHz nguyên bản từ mic iPhone rồi lọc bằng AI chuẩn Discord (DPDFNet2 48kHz) trên Server1. Tốt nhất khi đặt bàn / phòng rất ồn."
+        case .appleHardware:
+            return "Tận dụng 100% chống ồn đa-mic & Tách giọng nói phần cứng của iPhone (VPIO), Server1 chỉ giải mã số không ghép chữ."
+        }
+    }
+}
+
+/// RemoteVoiceStreamService: Dùng iPhone làm Micro chuẩn phần cứng, đẩy audio PCM sạch qua WebSocket binary (/ws/voice)
+/// lên Server1 để xử lý chống ồn chuẩn Discord + giải mã từng số đọc nhanh (0% ghép chữ Apple).
+public class RemoteVoiceStreamService: NSObject, ObservableObject {
+    public static let shared = RemoteVoiceStreamService()
+
+    @Published public var isStreaming: Bool = false
+    @Published public var isConnected: Bool = false
+    @Published public var activeDenoiserTag: String = ""
+    @Published public var statusSummary: String = "Chưa bật Mic Server"
+    @Published public var currentInputDeviceName: String = "📱 Micro thân máy"
+    @Published public var isBluetoothInput: Bool = false
+    @Published public var isAppleVoiceIsolationActive: Bool = false
+    @Published public var appleMicModeName: String = "Tiêu chuẩn"
+
+    @Published public var denoiseMode: ServerVoiceDenoiseMode {
+        didSet {
+            guard oldValue != denoiseMode else { return }
+            UserDefaults.standard.set(denoiseMode.rawValue, forKey: "server1_voice_denoise_mode")
+            if isStreaming {
+                restartStreamingPreservingCallbacks()
+            }
+        }
+    }
+
+    /// Chế độ "Chỉ Làm Mic" (khi dùng 2 máy iPhone: máy này chuyên làm Mic đẩy lên Server1, máy kia chạy App Nhập + Web)
+    @Published public var isMicOnlyMode: Bool {
+        didSet {
+            UserDefaults.standard.set(isMicOnlyMode, forKey: "server1_voice_mic_only_mode")
+        }
+    }
+
+    /// Khóa giọng chủ trên Server (CAM++ tương đương Discord BVC)
+    @Published public var isServerOwnerLockEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(isServerOwnerLockEnabled, forKey: "server1_voice_owner_lock")
+            if isConnected {
+                sendConfigUpdate()
+            }
+        }
+    }
+
+    private let audioQueue = DispatchQueue(label: "com.trantuan.server1.remote_voice_stream", qos: .userInteractive)
+    private var audioEngine: AVAudioEngine?
+    private var isTapInstalled: Bool = false
+    private var audioConverter: AVAudioConverter?
+    private var targetFormat: AVAudioFormat?
+    private var targetSampleRate: Int = 48000
+    private var activeAppleVpio: Bool = false
+    private var pcmStaging = Data()
+    private var chunkByteSize: Int = 1920 // 20ms @ 48kHz Int16 (640 @ 16kHz)
+
+    private var urlSession: URLSession?
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var pingTimer: Timer?
+    private var connectTimeoutWorkItem: DispatchWorkItem?
+    private var sessionID: UUID = UUID()
+    private var activeServerURL: String = ""
+    private var activeToken: String = ""
+    private var activeRoomId: String = ""
+    private var activeSensitivity: String = "balanced"
+    private var hasReceivedReady: Bool = false
+    private var isStoppingIntentionally: Bool = false
+
+    // Callbacks
+    private var onCardRecognized: ((_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int) -> Void)?
+    private var onRejectedNoise: ((_ reason: String, _ rms: Float) -> Void)?
+    private var onStatusChange: ((_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void)?
+    private var onFallbackNeeded: ((_ reason: String) -> Void)?
+
+    private override init() {
+        let savedMode = UserDefaults.standard.string(forKey: "server1_voice_denoise_mode") ?? ServerVoiceDenoiseMode.auto.rawValue
+        self.denoiseMode = ServerVoiceDenoiseMode(rawValue: savedMode) ?? .auto
+        self.isMicOnlyMode = UserDefaults.standard.bool(forKey: "server1_voice_mic_only_mode")
+        self.isServerOwnerLockEnabled = UserDefaults.standard.bool(forKey: "server1_voice_owner_lock")
+        super.init()
+
+        updateAudioInputDevice()
+        refreshAppleMicModeStatus()
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateAudioInputDevice()
+            self?.refreshAppleMicModeStatus()
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshAppleMicModeStatus()
+        }
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            self?.handleAudioSessionInterruption(note)
+        }
+    }
+
+    public var activeDenoiserDisplayName: String {
+        let tag = activeDenoiserTag.lowercased()
+        if tag.contains("dpdfnet8") { return "Discord DPDFNet8 48k" }
+        if tag.contains("dpdfnet") { return "Discord DFNet 48k" }
+        if tag.contains("apple_hw") { return "Mic Apple (VPIO)" }
+        if tag.contains("gtcrn") { return "Server GTCRN 16k" }
+        return denoiseMode.shortTitle
+    }
+
+    public func updateAudioInputDevice() {
+        let audioSession = AVAudioSession.sharedInstance()
+        let name: String
+        var isBT = false
+        if let primary = audioSession.currentRoute.inputs.first {
+            isBT = (primary.portType == .bluetoothHFP || primary.portType == .bluetoothA2DP || primary.portType == .bluetoothLE)
+            name = "\(isBT ? "🎧" : "📱") \(primary.portName)"
+        } else if let avail = audioSession.availableInputs?.first {
+            isBT = (avail.portType == .bluetoothHFP || avail.portType == .bluetoothA2DP || avail.portType == .bluetoothLE)
+            name = "\(isBT ? "🎧" : "📱") \(avail.portName)"
+        } else {
+            name = "📱 Micro thân máy"
+        }
+        DispatchQueue.main.async {
+            self.isBluetoothInput = isBT
+            self.currentInputDeviceName = name
+        }
+    }
+
+    public func refreshAppleMicModeStatus() {
+        let activeMode = AVCaptureDevice.activeMicrophoneMode
+        let preferredMode = AVCaptureDevice.preferredMicrophoneMode
+        let effective: AVCaptureDevice.MicrophoneMode = (activeMode == .voiceIsolation || preferredMode == .voiceIsolation) ? .voiceIsolation : activeMode
+        let isIso = (effective == .voiceIsolation)
+        let label: String
+        switch effective {
+        case .voiceIsolation: label = "Tách giọng nói"
+        case .wideSpectrum: label = "Phổ rộng"
+        case .standard: label = "Tiêu chuẩn"
+        @unknown default: label = "Tiêu chuẩn"
+        }
+        DispatchQueue.main.async {
+            self.isAppleVoiceIsolationActive = isIso
+            self.appleMicModeName = label
+        }
+    }
+
+    public func presentAppleMicrophoneModesUI() {
+        let runUI = {
+            if self.denoiseMode == .discordServer {
+                self.denoiseMode = .appleHardware
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) {
+                    AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+                }
+            } else {
+                AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.refreshAppleMicModeStatus()
+                if self?.isConnected == true { self?.sendConfigUpdate() }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                self?.refreshAppleMicModeStatus()
+                if self?.isConnected == true { self?.sendConfigUpdate() }
+            }
+        }
+        if Thread.isMainThread { runUI() } else { DispatchQueue.main.async(execute: runUI) }
+    }
+
+    public func startStreaming(
+        serverURL: String,
+        token: String,
+        roomId: String,
+        sensitivity: String = "balanced",
+        onCardRecognized: @escaping (_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int) -> Void,
+        onRejectedNoise: @escaping (_ reason: String, _ rms: Float) -> Void,
+        onStatusChange: @escaping (_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void,
+        onFallbackNeeded: @escaping (_ reason: String) -> Void
+    ) {
+        self.activeServerURL = serverURL
+        self.activeToken = token
+        self.activeRoomId = roomId
+        self.activeSensitivity = sensitivity
+        self.onCardRecognized = onCardRecognized
+        self.onRejectedNoise = onRejectedNoise
+        self.onStatusChange = onStatusChange
+        self.onFallbackNeeded = onFallbackNeeded
+
+        startInternal()
+    }
+
+    public func stopStreaming() {
+        isStoppingIntentionally = true
+        sessionID = UUID()
+        connectTimeoutWorkItem?.cancel()
+        connectTimeoutWorkItem = nil
+        pingTimer?.invalidate()
+        pingTimer = nil
+
+        audioQueue.async { [weak self] in
+            self?.teardownAudioEngineOnQueue()
+        }
+
+        teardownWebSocketOnly()
+        DispatchQueue.main.async {
+            self.isStreaming = false
+            self.isConnected = false
+            self.statusSummary = "Đã dừng Mic Server"
+            self.onStatusChange?(false, 0.0, "⚪ Sẵn sàng", "gray", self.currentInputDeviceName)
+        }
+    }
+
+    public func sendResetRound() {
+        sendJSON(["type": "reset_round"])
+    }
+
+    private func restartStreamingPreservingCallbacks() {
+        guard !activeServerURL.isEmpty, !activeToken.isEmpty else { return }
+        startInternal()
+    }
+
+    private func startInternal() {
+        isStoppingIntentionally = false
+        let currentSession = UUID()
+        self.sessionID = currentSession
+        self.hasReceivedReady = false
+        connectTimeoutWorkItem?.cancel()
+        teardownWebSocketOnly()
+
+        refreshAppleMicModeStatus()
+        updateAudioInputDevice()
+
+        // Quyết định bật Apple VPIO hay thu 48kHz thô sạch cho Discord DPDFNet2 trên Server1 (0% lọc kép)
+        let wantAppleVpio: Bool
+        switch denoiseMode {
+        case .appleHardware:
+            wantAppleVpio = true
+        case .discordServer:
+            wantAppleVpio = false
+        case .auto:
+            wantAppleVpio = (isAppleVoiceIsolationActive && !isBluetoothInput)
+        }
+
+        self.activeAppleVpio = wantAppleVpio
+        self.targetSampleRate = wantAppleVpio ? 16000 : 48000
+        self.chunkByteSize = (self.targetSampleRate / 50) * 2 // 20ms Int16 mono: 640B @ 16kHz, 1920B @ 48kHz
+
+        openVoiceWebSocket(session: currentSession, wantAppleVpio: wantAppleVpio)
+
+        audioQueue.async { [weak self] in
+            self?.startAudioCaptureOnQueue(session: currentSession, enableAppleVpio: wantAppleVpio)
+        }
+
+        // Nếu sau 3.8 giây không kết nối được Server Voice Worker -> tự fallback mượt về AI offline trên iPhone!
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self = self, self.sessionID == currentSession, !self.isStoppingIntentionally else { return }
+            if !self.hasReceivedReady {
+                let cb = self.onFallbackNeeded
+                self.stopStreaming()
+                cb?("Server Voice AI không phản hồi sau 3.8s — tự chuyển AI trên máy.")
+            }
+        }
+        connectTimeoutWorkItem = timeoutWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.8, execute: timeoutWork)
+    }
+
+    private func openVoiceWebSocket(session: UUID, wantAppleVpio: Bool) {
+        var wsBase = AppAuthManager.normalizeURL(activeServerURL)
+        if wsBase.hasPrefix("https://") {
+            wsBase = "wss://" + wsBase.dropFirst("https://".count)
+        } else if wsBase.hasPrefix("http://") {
+            wsBase = "ws://" + wsBase.dropFirst("http://".count)
+        }
+
+        var comps = URLComponents(string: "\(wsBase)/ws/voice")
+        comps?.queryItems = [
+            URLQueryItem(name: "token", value: activeToken),
+            URLQueryItem(name: "roomId", value: activeRoomId),
+            URLQueryItem(name: "sampleRate", value: "\(targetSampleRate)"),
+            URLQueryItem(name: "denoiseMode", value: denoiseMode.rawValue),
+            URLQueryItem(name: "appleVoiceIsolation", value: wantAppleVpio ? "true" : "false"),
+            URLQueryItem(name: "isBluetooth", value: isBluetoothInput ? "true" : "false"),
+            URLQueryItem(name: "sensitivity", value: activeSensitivity),
+            URLQueryItem(name: "ownerLock", value: isServerOwnerLockEnabled ? "true" : "false"),
+            URLQueryItem(name: "deviceName", value: currentInputDeviceName)
+        ]
+
+        guard let url = comps?.url else {
+            let cb = onFallbackNeeded
+            stopStreaming()
+            cb?("URL /ws/voice không hợp lệ.")
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 8.0
+        request.setValue("Bearer \(activeToken)", forHTTPHeaderField: "Authorization")
+
+        let urlSess = URLSession(configuration: .default, delegate: nil, delegateQueue: OperationQueue.main)
+        self.urlSession = urlSess
+        let task = urlSess.webSocketTask(with: request)
+        self.webSocketTask = task
+
+        DispatchQueue.main.async {
+            self.isStreaming = true
+            self.isConnected = false
+            self.statusSummary = "Đang kết nối Server1 Voice AI..."
+        }
+
+        task.resume()
+        listenForServerEvents(task: task, session: session)
+
+        pingTimer?.invalidate()
+        pingTimer = Timer.scheduledTimer(withTimeInterval: 12.0, repeats: true) { [weak self] _ in
+            guard let self = self, self.sessionID == session else { return }
+            self.sendJSON(["type": "ping", "t": Int(Date().timeIntervalSince1970 * 1000)])
+        }
+    }
+
+    private func teardownWebSocketOnly() {
+        pingTimer?.invalidate()
+        pingTimer = nil
+        webSocketTask?.cancel(with: .normalClosure, reason: nil)
+        webSocketTask = nil
+        urlSession?.invalidateAndCancel()
+        urlSession = nil
+    }
+
+    private func listenForServerEvents(task: URLSessionWebSocketTask, session: UUID) {
+        task.receive { [weak self] result in
+            guard let self = self, self.sessionID == session, !self.isStoppingIntentionally, self.webSocketTask === task else { return }
+
+            switch result {
+            case .failure(let error):
+                let cb = self.onFallbackNeeded
+                self.stopStreaming()
+                cb?("Mất nối Server Voice AI (\(error.localizedDescription)) — tự chuyển AI offline.")
+            case .success(let message):
+                var textPayload: String? = nil
+                switch message {
+                case .string(let s): textPayload = s
+                case .data(let d): textPayload = String(data: d, encoding: .utf8)
+                @unknown default: break
+                }
+                if let text = textPayload {
+                    self.handleServerJSON(text, session: session)
+                }
+                self.listenForServerEvents(task: task, session: session)
+            }
+        }
+    }
+
+    private func handleServerJSON(_ text: String, session: UUID) {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            return
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.sessionID == session else { return }
+
+            switch type {
+            case "ready", "config_ack":
+                self.hasReceivedReady = true
+                self.connectTimeoutWorkItem?.cancel()
+                self.connectTimeoutWorkItem = nil
+                self.isConnected = true
+                let denoiser = (json["activeDenoiser"] as? String) ?? self.denoiseMode.rawValue
+                self.activeDenoiserTag = denoiser
+                self.statusSummary = "🟢 Server1 • \(self.activeDenoiserDisplayName)"
+                self.onStatusChange?(true, 0.05, "🟢 \(self.activeDenoiserDisplayName)", "green", self.currentInputDeviceName)
+
+            case "telemetry":
+                let rms = Float((json["rms"] as? Double) ?? 0.0)
+                let level = min(1.0, max(0.0, rms * 10.0))
+                let clarity = (json["clarity"] as? String) ?? "🟢 Đang nghe"
+                let color = (json["clarityColor"] as? String) ?? "green"
+                if let denoiser = json["activeDenoiser"] as? String, !denoiser.isEmpty {
+                    self.activeDenoiserTag = denoiser
+                }
+                self.onStatusChange?(true, level, clarity, color, self.currentInputDeviceName)
+
+            case "card":
+                let cardVal = (json["cardValue"] as? String) ?? ""
+                let display = (json["display"] as? String) ?? cardVal
+                let rawWord = (json["rawWord"] as? String) ?? display
+                let conf = (json["confidence"] as? Int) ?? 95
+                let sourceTag = (json["sourceTag"] as? String) ?? "server"
+                let latMs = (json["latencyMs"] as? Double) ?? 0.0
+                let seq = (json["seq"] as? Int) ?? 0
+                if !cardVal.isEmpty {
+                    self.onCardRecognized?(cardVal, display, rawWord, conf, sourceTag, latMs, seq)
+                }
+
+            case "rejected":
+                let reason = (json["reason"] as? String) ?? "Đã chặn tạp âm"
+                let rms = Float((json["rms"] as? Double) ?? 0.0)
+                self.onRejectedNoise?(reason, rms)
+
+            case "error":
+                let msg = (json["message"] as? String) ?? "Server Voice AI lỗi"
+                let cb = self.onFallbackNeeded
+                self.stopStreaming()
+                cb?(msg)
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func sendJSON(_ dict: [String: Any]) {
+        guard let task = webSocketTask,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let str = String(data: data, encoding: .utf8) else {
+            return
+        }
+        task.send(.string(str)) { _ in }
+    }
+
+    private func sendConfigUpdate() {
+        sendJSON([
+            "type": "config",
+            "sampleRate": targetSampleRate,
+            "denoiseMode": denoiseMode.rawValue,
+            "appleVoiceIsolation": activeAppleVpio,
+            "isBluetooth": isBluetoothInput,
+            "sensitivity": activeSensitivity,
+            "ownerLock": isServerOwnerLockEnabled
+        ])
+    }
+
+    private func sendBinaryPCM(_ chunk: Data, session: UUID) {
+        guard !isStoppingIntentionally, sessionID == session, let task = webSocketTask else { return }
+        task.send(.data(chunk)) { _ in }
+    }
+
+    // MARK: - CoreAudio / AVAudioEngine Hardware Capture
+    private func startAudioCaptureOnQueue(session: UUID, enableAppleVpio: Bool) {
+        teardownAudioEngineOnQueue()
+        pcmStaging.removeAll(keepingCapacity: true)
+
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            // Chế độ Apple HW: .voiceChat + VPIO (kích hoạt đa-mic beamforming & Voice Isolation)
+            // Chế độ Discord Server 48kHz: .measurement (âm thanh sạch nguyên bản từ phần cứng mic iPhone, không bị iOS bóp dải tần trước khi gửi cho DPDFNet2 48kHz)
+            let mode: AVAudioSession.Mode = enableAppleVpio ? .voiceChat : .measurement
+            try audioSession.setCategory(.playAndRecord, mode: mode, options: [.defaultToSpeaker, .allowBluetooth])
+            try? audioSession.setPreferredSampleRate(48000.0)
+            try? audioSession.setPreferredIOBufferDuration(0.01)
+            try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
+
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+
+            // BẮT BUỘC gọi setVoiceProcessingEnabled TRƯỚC inputNode.outputFormat(forBus: 0) (xem DEBUG_LOG.md)
+            var vpioActiveNow = false
+            if enableAppleVpio {
+                do {
+                    try inputNode.setVoiceProcessingEnabled(true)
+                    inputNode.isVoiceProcessingBypassed = false
+                    inputNode.isVoiceProcessingAGCEnabled = true
+                    if #available(iOS 17.0, *) {
+                        var duckingConfig = AVAudioVoiceProcessingOtherAudioDuckingConfiguration()
+                        duckingConfig.duckingLevel = .min
+                        inputNode.voiceProcessingOtherAudioDuckingConfiguration = duckingConfig
+                    }
+                    vpioActiveNow = true
+                } catch {
+                    vpioActiveNow = false
+                }
+            }
+
+            let hwFormat = inputNode.outputFormat(forBus: 0)
+            guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+                throw NSError(domain: "RemoteVoiceStream", code: -1, userInfo: [NSLocalizedDescriptionKey: "Định dạng micro không hợp lệ"])
+            }
+
+            guard let dstFormat = AVAudioFormat(
+                commonFormat: .pcmFormatInt16,
+                sampleRate: Double(targetSampleRate),
+                channels: 1,
+                interleaved: true
+            ), let converter = AVAudioConverter(from: hwFormat, to: dstFormat) else {
+                throw NSError(domain: "RemoteVoiceStream", code: -2, userInfo: [NSLocalizedDescriptionKey: "Không khởi tạo được bộ chuyển đổi PCM"])
+            }
+
+            self.targetFormat = dstFormat
+            self.audioConverter = converter
+            self.audioEngine = engine
+            self.activeAppleVpio = vpioActiveNow
+
+            let tapBufferSize: AVAudioFrameCount = (hwFormat.sampleRate > 24000) ? 960 : 320
+            inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: hwFormat) { [weak self] buffer, _ in
+                self?.handleTapBuffer(buffer, session: session)
+            }
+            self.isTapInstalled = true
+
+            engine.prepare()
+            try engine.start()
+
+            DispatchQueue.main.async {
+                self.updateAudioInputDevice()
+                self.refreshAppleMicModeStatus()
+            }
+        } catch {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.sessionID == session else { return }
+                let cb = self.onFallbackNeeded
+                self.stopStreaming()
+                cb?("Lỗi mở Micro iPhone: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func teardownAudioEngineOnQueue() {
+        if let engine = audioEngine {
+            if isTapInstalled {
+                engine.inputNode.removeTap(onBus: 0)
+                isTapInstalled = false
+            }
+            if engine.isRunning {
+                engine.stop()
+            }
+            engine.reset()
+        }
+        audioEngine = nil
+        audioConverter = nil
+        targetFormat = nil
+        pcmStaging.removeAll(keepingCapacity: false)
+    }
+
+    private func handleTapBuffer(_ buffer: AVAudioPCMBuffer, session: UUID) {
+        audioQueue.async { [weak self] in
+            guard let self = self,
+                  self.sessionID == session,
+                  !self.isStoppingIntentionally,
+                  let converter = self.audioConverter,
+                  let dstFormat = self.targetFormat else {
+                return
+            }
+
+            let ratio = dstFormat.sampleRate / max(1.0, buffer.format.sampleRate)
+            let outCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+            guard let outBuf = AVAudioPCMBuffer(pcmFormat: dstFormat, frameCapacity: outCapacity) else {
+                return
+            }
+
+            var didSupply = false
+            var convError: NSError? = nil
+            let status = converter.convert(to: outBuf, error: &convError) { _, outStatus in
+                if didSupply {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                didSupply = true
+                outStatus.pointee = .haveData
+                return buffer
+            }
+
+            guard status != .error, convError == nil, outBuf.frameLength > 0,
+                  let int16Ptr = outBuf.int16ChannelData?[0] else {
+                return
+            }
+
+            let byteCount = Int(outBuf.frameLength) * MemoryLayout<Int16>.size
+            let chunkData = Data(bytes: int16Ptr, count: byteCount)
+            self.pcmStaging.append(chunkData)
+
+            while self.pcmStaging.count >= self.chunkByteSize {
+                let packet = self.pcmStaging.prefix(self.chunkByteSize)
+                self.pcmStaging.removeFirst(self.chunkByteSize)
+                self.sendBinaryPCM(Data(packet), session: session)
+            }
+        }
+    }
+
+    private func handleAudioSessionInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeRaw = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else {
+            return
+        }
+        if type == .ended {
+            let optionsRaw = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            let options = AVAudioSession.InterruptionOptions(rawValue: optionsRaw)
+            if options.contains(.shouldResume) && isStreaming && !isStoppingIntentionally {
+                restartStreamingPreservingCallbacks()
+            }
+        }
+    }
+}

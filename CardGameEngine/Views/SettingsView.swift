@@ -163,7 +163,56 @@ public struct SettingsView: View {
                 }
                 
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("Chế Độ Giọng Nói (⚡ AI 0s + AI 6000h)")) {
+                    Section(header: Text("☁️ Mic iPhone -> Server1 AI (Chống ồn Discord & Apple)")) {
+                        Toggle("☁️ Dùng Server1 xử lý giọng nói (Không ghép chữ)", isOn: $viewModel.useServerVoiceAI)
+
+                        if viewModel.useServerVoiceAI {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Chế độ chống ồn Mic iPhone")
+                                    .font(.subheadline)
+                                Picker("Chế độ chống ồn", selection: $viewModel.remoteVoiceStream.denoiseMode) {
+                                    ForEach(ServerVoiceDenoiseMode.allCases) { mode in
+                                        Text(mode.shortTitle).tag(mode)
+                                    }
+                                }
+                                .pickerStyle(SegmentedPickerStyle())
+                                Text(viewModel.remoteVoiceStream.denoiseMode.descriptionVN)
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 2)
+
+                            HStack {
+                                Text("Mic iOS: \(viewModel.remoteVoiceStream.appleMicModeName)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(viewModel.remoteVoiceStream.isAppleVoiceIsolationActive ? .green : .orange)
+                                Spacer()
+                                Button(action: {
+                                    viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: false)
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "slider.horizontal.3")
+                                        Text("Chọn Tách giọng")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+
+                            Toggle("🎙️ Chế độ Chỉ Làm Mic (dùng cho máy iPhone thứ 2)", isOn: $viewModel.remoteVoiceStream.isMicOnlyMode)
+                        }
+
+                        Text("iPhone thu âm sạch (Apple Voice Isolation hoặc 48kHz nguyên bản) đẩy lên Server1 lọc chuẩn Discord (DPDFNet2 48kHz) và tách từng số rời không ghép chữ. Tự động đồng bộ số & Top 3 nhà cao nhất lên Web Server1; tự chuyển AI offline nếu mất mạng.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+
+                    Section(header: Text("Chế Độ Giọng Nói Offline (⚡ AI 0s + AI 6000h)")) {
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
                     
                     if viewModel.personalVoiceAI.isInstantModelReady {
