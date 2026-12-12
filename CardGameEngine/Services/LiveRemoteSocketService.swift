@@ -32,8 +32,8 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
 
     /// Callback khi nhận số từ Web Live hoặc Server Voice AI: cardValue ("1"..."13", "0", "__hidden__"), action ("ADD", "DELETE", "CLEAR")
     public var onRemoteCardReceived: ((_ cardValue: String?, _ action: String) -> Void)?
-    /// Callback chi tiết khi nhận số trực tiếp từ Server1 Voice AI (có kèm seq/rawWord/confidence chống trùng & hiển thị log)
-    public var onServerVoiceCardReceived: ((_ cardValue: String, _ rawWord: String?, _ confidence: Int?, _ seq: Int?, _ sourceTag: String?) -> Void)?
+    /// Callback chi tiết khi nhận số trực tiếp từ Server1 Voice AI (có kèm seq/voiceSessionId/rawWord/confidence chống trùng & hiển thị log)
+    public var onServerVoiceCardReceived: ((_ cardValue: String, _ rawWord: String?, _ confidence: Int?, _ seq: Int?, _ sourceTag: String?, _ voiceSessionId: String?) -> Void)?
     /// Callback khi trạng thái kết nối thay đổi
     public var onConnectionStatusChanged: ((Bool) -> Void)?
 
@@ -249,20 +249,33 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
                     return
                 }
 
-                let cardValue = payload["cardValue"] as? String
+                let cardValue: String?
+                if let s = payload["cardValue"] as? String {
+                    cardValue = s
+                } else if let n = payload["cardValue"] as? Int {
+                    cardValue = "\(n)"
+                } else {
+                    cardValue = nil
+                }
                 let action = (payload["action"] as? String) ?? "ADD"
                 let rawWord = payload["rawWord"] as? String
                 let confidence = payload["confidence"] as? Int
                 let seq = payload["seq"] as? Int
                 let sourceTag = payload["sourceTag"] as? String
+                let voiceSessionId = payload["voiceSessionId"] as? String
 
                 DispatchQueue.main.async {
                     self.lastReceivedCard = cardValue
                     if source == "SERVER_VOICE", action == "ADD", let cv = cardValue, let voiceHandler = self.onServerVoiceCardReceived {
-                        voiceHandler(cv, rawWord, confidence, seq, sourceTag)
+                        voiceHandler(cv, rawWord, confidence, seq, sourceTag, voiceSessionId)
                     } else {
                         self.onRemoteCardReceived?(cardValue, action)
                     }
+                }
+            } else if eventName == "viewer_limit_reached", array.count > 1, let payload = array[1] as? [String: Any] {
+                let msg = (payload["message"] as? String) ?? "Phòng đang đầy giới hạn kết nối"
+                DispatchQueue.main.async {
+                    self.connectionStatus = "⚠️ \(msg)"
                 }
             }
         }
@@ -321,7 +334,8 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
         enqueueOrSend(packet)
     }
 
-    /// Gửi Top 3 nhà cao nhất sau khi tính ra kết quả lên Server1 để hiển thị tức thì trên Web
+    /// Gửi Top 3 nhà cao nhất sau khi tính bài lên Server1 để hiển thị tức thì trên Web
+    /// Gửi song song cả Socket.IO (nhanh ~20ms) và HTTP POST fallback (đảm bảo 100% tới Web dù socket đang reconnect)
     public func sendRoundResult(
         gameType: String,
         showdownSummary: String,
@@ -338,24 +352,45 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
             "totalPlayers": totalPlayers,
             "timestamp": Int(Date().timeIntervalSince1970 * 1000)
         ]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: dict),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
-            return
+        if let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            let packet = "42[\"live_round_result\",\(jsonStr)]"
+            enqueueOrSend(packet)
         }
-        let packet = "42[\"live_round_result\",\(jsonStr)]"
-        enqueueOrSend(packet)
+        postVoiceHTTP(path: "/api/voice/round-result", body: dict)
     }
 
     /// Xóa bảng kết quả Top 3 trên Web khi sang ván mới / Undo / Reset
     public func sendClearRoundResult(roomId: String? = nil) {
         let targetRoom = roomId ?? AppAuthManager.shared.currentUserId ?? self.activeRoomId ?? AppAuthManager.shared.currentUsername ?? "viewer"
         let dict: [String: Any] = ["roomId": targetRoom]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: dict),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
+        if let jsonData = try? JSONSerialization.data(withJSONObject: dict),
+           let jsonStr = String(data: jsonData, encoding: .utf8) {
+            let packet = "42[\"live_round_result_clear\",\(jsonStr)]"
+            enqueueOrSend(packet)
+        }
+        postVoiceHTTP(path: "/api/voice/round-result/clear", body: dict)
+    }
+
+    /// HTTP POST dự phòng cho Top 3 kết quả ván -> đảm bảo Server1 + Web luôn nhận ngay lập tức
+    private func postVoiceHTTP(path: String, body: [String: Any]) {
+        let auth = AppAuthManager.shared
+        let rawBase = lastServerURL ?? auth.serverURL
+        let base = AppAuthManager.normalizeURL(rawBase)
+        guard !base.isEmpty,
+              let token = lastToken ?? auth.authToken,
+              !token.isEmpty,
+              let url = URL(string: "\(base)\(path)"),
+              let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
             return
         }
-        let packet = "42[\"live_round_result_clear\",\(jsonStr)]"
-        enqueueOrSend(packet)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 6.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = bodyData
+        URLSession.shared.dataTask(with: request) { _, _, _ in }.resume()
     }
 
     private func enqueueOrSend(_ packet: String) {

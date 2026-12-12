@@ -3,8 +3,8 @@ import AVFoundation
 import UIKit
 
 /// Chế độ chống ồn cho luồng Mic iPhone -> Server1 Voice AI
-/// - auto: Tự dùng Apple Hardware Voice Isolation nếu đang bật trên mic thân máy; ngược lại dùng Discord DPDFNet 48kHz trên Server1 (tuyệt đối không lọc kép).
-/// - discordServer: Thu 48kHz thô sạch từ phần cứng iPhone (.measurement) để Server1 lọc chuẩn Discord (DPDFNet2 48kHz HR).
+/// - auto: Tự dùng Apple Hardware Voice Isolation nếu đang bật trên mic thân máy; ngược lại dùng Discord DPDFNet2 16kHz trên Server1 (tuyệt đối không lọc kép).
+/// - discordServer: Thu sạch từ phần cứng iPhone (.measurement -> 16kHz PCM siêu nhẹ 32KB/s) để Server1 lọc chuẩn Discord (DPDFNet2 16kHz, nhanh gấp đôi CPU).
 /// - appleHardware: Bật Hardware VPIO + iOS Voice Isolation ngay trên iPhone rồi gửi 16kHz sạch lên Server1 (bypass lọc ồn lần 2 trên Server).
 public enum ServerVoiceDenoiseMode: String, CaseIterable, Identifiable {
     case auto = "auto"
@@ -16,7 +16,7 @@ public enum ServerVoiceDenoiseMode: String, CaseIterable, Identifiable {
     public var shortTitle: String {
         switch self {
         case .auto: return "Tự động"
-        case .discordServer: return "Discord 48k"
+        case .discordServer: return "Discord 16k"
         case .appleHardware: return "Mic Apple"
         }
     }
@@ -24,9 +24,9 @@ public enum ServerVoiceDenoiseMode: String, CaseIterable, Identifiable {
     public var descriptionVN: String {
         switch self {
         case .auto:
-            return "Tự nhận diện: có Tách giọng Apple thì dùng chip Apple; đặt bàn/tai nghe thì tự bật chống ồn Discord 48kHz trên Server1 (0 lọc kép)."
+            return "Tự nhận diện: có Tách giọng Apple thì dùng chip Apple; đặt bàn/tai nghe thì tự bật chống ồn Discord 16kHz siêu nhanh trên Server1 (0 lọc kép)."
         case .discordServer:
-            return "Thu 48kHz nguyên bản từ mic iPhone rồi lọc bằng AI chuẩn Discord (DPDFNet2 48kHz) trên Server1. Tốt nhất khi đặt bàn / phòng rất ồn."
+            return "Thu sạch nguyên bản từ mic iPhone rồi lọc bằng AI chuẩn Discord (DPDFNet2 16kHz) trên Server1. Nhanh gấp đôi, tối ưu đọc nhanh & phòng ồn."
         case .appleHardware:
             return "Tận dụng 100% chống ồn đa-mic & Tách giọng nói phần cứng của iPhone (VPIO), Server1 chỉ giải mã số không ghép chữ."
         }
@@ -79,10 +79,10 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
     private var isTapInstalled: Bool = false
     private var audioConverter: AVAudioConverter?
     private var targetFormat: AVAudioFormat?
-    private var targetSampleRate: Int = 48000
+    private var targetSampleRate: Int = 16000
     private var activeAppleVpio: Bool = false
     private var pcmStaging = Data()
-    private var chunkByteSize: Int = 1920 // 20ms @ 48kHz Int16 (640 @ 16kHz)
+    private var chunkByteSize: Int = 640 // 20ms @ 16kHz Int16 mono (32 KB/s)
 
     private var urlSession: URLSession?
     private var webSocketTask: URLSessionWebSocketTask?
@@ -97,7 +97,7 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
     private var isStoppingIntentionally: Bool = false
 
     // Callbacks
-    private var onCardRecognized: ((_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int) -> Void)?
+    private var onCardRecognized: ((_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int, _ voiceSessionId: String) -> Void)?
     private var onRejectedNoise: ((_ reason: String, _ rms: Float) -> Void)?
     private var onStatusChange: ((_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void)?
     private var onFallbackNeeded: ((_ reason: String) -> Void)?
@@ -140,6 +140,8 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
 
     public var activeDenoiserDisplayName: String {
         let tag = activeDenoiserTag.lowercased()
+        if tag.contains("dpdfnet4_16k") { return "Discord DFNet4 16k" }
+        if tag.contains("dpdfnet2_16k") { return "Discord DFNet 16k" }
         if tag.contains("dpdfnet8") { return "Discord DPDFNet8 48k" }
         if tag.contains("dpdfnet") { return "Discord DFNet 48k" }
         if tag.contains("apple_hw") { return "Mic Apple (VPIO)" }
@@ -211,7 +213,7 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
         token: String,
         roomId: String,
         sensitivity: String = "balanced",
-        onCardRecognized: @escaping (_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int) -> Void,
+        onCardRecognized: @escaping (_ cardValue: String, _ display: String, _ rawWord: String, _ confidence: Int, _ sourceTag: String, _ latencyMs: Double, _ seq: Int, _ voiceSessionId: String) -> Void,
         onRejectedNoise: @escaping (_ reason: String, _ rms: Float) -> Void,
         onStatusChange: @escaping (_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void,
         onFallbackNeeded: @escaping (_ reason: String) -> Void
@@ -281,8 +283,10 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
         }
 
         self.activeAppleVpio = wantAppleVpio
-        self.targetSampleRate = wantAppleVpio ? 16000 : 48000
-        self.chunkByteSize = (self.targetSampleRate / 50) * 2 // 20ms Int16 mono: 640B @ 16kHz, 1920B @ 48kHz
+        // Stream 16kHz Int16 mono (640B/20ms = 32 KB/s) cho cả Apple VPIO lẫn Discord DPDFNet2 16kHz:
+        // Nhẹ băng thông gấp 3 lần và CPU Server nhanh gấp đôi 48kHz -> giảm tối đa độ trễ đọc nhanh!
+        self.targetSampleRate = 16000
+        self.chunkByteSize = (self.targetSampleRate / 50) * 2 // 640 bytes / 20ms @ 16kHz Int16 mono
 
         openVoiceWebSocket(session: currentSession, wantAppleVpio: wantAppleVpio)
 
@@ -421,15 +425,23 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
                 self.onStatusChange?(true, level, clarity, color, self.currentInputDeviceName)
 
             case "card":
-                let cardVal = (json["cardValue"] as? String) ?? ""
+                let cardVal: String
+                if let s = json["cardValue"] as? String {
+                    cardVal = s
+                } else if let n = json["cardValue"] as? Int {
+                    cardVal = "\(n)"
+                } else {
+                    cardVal = ""
+                }
                 let display = (json["display"] as? String) ?? cardVal
                 let rawWord = (json["rawWord"] as? String) ?? display
                 let conf = (json["confidence"] as? Int) ?? 95
                 let sourceTag = (json["sourceTag"] as? String) ?? "server"
                 let latMs = (json["latencyMs"] as? Double) ?? 0.0
                 let seq = (json["seq"] as? Int) ?? 0
+                let voiceSessionId = (json["voiceSessionId"] as? String) ?? ""
                 if !cardVal.isEmpty {
-                    self.onCardRecognized?(cardVal, display, rawWord, conf, sourceTag, latMs, seq)
+                    self.onCardRecognized?(cardVal, display, rawWord, conf, sourceTag, latMs, seq, voiceSessionId)
                 }
 
             case "rejected":

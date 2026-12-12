@@ -79,8 +79,8 @@ public class GameViewModel: ObservableObject {
         }
     }
 
-    // Chống trùng gói khi cùng 1 máy iPhone nhận đồng thời qua /ws/voice và Socket.IO
-    private var recentServerVoiceSeqs: Set<Int> = []
+    // Chống trùng gói khi cùng 1 máy iPhone nhận đồng thời qua /ws/voice và Socket.IO (keyed theo voiceSessionId:seq để không bao giờ nuốt lá sau reconnect)
+    private var recentServerVoiceKeys: Set<String> = []
     private var lastServerVoiceCardStamp: (value: String, time: CFAbsoluteTime)? = nil
     
     // Chỉ sử dụng AI Tự Train / Server AI (đã tắt hoàn toàn Apple Speech ghép chữ)
@@ -276,7 +276,7 @@ public class GameViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                if self.isLiveSyncEnabled || self.isOnlineRemoteMode {
+                if self.isLiveSyncEnabled || self.isOnlineRemoteMode || self.useServerVoiceAI {
                     self.startRemoteSocketConnection()
                 }
             }
@@ -294,7 +294,7 @@ public class GameViewModel: ObservableObject {
                 self.voiceBannerText = "🔒 Bản quyền giọng nói không còn hiệu lực trên máy chủ."
             }
             .store(in: &cancellables)
-        if self.isLiveSyncEnabled {
+        if self.isLiveSyncEnabled || self.useServerVoiceAI {
             startLiveSyncSession()
         }
     }
@@ -388,7 +388,7 @@ public class GameViewModel: ObservableObject {
         lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
-        recentServerVoiceSeqs.removeAll()
+        recentServerVoiceKeys.removeAll()
         lastServerVoiceCardStamp = nil
         if remoteVoiceStream.isConnected {
             remoteVoiceStream.sendResetRound()
@@ -399,7 +399,7 @@ public class GameViewModel: ObservableObject {
                 self?.autoStartVoiceForNewRound()
             }
         }
-        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode || useServerVoiceAI) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
             LiveRemoteSocketService.shared.sendClearRoundResult()
         }
@@ -438,7 +438,7 @@ public class GameViewModel: ObservableObject {
         lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
-        recentServerVoiceSeqs.removeAll()
+        recentServerVoiceKeys.removeAll()
         lastServerVoiceCardStamp = nil
         if remoteVoiceStream.isConnected {
             remoteVoiceStream.sendResetRound()
@@ -449,7 +449,7 @@ public class GameViewModel: ObservableObject {
                 self?.autoStartVoiceForNewRound()
             }
         }
-        if isLiveSyncEnabled || isOnlineRemoteMode {
+        if isLiveSyncEnabled || isOnlineRemoteMode || useServerVoiceAI {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
             LiveRemoteSocketService.shared.sendClearRoundResult()
         }
@@ -903,15 +903,16 @@ public class GameViewModel: ObservableObject {
                 self.processRemoteCardInput(cardVal)
             }
         }
-        LiveRemoteSocketService.shared.onServerVoiceCardReceived = { [weak self] cardValue, rawWord, confidence, seq, sourceTag in
-            guard let self = self, self.isOnlineRemoteMode || self.isLiveSyncEnabled else { return }
+        LiveRemoteSocketService.shared.onServerVoiceCardReceived = { [weak self] cardValue, rawWord, confidence, seq, sourceTag, voiceSessionId in
+            guard let self = self, self.isOnlineRemoteMode || self.isLiveSyncEnabled || self.useServerVoiceAI else { return }
             self.handleIncomingServerVoiceCard(
                 cardValue: cardValue,
                 rawWord: rawWord,
                 confidence: confidence ?? 95,
                 seq: seq ?? 0,
                 sourceTag: sourceTag ?? "server",
-                latencyMs: nil
+                latencyMs: nil,
+                voiceSessionId: voiceSessionId ?? ""
             )
         }
         LiveRemoteSocketService.shared.onConnectionStatusChanged = { [weak self] connected in
@@ -929,29 +930,39 @@ public class GameViewModel: ObservableObject {
 
     public func processRemoteCardInput(_ rawValue: String) {
         let clean = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let upper = clean.uppercased()
         if clean == "0" || clean == "__hidden__" {
             onHiddenCardTapped(isFromRemote: true)
-        } else if let num = Int(clean) {
-            let rank: Rank?
-            switch num {
-            case 1: rank = .ace
-            case 2: rank = .two
-            case 3: rank = .three
-            case 4: rank = .four
-            case 5: rank = .five
-            case 6: rank = .six
-            case 7: rank = .seven
-            case 8: rank = .eight
-            case 9: rank = .nine
-            case 10: rank = .ten
-            case 11: rank = .jack
-            case 12: rank = .queen
-            case 13: rank = .king
-            default: rank = nil
+            return
+        }
+        var rank: Rank? = nil
+        switch upper {
+        case "A": rank = .ace
+        case "J": rank = .jack
+        case "Q": rank = .queen
+        case "K": rank = .king
+        default:
+            if let num = Int(clean) {
+                switch num {
+                case 1: rank = .ace
+                case 2: rank = .two
+                case 3: rank = .three
+                case 4: rank = .four
+                case 5: rank = .five
+                case 6: rank = .six
+                case 7: rank = .seven
+                case 8: rank = .eight
+                case 9: rank = .nine
+                case 10: rank = .ten
+                case 11: rank = .jack
+                case 12: rank = .queen
+                case 13: rank = .king
+                default: rank = nil
+                }
             }
-            if let r = rank {
-                onRankTapped(r, isFromRemote: true)
-            }
+        }
+        if let r = rank {
+            onRankTapped(r, isFromRemote: true)
         }
     }
 
@@ -961,7 +972,8 @@ public class GameViewModel: ObservableObject {
         confidence: Int,
         seq: Int,
         sourceTag: String,
-        latencyMs: Double?
+        latencyMs: Double?,
+        voiceSessionId: String = ""
     ) {
         // Chế độ "Chỉ làm Mic" (2 máy iPhone): máy này chỉ đẩy Mic lên Server1, không tự nạp bài cục bộ
         if remoteVoiceStream.isStreaming && remoteVoiceStream.isMicOnlyMode {
@@ -971,15 +983,18 @@ public class GameViewModel: ObservableObject {
             return
         }
 
-        // Khử trùng lặp khi cùng 1 máy iPhone nhận song song từ /ws/voice và Socket.IO
+        // Khử trùng lặp chuẩn bằng (voiceSessionId + seq):
+        // - Cùng 1 máy nhận song song từ /ws/voice và Socket.IO -> trùng key -> chặn lặp 100%
+        // - Mic kết nối lại / ván mới / 2 máy iPhone -> voiceSessionId mới -> KHÔNG bao giờ nuốt lá 1, 2, 3!
         if seq > 0 {
-            if recentServerVoiceSeqs.contains(seq) {
+            let dedupKey = "\(voiceSessionId):\(seq)"
+            if recentServerVoiceKeys.contains(dedupKey) {
                 return
             }
-            recentServerVoiceSeqs.insert(seq)
-            if recentServerVoiceSeqs.count > 120 {
-                recentServerVoiceSeqs.removeAll()
-                recentServerVoiceSeqs.insert(seq)
+            recentServerVoiceKeys.insert(dedupKey)
+            if recentServerVoiceKeys.count > 240 {
+                recentServerVoiceKeys.removeAll()
+                recentServerVoiceKeys.insert(dedupKey)
             }
         } else {
             let now = CFAbsoluteTimeGetCurrent()
@@ -1121,11 +1136,13 @@ public class GameViewModel: ObservableObject {
         }
 
         // Đảm bảo Socket.IO phòng đang nối để đồng bộ Web & Top 3
-        if isLiveSyncEnabled || isOnlineRemoteMode {
+        if LiveRemoteSocketService.shared.onServerVoiceCardReceived == nil {
+            startRemoteSocketConnection()
+        } else if isLiveSyncEnabled || isOnlineRemoteMode || useServerVoiceAI {
             LiveRemoteSocketService.shared.reconnectIfNeeded()
         }
 
-        recentServerVoiceSeqs.removeAll()
+        recentServerVoiceKeys.removeAll()
         let modeTitle = remoteVoiceStream.denoiseMode.shortTitle
         let rolePrefix = remoteVoiceStream.isMicOnlyMode ? "🎙️ Mic rời -> Server1" : "☁️ Mic iPhone -> Server1"
         self.voiceBannerText = "\(rolePrefix) [\(modeTitle)]... Hãy đọc bài"
@@ -1135,14 +1152,15 @@ public class GameViewModel: ObservableObject {
             token: token,
             roomId: targetRoom,
             sensitivity: sensStr,
-            onCardRecognized: { [weak self] cardVal, _, rawWord, conf, sourceTag, latMs, seq in
+            onCardRecognized: { [weak self] cardVal, _, rawWord, conf, sourceTag, latMs, seq, voiceSessionId in
                 self?.handleIncomingServerVoiceCard(
                     cardValue: cardVal,
                     rawWord: rawWord,
                     confidence: conf,
                     seq: seq,
                     sourceTag: sourceTag,
-                    latencyMs: latMs
+                    latencyMs: latMs,
+                    voiceSessionId: voiceSessionId
                 )
             },
             onRejectedNoise: { [weak self] reason, rms in
@@ -1718,7 +1736,8 @@ public class GameViewModel: ObservableObject {
 
     /// Gửi Top 3 nhà cao nhất sau khi tính bài lên Server1 để hiển thị trực tiếp trên Web
     private func syncTopThreeResultsToServer() {
-        guard isLiveSyncEnabled || isOnlineRemoteMode else { return }
+        guard AppAuthManager.shared.isAuthenticated,
+              (isLiveSyncEnabled || isOnlineRemoteMode || useServerVoiceAI) else { return }
         let sorted = players.sorted { lhs, rhs in
             let lRank = lhs.rankOrder ?? 99
             let rRank = rhs.rankOrder ?? 99
