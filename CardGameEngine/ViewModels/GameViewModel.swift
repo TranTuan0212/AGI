@@ -99,6 +99,7 @@ public class GameViewModel: ObservableObject {
     // Chống trùng gói khi cùng 1 máy iPhone nhận đồng thời qua /ws/voice và Socket.IO (keyed theo voiceSessionId:seq để không bao giờ nuốt lá sau reconnect)
     private var recentServerVoiceKeys: Set<String> = []
     private var lastServerVoiceCardStamp: (value: String, time: CFAbsoluteTime)? = nil
+    private var lastServerVoiceSessionAndCard: (sessionId: String, cardValue: String, time: CFAbsoluteTime)? = nil
     
     // Chỉ sử dụng AI Tự Train / Server AI (đã tắt hoàn toàn Apple Speech ghép chữ)
     public var usePersonalTrainedAI: Bool { true }
@@ -609,7 +610,7 @@ public class GameViewModel: ObservableObject {
     }
     
     // Handle card click
-    public func onCardTapped(_ card: Card) {
+    public func onCardTapped(_ card: Card, isFromRemote: Bool = false) {
         // If already selected, do NOT remove from keypad! (Users must tap the card on the player's mat to remove)
         if cardOwner(card) != nil {
             return
@@ -625,6 +626,9 @@ public class GameViewModel: ObservableObject {
             isSelectingCommunity = communityCards.count < commTargetCount
             if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
                 triggerCardEnteredFeedback(card: added)
+                if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+                    syncSingleCardToWeb(added)
+                }
             }
             if isReadyToCalculate {
                 calculateResults()
@@ -712,7 +716,7 @@ public class GameViewModel: ObservableObject {
         
         if actionHistory.count > historyCountBefore, let added = actionHistory.last?.card {
             triggerCardEnteredFeedback(card: added)
-            if isLiveSyncEnabled || isOnlineRemoteMode {
+            if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
                 syncSingleCardToWeb(added)
             }
         }
@@ -1086,25 +1090,31 @@ public class GameViewModel: ObservableObject {
             return
         }
 
-        // Khử trùng lặp chuẩn bằng (voiceSessionId + seq):
-        // - Cùng 1 máy nhận song song từ /ws/voice và Socket.IO -> trùng key -> chặn lặp 100%
-        // - Mic kết nối lại / ván mới / 2 máy iPhone -> voiceSessionId mới -> KHÔNG bao giờ nuốt lá 1, 2, 3!
+        // Khử trùng lặp chuẩn bằng (voiceSessionId + seq), kèm bảo vệ chống trùng từ 2 máy mic khác nhau (< 450ms cùng 1 lá):
+        let nowVoiceTs = CFAbsoluteTimeGetCurrent()
         if seq > 0 {
             let dedupKey = "\(voiceSessionId):\(seq)"
             if recentServerVoiceKeys.contains(dedupKey) {
                 return
             }
+            if !voiceSessionId.isEmpty,
+               let lastSess = lastServerVoiceSessionAndCard,
+               lastSess.sessionId != voiceSessionId,
+               lastSess.cardValue == cardValue,
+               (nowVoiceTs - lastSess.time) < 0.45 {
+                return
+            }
+            lastServerVoiceSessionAndCard = (sessionId: voiceSessionId, cardValue: cardValue, time: nowVoiceTs)
             recentServerVoiceKeys.insert(dedupKey)
             if recentServerVoiceKeys.count > 240 {
                 recentServerVoiceKeys.removeAll()
                 recentServerVoiceKeys.insert(dedupKey)
             }
         } else {
-            let now = CFAbsoluteTimeGetCurrent()
-            if let prev = lastServerVoiceCardStamp, prev.value == cardValue, (now - prev.time) < 0.12 {
+            if let prev = lastServerVoiceCardStamp, prev.value == cardValue, (nowVoiceTs - prev.time) < 0.12 {
                 return
             }
-            lastServerVoiceCardStamp = (value: cardValue, time: now)
+            lastServerVoiceCardStamp = (value: cardValue, time: nowVoiceTs)
         }
 
         if isReadyToCalculate {
@@ -1658,23 +1668,8 @@ public class GameViewModel: ObservableObject {
                 return $0.isRankOnly ? $0.rank.displaySymbol : "\($0.rank.displaySymbol)\($0.suit.rawValue)"
             }.joined(separator: " ➔ ")
             self.voiceBannerText = "🎙️ Đã nhận: \(cardsFlow)"
-            
-            // Đồng bộ tức thì sang Web Live (tự xếp hàng & kết nối lại nếu socket vừa rớt)
-            if isLiveSyncEnabled || isOnlineRemoteMode {
-                let cardValStr: String
-                if item.isHidden {
-                    cardValStr = "__hidden__"
-                } else {
-                    switch lastAction.card.rank {
-                    case .ace: cardValStr = "1"
-                    case .jack: cardValStr = "11"
-                    case .queen: cardValStr = "12"
-                    case .king: cardValStr = "13"
-                    default: cardValStr = "\(lastAction.card.rank.rawValue)"
-                    }
-                }
-                LiveRemoteSocketService.shared.sendRemoteCard(cardValue: cardValStr, action: "ADD")
-            }
+            // Lưu ý: onHiddenCardTapped / onCardTapped / onRankTapped đã tự đồng bộ 1 lần duy nhất sang Web (syncSingleCardToWeb),
+            // tuyệt đối không gọi sendRemoteCard lần 2 ở đây để tránh dup lá khi tắt "Dùng Server1"!
         }
     }
     
