@@ -26,7 +26,9 @@ public class GameViewModel: ObservableObject {
     @Published public var suitPreset: SuitRulePreset = .north {
         didSet {
             if hasCalculatedResults {
-                calculateResults()
+                calculateResults(announceAudio: false)
+            } else {
+                updateServer2Evaluation()
             }
         }
     }
@@ -64,26 +66,63 @@ public class GameViewModel: ObservableObject {
     private var actionHistory: [(card: Card, target: String)] = []
     public var canUndo: Bool { !actionHistory.isEmpty }
     
-    // Voice Recognition - Realtime Confirmed Cards Snapshot
+    // Voice Recognition - AI 6000h Offline v8.0 (Fast Hybrid Silero VAD + GTCRN + CAM++ Owner Lock)
     @Published public var voiceService = SpeechRecognitionService()
-    @Published public var sherpaService = SherpaSpeechRecognitionService.shared
+    @Published public var personalVoiceAI = PersonalVoiceAIService()
     @Published public var voiceBannerText: String? = nil
+
+    // Chỉ sử dụng AI Offline 6000h (tắt hoàn toàn Apple Speech ghép chữ)
+    public var usePersonalTrainedAI: Bool { true }
+
+    // Âm thanh phản hồi khi nhập/nhận lá bài (Mặc định: Ting 0ms)
+    @Published public var voiceFeedbackMode: VoiceFeedbackMode {
+        didSet {
+            UserDefaults.standard.set(voiceFeedbackMode.rawValue, forKey: "voice_feedback_mode")
+            if voiceFeedbackMode == .off {
+                VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
+            }
+        }
+    }
+
+    // Đọc to 2 nhà lớn nhất (mỗi nhà 2 lần) + lý do thắng khi đủ bài (Mặc định: BẬT)
+    @Published public var announceResultsEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(announceResultsEnabled, forKey: "announce_results_enabled")
+            if !announceResultsEnabled {
+                VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
+            }
+        }
+    }
+
+    public var isAnyVoiceRecording: Bool {
+        return voiceService.isRecording || personalVoiceAI.isRecording
+    }
+
+    private struct SegmentMirrorSlot {
+        let rank: Rank
+        let isHidden: Bool
+        let isSuppressed: Bool
+    }
     public private(set) var confirmedVoiceCards: [Card] = []
     public private(set) var currentSegmentConfirmedCards: [Card] = []
+    private var currentSegmentMirrorCards: [SegmentMirrorSlot] = []
     private var pendingTenCard: ParsedVoiceCard? = nil
     private var pendingTenWorkItem: DispatchWorkItem? = nil
     private var processedVoiceCardsCount: Int = 0
     private var currentVoiceSegmentID: Int = 0
     private var lastVoiceCardPlacedTime: CFAbsoluteTime = 0
+    private var lastPlacedVoiceRank: Rank? = nil
+    private var lastPlacedVoiceWasHidden: Bool = false
     private var lastProcessedTokenIndex: Int = -1
     private var lastProcessedVoiceText: String = ""
+    private var pendingLeadingCardForResult: Card? = nil
     
     // Rank-Only Mode (A->K) for 3 Cây & 2 Lá
     @Published public var isRankOnlyMode: Bool {
         didSet {
             UserDefaults.standard.set(isRankOnlyMode, forKey: "isRankOnlyMode")
             if isReadyToCalculate {
-                calculateResults()
+                calculateResults(announceAudio: false)
             }
         }
     }
@@ -180,6 +219,17 @@ public class GameViewModel: ObservableObject {
         LicenseService.shared.checkLicenseOffline()
         let savedVoice = UserDefaults.standard.bool(forKey: "isVoiceMode")
         self.isVoiceMode = LicenseService.shared.isVoiceUnlocked && savedVoice
+        if UserDefaults.standard.object(forKey: "voice_feedback_mode") != nil,
+           let savedFeedback = VoiceFeedbackMode(rawValue: UserDefaults.standard.integer(forKey: "voice_feedback_mode")) {
+            self.voiceFeedbackMode = savedFeedback
+        } else {
+            self.voiceFeedbackMode = .ting
+        }
+        if UserDefaults.standard.object(forKey: "announce_results_enabled") != nil {
+            self.announceResultsEnabled = UserDefaults.standard.bool(forKey: "announce_results_enabled")
+        } else {
+            self.announceResultsEnabled = true
+        }
         if UserDefaults.standard.object(forKey: "isFloatingCloseButtonEnabled") != nil {
             self.isFloatingCloseButtonEnabled = UserDefaults.standard.bool(forKey: "isFloatingCloseButtonEnabled")
         } else {
@@ -194,10 +244,35 @@ public class GameViewModel: ObservableObject {
         if UserDefaults.standard.object(forKey: "isLiveSyncEnabled") != nil {
             self.isLiveSyncEnabled = UserDefaults.standard.bool(forKey: "isLiveSyncEnabled")
         } else {
-            self.isLiveSyncEnabled = true // Mặc định BẬT để sẵn sàng đồng bộ sang Web
+            self.isLiveSyncEnabled = true // Mặc định BẬT để sẵn sàng đồng bộ sang Web Server 2
+        }
+        VoiceFeedbackAudioService.shared.onSpeakerTTSStateChanged = { [weak self] active in
+            self?.personalVoiceAI.setTTSPlaybackActive(active)
         }
         setupInitialPlayers()
         setupVoiceServiceObservation()
+        NotificationCenter.default.publisher(for: .appAuthSessionUpdated)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                if self.isLiveSyncEnabled || self.isOnlineRemoteMode {
+                    self.startRemoteSocketConnection()
+                }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .licenseLost)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                if self.isAnyVoiceRecording {
+                    self.stopAllVoiceRecording()
+                }
+                if self.isVoiceMode {
+                    self.isVoiceMode = false
+                }
+                self.voiceBannerText = "🔒 Bản quyền giọng nói không còn hiệu lực trên máy chủ."
+            }
+            .store(in: &cancellables)
         if self.isLiveSyncEnabled {
             startLiveSyncSession()
         }
@@ -210,23 +285,25 @@ public class GameViewModel: ObservableObject {
                 self?.objectWillChange.send()
             }
             .store(in: &cancellables)
-            
-        sherpaService.objectWillChange
+        personalVoiceAI.objectWillChange
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                guard let self = self else { return }
-                if self.sherpaService.isRecording {
-                    self.voiceService.isRecording = true
-                    self.voiceService.audioLevel = self.sherpaService.audioLevel
-                    self.voiceService.clarityStatus = self.sherpaService.clarityStatus
-                    self.voiceService.clarityColor = self.sherpaService.clarityColor
-                    self.voiceService.recognizedText = self.sherpaService.recognizedText
-                } else if !self.voiceService.isAcceptingAudio {
-                    self.voiceService.isRecording = false
-                }
-                self.objectWillChange.send()
+                self?.objectWillChange.send()
             }
             .store(in: &cancellables)
+    }
+
+    public func stopAllVoiceRecording() {
+        personalVoiceAI.stopRecording()
+        if voiceService.isRecording {
+            voiceService.syncExternalStatus(
+                isRecording: false,
+                audioLevel: 0.0,
+                clarityStatus: "⚪ Sẵn sàng",
+                clarityColor: "gray",
+                inputDeviceName: personalVoiceAI.currentInputDeviceName
+            )
+        }
     }
     
     private func setupInitialPlayers() {
@@ -249,12 +326,12 @@ public class GameViewModel: ObservableObject {
     
     public func resetTable(isFromRemote: Bool = false) {
         LicenseService.shared.checkLicenseOffline()
-        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording || sherpaService.isRecording)
-        if voiceService.isRecording || sherpaService.isRecording {
-            sherpaService.stopRecording()
-            voiceService.stopRecording(callEndAudio: false)
+        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || isAnyVoiceRecording)
+        if isAnyVoiceRecording {
+            stopAllVoiceRecording()
             voiceBannerText = nil
         }
+        VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
         for i in 0..<players.count {
             players[i].clearCards()
         }
@@ -269,70 +346,39 @@ public class GameViewModel: ObservableObject {
         actionHistory.removeAll()
         confirmedVoiceCards.removeAll()
         currentSegmentConfirmedCards.removeAll()
-        pendingTenWorkItem?.cancel()
-        pendingTenWorkItem = nil
-        pendingTenCard = nil
-        processedVoiceCardsCount = 0
-        currentVoiceSegmentID = 0
-        lastProcessedVoiceText = ""
-        
-        if shouldAutoRecord {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                self?.autoStartVoiceForNewRound()
-            }
-        }
-        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
-            LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
-        }
-    }
-    
-    public func startNewRound() {
-        LicenseService.shared.checkLicenseOffline()
-        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || voiceService.isRecording || sherpaService.isRecording)
-        if voiceService.isRecording || sherpaService.isRecording {
-            sherpaService.stopRecording()
-            voiceService.stopRecording(callEndAudio: false)
-            voiceBannerText = nil
-        }
-        for i in 0..<players.count {
-            players[i].clearCards()
-        }
-        communityCards.removeAll()
-        actionHistory.removeAll()
-        isSelectingCommunity = false
-        hasCalculatedResults = false
-        isShowResultModal = false
-        showdownSummary = ""
-        confrontationMatrix.removeAll()
-        roundRobinPointer = 0
-        selectedPlayerIndex = 0
-        confirmedVoiceCards.removeAll()
-        currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
         pendingTenWorkItem?.cancel()
         pendingTenWorkItem = nil
         pendingTenCard = nil
         processedVoiceCardsCount = 0
         currentVoiceSegmentID = 0
         lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
+        pendingLeadingCardForResult = nil
+        updateServer2Evaluation()
         
         if shouldAutoRecord {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
                 self?.autoStartVoiceForNewRound()
             }
         }
-        if (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
         }
+    }
+    
+    public func startNewRound() {
+        resetServer2Table(isFromRemote: false)
     }
     
     public func autoStartVoiceForNewRound() {
         LicenseService.shared.checkLicenseOffline()
         guard LicenseService.shared.isVoiceUnlocked else {
             self.isVoiceMode = false
-            self.sherpaService.stopRecording()
-            self.voiceService.stopRecording(callEndAudio: false)
+            self.stopAllVoiceRecording()
             self.voiceBannerText = nil
             self.showVoiceLicenseModal = true
             return
@@ -340,61 +386,64 @@ public class GameViewModel: ObservableObject {
 
         confirmedVoiceCards.removeAll()
         currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
         pendingTenWorkItem?.cancel()
         pendingTenWorkItem = nil
         pendingTenCard = nil
         processedVoiceCardsCount = 0
         currentVoiceSegmentID = 0
         lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
         lastProcessedTokenIndex = -1
         lastProcessedVoiceText = ""
-        if sherpaService.isModelLoaded {
-            self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
-            self.sherpaService.startRecording(
-                onResult: { [weak self] spokenText, segmentID in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.processSpokenVoice(spokenText, segmentID: segmentID)
-                    }
-                },
-                onError: { [weak self] errorMsg in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceBannerText = errorMsg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                            if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                self?.voiceBannerText = nil
-                            }
-                        }
-                    }
-                }
-            )
-            return
-        }
+        startActiveVoiceEngine(errorDuration: 3.0)
+    }
 
-        voiceService.requestAuthorization { [weak self] authorized in
-            guard let self = self, authorized else { return }
-            self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
-            self.voiceService.startRecording(
-                onResult: { [weak self] spokenText, segmentID in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.processSpokenVoice(spokenText, segmentID: segmentID)
-                    }
-                },
-                onError: { [weak self] errorMsg in
-                    DispatchQueue.main.async {
-                        guard let self = self else { return }
-                        self.voiceBannerText = errorMsg
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                            if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                self?.voiceBannerText = nil
-                            }
-                        }
-                    }
-                }
-            )
+    private func triggerCardEnteredFeedback(card: Card) {
+        let willShowResults = isReadyToCalculate
+        let willCombineWithResult = willShowResults && announceResultsEnabled
+        if willCombineWithResult && voiceFeedbackMode == .speakCard {
+            pendingLeadingCardForResult = card
+        } else {
+            pendingLeadingCardForResult = nil
         }
+        VoiceFeedbackAudioService.shared.playCardConfirmed(
+            card: card,
+            includeSuit: (!card.isRankOnly && !card.isHidden),
+            isRoundComplete: isReadyToCalculate,
+            willAnnounceResults: willCombineWithResult,
+            isMicActive: isAnyVoiceRecording,
+            mode: voiceFeedbackMode
+        )
+    }
+
+    public func replayResultAnnouncement() {
+        guard hasCalculatedResults || isReadyToCalculate else { return }
+        VoiceFeedbackAudioService.shared.announceTopTwoResults(
+            players: players,
+            gameType: gameType,
+            leadingCard: nil,
+            delaySec: 0.0,
+            isMicActiveProvider: { [weak self] in self?.isAnyVoiceRecording ?? false }
+        )
+    }
+
+    private func syncCardAddedToWeb(_ card: Card) {
+        guard isLiveSyncEnabled || isOnlineRemoteMode else { return }
+        let cardValStr: String
+        if card.isHidden {
+            cardValStr = "__hidden__"
+        } else {
+            switch card.rank {
+            case .ace: cardValStr = "1"
+            case .jack: cardValStr = "11"
+            case .queen: cardValStr = "12"
+            case .king: cardValStr = "13"
+            default: cardValStr = "\(card.rank.rawValue)"
+            }
+        }
+        LiveRemoteSocketService.shared.sendRemoteCard(cardValue: cardValStr, action: "ADD")
     }
     
     // Check if a card is currently assigned
@@ -719,15 +768,19 @@ public class GameViewModel: ObservableObject {
         }
     }
 
+    public func reconnectLiveSync() {
+        startRemoteSocketConnection()
+    }
+
     private func startRemoteSocketConnection() {
         let auth = AppAuthManager.shared
         guard auth.isAuthenticated else { return }
         LiveRemoteSocketService.shared.onRemoteCardReceived = { [weak self] cardValue, action in
             guard let self = self, self.isOnlineRemoteMode || self.isLiveSyncEnabled else { return }
             if action == "DELETE" {
-                self.undoLastAction(isFromRemote: true)
+                self.undoServer2Action(isFromRemote: true)
             } else if action == "CLEAR" {
-                self.resetTable(isFromRemote: true)
+                self.resetServer2Table(isFromRemote: true)
             } else if let cardVal = cardValue {
                 self.processRemoteCardInput(cardVal)
             }
@@ -746,102 +799,164 @@ public class GameViewModel: ObservableObject {
     }
 
     public func processRemoteCardInput(_ rawValue: String) {
-        let clean = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean == "0" || clean == "__hidden__" {
-            onHiddenCardTapped()
-        } else if let num = Int(clean) {
+        let clean = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if clean == "0" || clean == "__HIDDEN__" {
+            addServer2UnknownCard(isFromRemote: true)
+        } else {
             let rank: Rank?
-            switch num {
-            case 1: rank = .ace
-            case 2: rank = .two
-            case 3: rank = .three
-            case 4: rank = .four
-            case 5: rank = .five
-            case 6: rank = .six
-            case 7: rank = .seven
-            case 8: rank = .eight
-            case 9: rank = .nine
-            case 10: rank = .ten
-            case 11: rank = .jack
-            case 12: rank = .queen
-            case 13: rank = .king
+            switch clean {
+            case "1", "A": rank = .ace
+            case "2": rank = .two
+            case "3": rank = .three
+            case "4": rank = .four
+            case "5": rank = .five
+            case "6": rank = .six
+            case "7": rank = .seven
+            case "8": rank = .eight
+            case "9": rank = .nine
+            case "10": rank = .ten
+            case "11", "J": rank = .jack
+            case "12", "Q": rank = .queen
+            case "13", "K": rank = .king
             default: rank = nil
             }
             if let r = rank {
-                onRankTapped(r)
+                if gameType == .lieng3 {
+                    addServer2Card(rank: r, isRo: false, isFromRemote: true)
+                } else {
+                    addServer2CardRankOnly(rank: r, isFromRemote: true)
+                }
             }
         }
     }
 
-    // MARK: - Voice Recognition Handling
+    // MARK: - Voice Recognition Handling (AI 6000h Offline v8.0 + Key Kích Hoạt Server 2)
     public func toggleVoiceRecognition() {
-        if voiceService.isRecording || sherpaService.isRecording {
-            sherpaService.stopRecording()
-            voiceService.stopRecording(callEndAudio: false)
+        if isAnyVoiceRecording {
+            stopAllVoiceRecording()
             voiceBannerText = "⏹️ Đã dừng ghi âm"
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                if self?.isAnyVoiceRecording == false {
                     self?.voiceBannerText = nil
                 }
             }
         } else {
-            // Kiểm tra Bản quyền giọng nói theo máy (chạy Offline 100%)
-            LicenseService.shared.checkLicenseOffline()
+            // Kiểm tra trạng thái Bản quyền trực tiếp từ Server 2 (bắt buộc có Key kích hoạt giống Server 1)
             if !LicenseService.shared.isVoiceUnlocked {
-                self.showVoiceLicenseModal = true
+                self.voiceBannerText = "🔄 Đang kiểm tra bản quyền từ máy chủ..."
+                LicenseService.shared.syncLicenseStatusFromServer(promptPermissionsIfActive: true) { [weak self] unlocked in
+                    guard let self = self else { return }
+                    if unlocked {
+                        self.voiceBannerText = nil
+                        self.startVoiceRecordingNow()
+                    } else {
+                        self.voiceBannerText = nil
+                        self.showVoiceLicenseModal = true
+                    }
+                }
                 return
             }
 
-            if sherpaService.isModelLoaded {
-                self.voiceBannerText = "🎙️ Đang nghe [AI Offline]... Hãy đọc bài"
-                self.sherpaService.startRecording(
-                    onResult: { [weak self] spokenText, segmentID in
-                        DispatchQueue.main.async {
-                            guard let self = self else { return }
-                            self.processSpokenVoice(spokenText, segmentID: segmentID)
-                        }
-                    },
-                    onError: { [weak self] errorMsg in
-                        DispatchQueue.main.async {
-                            guard let self = self else { return }
-                            self.voiceBannerText = errorMsg
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                                if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                    self?.voiceBannerText = nil
-                                }
+            // Đang mở khóa trên RAM -> bật mic tức thì & kiểm tra nền với Server (nếu Admin vừa xóa key sẽ dừng mic ngay)
+            LicenseService.shared.syncLicenseStatusFromServer()
+            startVoiceRecordingNow()
+        }
+    }
+
+    /// Mở bảng hệ thống iOS để chọn "Tách giọng nói (Voice Isolation)" chính chủ Apple (chỉ lọc âm thanh, KHÔNG dùng Apple Speech ghép chữ)
+    public func openAppleMicrophoneModesUI(autoStartMicIfNeeded: Bool = true) {
+        if !personalVoiceAI.useAppleVoiceProcessing {
+            personalVoiceAI.useAppleVoiceProcessing = true
+        }
+        if autoStartMicIfNeeded && !isAnyVoiceRecording && LicenseService.shared.isVoiceUnlocked {
+            startVoiceRecordingNow()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+                self?.personalVoiceAI.presentAppleMicrophoneModesUI()
+            }
+        } else {
+            personalVoiceAI.presentAppleMicrophoneModesUI()
+        }
+    }
+
+    private func startVoiceRecordingNow() {
+        currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
+        currentVoiceSegmentID = 0
+        lastProcessedTokenIndex = -1
+        lastProcessedVoiceText = ""
+        startActiveVoiceEngine(errorDuration: 4.0)
+    }
+
+    private func startActiveVoiceEngine(errorDuration: Double) {
+        // Fast Hybrid AI 6000h Zipformer-vi + Fast Silero VAD + GTCRN + CAM++ Owner Lock (v8.0)
+        personalVoiceAI.requestMicrophonePermission { [weak self] granted in
+            guard let self = self else { return }
+            guard granted else {
+                self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
+                return
+            }
+            self.voiceBannerText = self.personalVoiceAI.useAppleVoiceProcessing
+                ? "🎙️ Mic Apple + AI 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+                : "🚀 AI Tiếng Việt 6000h [\(self.personalVoiceAI.currentInputDeviceName)]... Hãy đọc bài"
+            self.personalVoiceAI.startLiveRecognition(
+                onCardRecognized: { [weak self] label, confidence, distance in
+                    DispatchQueue.main.async {
+                        self?.handlePersonalAIRecognizedCard(label: label, confidence: confidence, distance: distance)
+                    }
+                },
+                onRejectedNoise: { [weak self] distance, peakRms, reason in
+                    let note = String(format: "🛡️ [AI Chặn] %@ (d=%.2f rms=%.4f)", reason, distance, peakRms)
+                    self?.voiceService.appendActionLog(note)
+                },
+                onStatusChange: { [weak self] recording, level, status, color, devName in
+                    self?.voiceService.syncExternalStatus(
+                        isRecording: recording,
+                        audioLevel: level,
+                        clarityStatus: status,
+                        clarityColor: color,
+                        inputDeviceName: devName
+                    )
+                },
+                onError: { [weak self] errorMsg in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        self.voiceBannerText = errorMsg
+                        DispatchQueue.main.asyncAfter(deadline: .now() + errorDuration) { [weak self] in
+                            if self?.isAnyVoiceRecording == false {
+                                self?.voiceBannerText = nil
                             }
                         }
                     }
-                )
-                return
+                }
+            )
+        }
+    }
+
+    private func handlePersonalAIRecognizedCard(label: PersonalVoiceCardLabel, confidence: Int, distance: Float) {
+        guard !label.isRejectClass else { return }
+        if isReadyToCalculate {
+            if isAnyVoiceRecording {
+                stopAllVoiceRecording()
+                self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    if self?.isAnyVoiceRecording == false {
+                        self?.voiceBannerText = nil
+                    }
+                }
             }
+            return
+        }
+        let tag = String(format: "🚀 AI 6000h (%d%%, d=%.2f)", confidence, distance)
+        voiceService.appendExternalPacketLog(engineTag: tag, text: label.displaySymbol, segmentID: 0)
+        let card = ParsedVoiceCard(rank: label.rank ?? .two, isHidden: label.isHidden)
+        executePlaceVoiceCard(card)
 
-            voiceService.requestAuthorization { [weak self] authorized in
-
-                guard let self = self else { return }
-                if authorized {
-                    self.voiceBannerText = "🎙️ Đang nghe [\(self.voiceService.currentInputDeviceName)]... Hãy đọc bài"
-                    self.voiceService.startRecording(
-                        onResult: { [weak self] spokenText, segmentID in
-                            DispatchQueue.main.async {
-                                guard let self = self else { return }
-                                self.processSpokenVoice(spokenText, segmentID: segmentID)
-                            }
-                        },
-                        onError: { [weak self] errorMsg in
-                            DispatchQueue.main.async {
-                                guard let self = self else { return }
-                                self.voiceBannerText = errorMsg
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
-                                    if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
-                                        self?.voiceBannerText = nil
-                                    }
-                                }
-                            }
-                        }
-                    )
-                } else {
-                    self.voiceBannerText = "Chưa cấp quyền microphone/nhận diện giọng nói."
+        if isReadyToCalculate && isAnyVoiceRecording {
+            stopAllVoiceRecording()
+            self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
                 }
             }
         }
@@ -863,6 +978,7 @@ public class GameViewModel: ObservableObject {
             flushPendingVoiceCards()
             currentVoiceSegmentID = segmentID
             currentSegmentConfirmedCards.removeAll()
+            currentSegmentMirrorCards.removeAll()
             lastProcessedTokenIndex = -1
             lastProcessedVoiceText = ""
         }
@@ -877,12 +993,11 @@ public class GameViewModel: ObservableObject {
         }
         
         if isReadyToCalculate {
-            if voiceService.isRecording || sherpaService.isRecording {
-                sherpaService.stopRecording()
-                voiceService.stopRecording(callEndAudio: false)
+            if isAnyVoiceRecording {
+                stopAllVoiceRecording()
                 self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                    if self?.voiceService.isRecording == false && self?.sherpaService.isRecording == false {
+                    if self?.isAnyVoiceRecording == false {
                         self?.voiceBannerText = nil
                     }
                 }
@@ -893,20 +1008,15 @@ public class GameViewModel: ObservableObject {
         let parsedCards = VietnameseCardVoiceParser.parse(text)
         guard !parsedCards.isEmpty else { return }
 
-        // BỘ LỌC REALTIME SONG SONG VỚI APPLE
-        // So khớp trực tiếp chuỗi lá bài của Apple với Bản đối chiếu thời gian thực của segment hiện tại (currentSegmentConfirmedCards).
-        // Mọi sửa đổi hồi tố của Apple ("nắm năm" -> "5 5", "hai" -> "2 2 2") đều bị hấp thụ/lọc sạch!
         var confirmedIdx = 0
         var newCardsToPlace: [ParsedVoiceCard] = []
         
         var i = 0
         while i < parsedCards.count {
             let candidate = parsedCards[i]
-            
             if confirmedIdx < currentSegmentConfirmedCards.count {
                 let confirmedCard = currentSegmentConfirmedCards[confirmedIdx]
                 let matchesConfirmed = (!candidate.isHidden && candidate.rank == confirmedCard.rank) || (candidate.isHidden && confirmedCard.isHidden)
-                
                 if matchesConfirmed {
                     confirmedIdx += 1
                     i += 1
@@ -915,20 +1025,14 @@ public class GameViewModel: ObservableObject {
                           ((candidate.rank == .queen && currentSegmentConfirmedCards[confirmedIdx].rank == .ace && currentSegmentConfirmedCards[confirmedIdx + 1].rank == .two) ||
                            (candidate.rank == .jack && currentSegmentConfirmedCards[confirmedIdx].rank == .ace && currentSegmentConfirmedCards[confirmedIdx + 1].rank == .ace) ||
                            (candidate.rank == .king && currentSegmentConfirmedCards[confirmedIdx].rank == .ace && currentSegmentConfirmedCards[confirmedIdx + 1].rank == .three)) {
-                    // Apple tự động gộp 2 số đã chốt trong quá khứ thành 1 số (ví dụ: [1, 2] -> 12/Q, [1, 1] -> 11/J, [1, 3] -> 13/K)
-                    // Token này đại diện cho CẢ 2 LÁ đã chốt trong bản đối chiếu -> Hấp thụ cả 2 lá quá khứ!
                     confirmedIdx += 2
                     lastProcessedTokenIndex = candidate.tokenIndex
                     i += 1
                 } else {
-                    // Apple sửa đổi từ cũ trong quá khứ -> Theo quy tắc: sau khi Apple sửa đều vô hiệu, giữ nguyên bản đối chiếu
                     confirmedIdx += 1
                     i += 1
                 }
             } else {
-                // Đã đối chiếu xong toàn bộ các lá trong bản đối chiếu.
-                // Các lá còn lại ở đuôi stream là lá MỚI THẬT SỰ xuất hiện theo thời gian thực!
-                // Chỉ nhận khi tokenIndex nằm sau vùng từ vựng đã xử lý của các lá trước
                 if candidate.tokenIndex > lastProcessedTokenIndex {
                     newCardsToPlace.append(candidate)
                 }
@@ -936,7 +1040,6 @@ public class GameViewModel: ObservableObject {
             }
         }
         
-        // Huỷ bỏ hẹn giờ cũ nếu còn
         if pendingTenWorkItem != nil {
             pendingTenWorkItem?.cancel()
             pendingTenWorkItem = nil
@@ -945,10 +1048,8 @@ public class GameViewModel: ObservableObject {
 
         guard !newCardsToPlace.isEmpty else { return }
 
-        // Chia bài tức thì 0ms cho mọi lá bài (kể cả lá 10)
         for item in newCardsToPlace {
             executePlaceVoiceCard(item)
-
             if isReadyToCalculate {
                 break
             }
@@ -957,45 +1058,39 @@ public class GameViewModel: ObservableObject {
 
     private func executePlaceVoiceCard(_ item: ParsedVoiceCard) {
         let countBefore = actionHistory.count
+        // Cố ý đi qua đường nhập Server 2 (insertCardToServer2 đã tự gửi sync Web đúng 1 lần, không gửi trùng ở đây)
         if item.isHidden {
-            onHiddenCardTapped()
-        } else if isRankOnlyActive || item.suit == nil {
-            onRankTapped(item.rank)
+            addServer2UnknownCard()
         } else if let suit = item.suit {
-            let card = Card(rank: item.rank, suit: suit)
-            if cardOwner(card) == nil {
-                onCardTapped(card)
+            if gameType == .lieng3 {
+                addServer2Card(rank: item.rank, isRo: suit == .diamonds)
             } else {
-                onRankTapped(item.rank)
+                addServer2Card(rank: item.rank, suit: suit)
+            }
+        } else {
+            if gameType == .lieng3 {
+                addServer2Card(rank: item.rank, isRo: false)
+            } else {
+                addServer2CardRankOnly(rank: item.rank)
             }
         }
 
         if actionHistory.count > countBefore, let lastAction = actionHistory.last {
             confirmedVoiceCards.append(lastAction.card)
             currentSegmentConfirmedCards.append(lastAction.card)
+            currentSegmentMirrorCards.append(SegmentMirrorSlot(rank: lastAction.card.rank, isHidden: lastAction.card.isHidden, isSuppressed: false))
             lastProcessedTokenIndex = max(lastProcessedTokenIndex, item.tokenIndex)
-            voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.rank.displaySymbol) vào \(lastAction.target)")
-            
-            // Hiển thị trực tiếp luồng bài đã chốt trên banner để không bị giật lùi/nhảy chữ
-            let cardsFlow = currentSegmentConfirmedCards.map { $0.rank.displaySymbol }.joined(separator: " ➔ ")
+            lastVoiceCardPlacedTime = CFAbsoluteTimeGetCurrent()
+            lastPlacedVoiceWasHidden = item.isHidden
+            lastPlacedVoiceRank = item.isHidden ? nil : item.rank
+            let suitSuffix = (!lastAction.card.isHidden && !lastAction.card.isRankOnly) ? lastAction.card.suit.rawValue : ""
+            voiceService.appendActionLog("  ➔ ✅ [CHIA BÀI] Gán lá \(lastAction.card.isHidden ? "Ẩn" : (lastAction.card.rank.displaySymbol + suitSuffix)) vào \(lastAction.target)")
+
+            let cardsFlow = confirmedVoiceCards.suffix(8).map {
+                if $0.isHidden { return "Ẩn" }
+                return $0.isRankOnly ? $0.rank.displaySymbol : "\($0.rank.displaySymbol)\($0.suit.rawValue)"
+            }.joined(separator: " ➔ ")
             self.voiceBannerText = "🎙️ Đã nhận: \(cardsFlow)"
-            
-            // Đồng bộ tức thì sang Web Live nếu đang kết nối Online Remote hoặc bật Live Sync
-            if (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
-                let cardValStr: String
-                if item.isHidden {
-                    cardValStr = "__hidden__"
-                } else {
-                    switch lastAction.card.rank {
-                    case .ace: cardValStr = "1"
-                    case .jack: cardValStr = "11"
-                    case .queen: cardValStr = "12"
-                    case .king: cardValStr = "13"
-                    default: cardValStr = "\(lastAction.card.rank.rawValue)"
-                    }
-                }
-                LiveRemoteSocketService.shared.sendRemoteCard(cardValue: cardValStr, action: "ADD")
-            }
         }
     }
     
@@ -1009,6 +1104,7 @@ public class GameViewModel: ObservableObject {
     
     // Clear calculated results when cards change
     private func clearResultsState() {
+        pendingLeadingCardForResult = nil
         hasCalculatedResults = false
         isShowResultModal = false
         showdownSummary = ""
@@ -1048,7 +1144,10 @@ public class GameViewModel: ObservableObject {
     public func undoLastAction(isFromRemote: Bool = false) {
         guard let last = actionHistory.popLast() else { return }
         removeCard(last.card)
-        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) && LiveRemoteSocketService.shared.isConnected {
+        lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "DELETE")
         }
     }
@@ -1088,7 +1187,7 @@ public class GameViewModel: ObservableObject {
     }
     
     // Calculate Winner & Results
-    public func calculateResults() {
+    public func calculateResults(announceAudio: Bool = true) {
         guard isReadyToCalculate else { return }
         
         switch gameType {
@@ -1117,6 +1216,30 @@ public class GameViewModel: ObservableObject {
         
         // Ghi lại lịch sử ván đấu (Match History)
         recordMatchToHistory()
+
+        let leadingCard = pendingLeadingCardForResult
+        pendingLeadingCardForResult = nil
+
+        if announceAudio && announceResultsEnabled {
+            let delay: TimeInterval = (voiceFeedbackMode == .ting) ? 0.30 : 0.18
+            VoiceFeedbackAudioService.shared.announceTopTwoResults(
+                players: players,
+                gameType: gameType,
+                leadingCard: (voiceFeedbackMode == .speakCard) ? leadingCard : nil,
+                delaySec: delay,
+                isMicActiveProvider: { [weak self] in self?.isAnyVoiceRecording ?? false }
+            )
+        }
+
+        if announceAudio && isAnyVoiceRecording {
+            stopAllVoiceRecording()
+            self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
+                }
+            }
+        }
     }
     
     private func recordMatchToHistory() {
@@ -1771,31 +1894,32 @@ public class GameViewModel: ObservableObject {
     }
     
     // MARK: - Server 2 Input & Scoring Methods
-    public func addServer2Card(rank: Rank, isRo: Bool) {
+    public func addServer2Card(rank: Rank, isRo: Bool, isFromRemote: Bool = false) {
         let cardId = "s2_\(rank.rawValue)_\(isRo ? "ro" : "norm")_\(UUID().uuidString)"
         let card = Card(rank: rank, suit: isRo ? .diamonds : .spades, customId: cardId, isRankOnly: true, isHidden: false, isRo: isRo)
-        insertCardToServer2(card)
+        insertCardToServer2(card, isFromRemote: isFromRemote)
     }
 
-    public func addServer2Card(rank: Rank, suit: Suit) {
+    public func addServer2Card(rank: Rank, suit: Suit, isFromRemote: Bool = false) {
         let cardId = "s2_\(rank.rawValue)_\(suit.rawValue)_\(UUID().uuidString)"
         let card = Card(rank: rank, suit: suit, customId: cardId, isRankOnly: false, isHidden: false, isRo: suit == .diamonds)
-        insertCardToServer2(card)
+        insertCardToServer2(card, isFromRemote: isFromRemote)
     }
 
-    public func addServer2CardRankOnly(rank: Rank) {
+    public func addServer2CardRankOnly(rank: Rank, isFromRemote: Bool = false) {
         let cardId = "s2_\(rank.rawValue)_rank_\(UUID().uuidString)"
         let card = Card(rank: rank, suit: .spades, customId: cardId, isRankOnly: true, isHidden: false, isRo: false)
-        insertCardToServer2(card)
+        insertCardToServer2(card, isFromRemote: isFromRemote)
     }
 
-    public func addServer2UnknownCard() {
+    public func addServer2UnknownCard(isFromRemote: Bool = false) {
         let cardId = "s2_unk_\(UUID().uuidString)"
         let card = Card(rank: .two, suit: .spades, customId: cardId, isRankOnly: true, isHidden: true, isRo: false)
-        insertCardToServer2(card)
+        insertCardToServer2(card, isFromRemote: isFromRemote)
     }
 
-    private func insertCardToServer2(_ card: Card) {
+    private func insertCardToServer2(_ card: Card, isFromRemote: Bool = false) {
+        let historyCountBefore = actionHistory.count
         let commTargetCount = gameType.communityCardsCount
         let allPlayersFull = !players.isEmpty && players.indices.allSatisfy { players[$0].cards.count >= targetCards(for: $0) }
         
@@ -1804,11 +1928,7 @@ public class GameViewModel: ObservableObject {
             communityCards.append(card)
             actionHistory.append((card: card, target: "COMMUNITY"))
             isSelectingCommunity = communityCards.count < commTargetCount
-            updateServer2Evaluation()
-            return
-        }
-        
-        if inputMode == .roundRobin {
+        } else if inputMode == .roundRobin {
             // Chia tuần tự: tìm tụ tiếp theo còn thiếu bài
             var targetIdx: Int? = nil
             for i in 0..<players.count {
@@ -1871,9 +1991,45 @@ public class GameViewModel: ObservableObject {
         }
         
         updateServer2Evaluation()
+
+        guard actionHistory.count > historyCountBefore, let added = actionHistory.last?.card else { return }
+
+        // Đồng bộ đúng 1 lần sang Web Live Server 2 (bảng 5 lá/hàng không tụ)
+        if !isFromRemote {
+            syncCardAddedToWeb(added)
+        }
+
+        // Phản hồi âm thanh Ting / Đọc lá bài + tự đọc 2 nhà lớn nhất khi chia đủ bài
+        triggerCardEnteredFeedback(card: added)
+
+        if isReadyToCalculate {
+            let leadingCard = pendingLeadingCardForResult
+            pendingLeadingCardForResult = nil
+
+            if announceResultsEnabled {
+                let delay: TimeInterval = (voiceFeedbackMode == .ting) ? 0.30 : 0.18
+                VoiceFeedbackAudioService.shared.announceTopTwoResults(
+                    players: players,
+                    gameType: gameType,
+                    leadingCard: (voiceFeedbackMode == .speakCard) ? leadingCard : nil,
+                    delaySec: delay,
+                    isMicActiveProvider: { [weak self] in self?.isAnyVoiceRecording ?? false }
+                )
+            }
+
+            if isAnyVoiceRecording {
+                stopAllVoiceRecording()
+                self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    if self?.isAnyVoiceRecording == false {
+                        self?.voiceBannerText = nil
+                    }
+                }
+            }
+        }
     }
 
-    public func undoServer2Action() {
+    public func undoServer2Action(isFromRemote: Bool = false) {
         guard let lastAction = actionHistory.popLast() else { return }
         if lastAction.target == "COMMUNITY" {
             if !communityCards.isEmpty {
@@ -1888,7 +2044,14 @@ public class GameViewModel: ObservableObject {
                 isSelectingCommunity = false
             }
         }
+        lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
         updateServer2Evaluation()
+
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+            LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "DELETE")
+        }
     }
 
     public var canUndoServer2: Bool {
@@ -1910,7 +2073,14 @@ public class GameViewModel: ObservableObject {
         }
     }
 
-    public func resetServer2Table() {
+    public func resetServer2Table(isFromRemote: Bool = false) {
+        LicenseService.shared.checkLicenseOffline()
+        let shouldAutoRecord = LicenseService.shared.isVoiceUnlocked && (isVoiceMode || isAnyVoiceRecording)
+        if isAnyVoiceRecording {
+            stopAllVoiceRecording()
+            voiceBannerText = nil
+        }
+        VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
         for i in 0..<players.count {
             players[i].clearCards()
         }
@@ -1919,7 +2089,34 @@ public class GameViewModel: ObservableObject {
         roundRobinPointer = 0
         selectedPlayerIndex = 0
         isSelectingCommunity = false
+        hasCalculatedResults = false
+        isShowResultModal = false
+        showdownSummary = ""
+        confrontationMatrix.removeAll()
+        confirmedVoiceCards.removeAll()
+        currentSegmentConfirmedCards.removeAll()
+        currentSegmentMirrorCards.removeAll()
+        pendingTenWorkItem?.cancel()
+        pendingTenWorkItem = nil
+        pendingTenCard = nil
+        processedVoiceCardsCount = 0
+        currentVoiceSegmentID = 0
+        lastVoiceCardPlacedTime = 0
+        lastPlacedVoiceRank = nil
+        lastPlacedVoiceWasHidden = false
+        lastProcessedTokenIndex = -1
+        lastProcessedVoiceText = ""
+        pendingLeadingCardForResult = nil
         updateServer2Evaluation()
+
+        if shouldAutoRecord {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                self?.autoStartVoiceForNewRound()
+            }
+        }
+        if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode) {
+            LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
+        }
     }
 
     public func updateServer2Evaluation() {

@@ -3,6 +3,9 @@ import SwiftUI
 public struct ContentView: View {
     @StateObject private var viewModel = GameViewModel()
     @ObservedObject private var authManager = AppAuthManager.shared
+    @ObservedObject private var licenseService = LicenseService.shared
+    @ObservedObject private var remoteSocket = LiveRemoteSocketService.shared
+    @State private var isShowingSettings: Bool = false
     @AppStorage("server2_player_scale") private var playerScale: Double = 1.0
     
     public init() {}
@@ -14,47 +17,102 @@ public struct ContentView: View {
                 .ignoresSafeArea()
             
             VStack(spacing: 0) {
-                // 0. User Status Bar (Tài khoản & Đăng xuất)
-                HStack {
+                // 0. User Status Bar (Tài khoản, Đồng bộ Web S2, Mic/Key, Cài đặt & Đăng xuất)
+                HStack(spacing: 6) {
                     if let user = authManager.currentUsername {
-                        HStack(spacing: 4) {
-                            Image(systemName: "person.circle.fill")
-                                .foregroundColor(.cyan)
-                                .font(.system(size: 11, weight: .bold))
-                            Text(user)
-                                .font(.system(size: 11, weight: .bold, design: .rounded))
-                                .foregroundColor(.cyan)
-                            Text("• AceAnalytics Secured")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(.gray)
+                        Button(action: {
+                            if viewModel.isLiveSyncEnabled {
+                                viewModel.reconnectLiveSync()
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(remoteSocket.isConnected ? Color.green : (viewModel.isLiveSyncEnabled ? Color.orange : Color.gray))
+                                    .frame(width: 6, height: 6)
+                                Text(user)
+                                    .font(.system(size: 11, weight: .bold, design: .rounded))
+                                    .foregroundColor(.cyan)
+                                    .lineLimit(1)
+                                if viewModel.isLiveSyncEnabled {
+                                    Text(remoteSocket.isConnected ? "• Web S2" : "• Nối Web")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(remoteSocket.isConnected ? .green : .orange)
+                                        .lineLimit(1)
+                                }
+                            }
                         }
+                        .buttonStyle(PlainButtonStyle())
                     } else {
-                        Text("AceAnalytics Master Engine")
+                        Text("AceAnalytics")
                             .font(.system(size: 10, weight: .medium))
                             .foregroundColor(.gray)
                     }
                     
                     Spacer()
+
+                    // Nút Bật/Tắt Mic AI v8.0 (hoặc Mở Khóa Key nếu chưa kích hoạt)
+                    if licenseService.isVoiceUnlocked {
+                        Button(action: {
+                            viewModel.toggleVoiceRecognition()
+                        }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: viewModel.isAnyVoiceRecording ? "stop.circle.fill" : "mic.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text(viewModel.isAnyVoiceRecording ? "Dừng Mic" : "Giọng nói")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(viewModel.isAnyVoiceRecording ? Color.red : Color.green.opacity(0.85))
+                            .cornerRadius(6)
+                        }
+                    } else {
+                        Button(action: {
+                            viewModel.showVoiceLicenseModal = true
+                        }) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "key.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("Mở Giọng")
+                                    .font(.system(size: 10, weight: .bold))
+                            }
+                            .foregroundColor(Color(red: 0.10, green: 0.08, blue: 0.04))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color(red: 1.0, green: 0.82, blue: 0.25))
+                            .cornerRadius(6)
+                        }
+                    }
+
+                    // Nút Cài Đặt (Bản quyền Key, Khóa Giọng Chủ CAM++, Mic Apple, Nhật ký lời nói)
+                    Button(action: {
+                        isShowingSettings = true
+                    }) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.white.opacity(0.9))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.white.opacity(0.12))
+                            .cornerRadius(6)
+                    }
                     
                     Button(action: {
                         authManager.logout()
                     }) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "power")
-                                .font(.system(size: 10, weight: .bold))
-                            Text("Đăng xuất")
-                                .font(.system(size: 10, weight: .bold))
-                        }
-                        .foregroundColor(.red.opacity(0.9))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.red.opacity(0.12))
-                        .cornerRadius(6)
+                        Image(systemName: "power")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.red.opacity(0.9))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Color.red.opacity(0.14))
+                            .cornerRadius(6)
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 4)
-                .padding(.bottom, 2)
+                .padding(.bottom, 3)
                 .background(Color(red: 0.07, green: 0.09, blue: 0.14))
                 
                 // 1. TOP HEADER: Menu chọn thể loại Game & Số Tụ & Chế độ chia
@@ -198,6 +256,84 @@ public struct ContentView: View {
                 .padding(.top, 6)
                 .padding(.bottom, 6)
                 .background(Color(red: 0.09, green: 0.12, blue: 0.18))
+
+                // 1.5. DẢI TRẠNG THÁI GIỌNG NÓI AI v8.0 (Chỉ hiện khi đang bật Mic hoặc có thông báo Voice)
+                if licenseService.isVoiceUnlocked && (viewModel.isAnyVoiceRecording || viewModel.voiceBannerText != nil) {
+                    VStack(spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(viewModel.voiceBannerText ?? "🚀 AI 6000h đang nghe... Hãy đọc bài")
+                                .font(.system(size: 11, weight: .bold, design: .rounded))
+                                .foregroundColor(viewModel.isAnyVoiceRecording ? .green : .yellow)
+                                .lineLimit(1)
+
+                            Spacer()
+
+                            if viewModel.isAnyVoiceRecording {
+                                Text(viewModel.personalVoiceAI.clarityStatus)
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.white.opacity(0.9))
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        if viewModel.isAnyVoiceRecording {
+                            HStack(spacing: 6) {
+                                if viewModel.personalVoiceAI.hasOwnerVoiceprint {
+                                    Button(action: {
+                                        viewModel.personalVoiceAI.isOwnerVoiceLockEnabled.toggle()
+                                    }) {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "lock.fill" : "lock.open.fill")
+                                                .font(.system(size: 9, weight: .bold))
+                                            Text(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? "Giọng chủ: BẬT" : "Giọng chủ: TẮT")
+                                                .font(.system(size: 10, weight: .bold))
+                                        }
+                                        .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? .green : .gray)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled ? Color.green.opacity(0.18) : Color.white.opacity(0.08))
+                                        .cornerRadius(6)
+                                    }
+                                }
+
+                                Button(action: {
+                                    viewModel.isVoiceMode.toggle()
+                                }) {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: viewModel.isVoiceMode ? "keyboard" : "mic.fill")
+                                            .font(.system(size: 9, weight: .bold))
+                                        Text(viewModel.isVoiceMode ? "Hiện Bàn Phím" : "Ẩn Bàn Phím")
+                                            .font(.system(size: 10, weight: .bold))
+                                    }
+                                    .foregroundColor(.cyan)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.cyan.opacity(0.15))
+                                    .cornerRadius(6)
+                                }
+
+                                Spacer()
+
+                                Text(viewModel.personalVoiceAI.useAppleVoiceProcessing ? "Mic Apple" : "AI 6000h")
+                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.purple.opacity(0.18))
+                                    .cornerRadius(5)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(red: 0.08, green: 0.14, blue: 0.14))
+                    .overlay(
+                        Rectangle()
+                            .frame(height: 1)
+                            .foregroundColor(Color.green.opacity(0.25)),
+                        alignment: .bottom
+                    )
+                }
                 
                 // 2. BẢNG ĐỐI CHIẾU THỨ HẠNG REALTIME (Cross-Check Leaderboard)
                 if !viewModel.server2LeaderboardChain.isEmpty || !viewModel.server2WinnerTitle.isEmpty {
@@ -332,9 +468,86 @@ public struct ContentView: View {
                 Divider()
                     .background(Color.white.opacity(0.15))
                 
-                // 4. BÀN PHÍM PHƯƠNG ÁN 1 Ở DƯỚI CÙNG (13 Rô + 13 Thường không cần vuốt)
-                Server2KeypadView(viewModel: viewModel)
+                // 4. BÀN PHÍM SERVER 2 HOẶC KHUNG CHUYÊN GIỌNG NÓI
+                if licenseService.isVoiceUnlocked && viewModel.isVoiceMode {
+                    VStack(spacing: 8) {
+                        Button(action: {
+                            viewModel.toggleVoiceRecognition()
+                        }) {
+                            HStack(spacing: 10) {
+                                Image(systemName: viewModel.isAnyVoiceRecording ? "stop.circle.fill" : "mic.fill")
+                                    .font(.system(size: 24, weight: .bold))
+                                Text(viewModel.isAnyVoiceRecording ? "ĐANG NGHE — BẤM ĐỂ DỪNG" : "BẤM ĐỂ ĐỌC BÀI (AI 6000h)")
+                                    .font(.system(size: 14, weight: .black, design: .rounded))
+                            }
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(viewModel.isAnyVoiceRecording ? Color.red : Color.green.opacity(0.9))
+                            .cornerRadius(12)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button(action: {
+                                viewModel.undoServer2Action()
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.uturn.backward")
+                                    Text("Xóa 1 lá")
+                                }
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(viewModel.canUndoServer2 ? .white : .gray)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.white.opacity(0.10))
+                                .cornerRadius(9)
+                            }
+                            .disabled(!viewModel.canUndoServer2)
+
+                            Button(action: {
+                                viewModel.resetServer2Table()
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.counterclockwise")
+                                    Text("Ván Mới")
+                                }
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.red.opacity(0.8))
+                                .cornerRadius(9)
+                            }
+
+                            Button(action: {
+                                viewModel.isVoiceMode = false
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "keyboard")
+                                    Text("Bàn Phím")
+                                }
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.cyan)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.cyan.opacity(0.15))
+                                .cornerRadius(9)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(Color(red: 0.08, green: 0.10, blue: 0.15))
+                } else {
+                    Server2KeypadView(viewModel: viewModel)
+                }
             }
+        }
+        .sheet(isPresented: $isShowingSettings) {
+            SettingsView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.showVoiceLicenseModal) {
+            VoiceLicenseModalView()
         }
     }
 }

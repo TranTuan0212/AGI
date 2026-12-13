@@ -23,22 +23,23 @@ workflows:
       vars:
         XCODE_PROJECT: "CardGameApp.xcodeproj"
         XCODE_SCHEME: "CardGameApp"
-        BUNDLE_ID: "com.trantuan.cardgame.server2"
+        BUNDLE_ID: "com.trantuan.aceanalytics.pro"
     scripts:
       - name: Initialize Xcode Project
         script: |
+          set -e
           export PATH="/opt/homebrew/bin:$PATH"
           echo "Initializing project in $(pwd)..."
           if ! command -v xcodegen &> /dev/null; then
             echo "Installing xcodegen via Homebrew..."
-            brew install xcodegen || true
+            brew install xcodegen
           fi
-          if command -v xcodegen &> /dev/null; then
-            echo "Running xcodegen generate..."
-            xcodegen generate
-          fi
+          echo "Running xcodegen generate..."
+          xcodegen generate
+          echo "Verifying sherpa-onnx SPM package in generated project..."
+          grep -q "sherpa-onnx" "$XCODE_PROJECT/project.pbxproj"
           echo "Resolving Swift Package Manager dependencies..."
-          xcodebuild -resolvePackageDependencies -project "$XCODE_PROJECT" -scheme "$XCODE_SCHEME" || true
+          xcodebuild -resolvePackageDependencies -project "$XCODE_PROJECT" -scheme "$XCODE_SCHEME"
       - name: Build Xcode Archive
         script: |
           set -e
@@ -56,11 +57,14 @@ workflows:
         script: |
           set -e
           echo "Packaging IPA file..."
+          rm -rf "$PWD/build/output" "$PWD/build/Payload"
           mkdir -p "$PWD/build/output"
           mkdir -p "$PWD/build/Payload"
-          cp -r "$PWD/build/CardGameApp.xcarchive/Products/Applications/"*.app "$PWD/build/Payload/"
+          cp -R "$PWD/build/CardGameApp.xcarchive/Products/Applications/"*.app "$PWD/build/Payload/"
+          find "$PWD/build/Payload" -name "_CodeSignature" -type d -exec rm -rf {} + || true
+          find "$PWD/build/Payload" -name "embedded.mobileprovision" -type f -delete || true
           cd "$PWD/build"
-          zip -qr "NhapServer2.ipa" Payload
+          zip -qr -y "NhapServer2.ipa" Payload
           cp "NhapServer2.ipa" "CardGameApp.ipa"
           cp "NhapServer2.ipa" "GiaLapSoBai.ipa"
           mv "NhapServer2.ipa" output/

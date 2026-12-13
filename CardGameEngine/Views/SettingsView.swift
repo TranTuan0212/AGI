@@ -5,16 +5,10 @@ public struct SettingsView: View {
     @ObservedObject var viewModel: GameViewModel
     @Environment(\.presentationMode) var presentationMode
     
-    // Voice Training State for J - Q - K
-    @State private var selectedRankForTraining: Rank = .jack
-    @State private var isTrainingRecording: Bool = false
-    @State private var trainedSpokenText: String = ""
-    @State private var manualCustomKeyword: String = ""
-    @State private var customKeywordsVersion: Int = 0
-    @State private var recordedTokens: [String] = []
     @State private var isLogCopied: Bool = false
     @State private var isShowingLicenseModal: Bool = false
     @State private var isShowingFloatingConfig: Bool = false
+    @State private var isShowingPersonalAITraining: Bool = false
     @ObservedObject var licenseService = LicenseService.shared
     
     public var body: some View {
@@ -95,20 +89,181 @@ public struct SettingsView: View {
                     }
                 }
                 
+                Section(header: Text("🔊 Âm Thanh Đọc Bài & Kết Quả")) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Khi nhập lá bài (tay & giọng nói)")
+                                .font(.subheadline)
+                            Spacer()
+                            if viewModel.voiceFeedbackMode != .off {
+                                Button(action: {
+                                    VoiceFeedbackAudioService.shared.playPreview(
+                                        mode: viewModel.voiceFeedbackMode,
+                                        isMicActive: viewModel.isAnyVoiceRecording
+                                    )
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                        Text("Nghe thử")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.blue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.blue.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                        
+                        Picker("Phản hồi khi nhập bài", selection: $viewModel.voiceFeedbackMode) {
+                            ForEach(VoiceFeedbackMode.allCases) { mode in
+                                Text(mode.shortTitle).tag(mode)
+                            }
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        
+                        Text(viewModel.voiceFeedbackMode.descriptionVN)
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                    
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("Đọc to 2 nhà lớn nhất khi ra kết quả", isOn: $viewModel.announceResultsEnabled)
+                        
+                        HStack {
+                            Text("Mỗi nhà đọc 2 lần kèm lý do thắng (áp dụng mọi loại bài).")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Spacer()
+                            if viewModel.announceResultsEnabled {
+                                Button(action: {
+                                    VoiceFeedbackAudioService.shared.playResultAnnouncementPreview(
+                                        isMicActive: viewModel.isAnyVoiceRecording
+                                    )
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "speaker.wave.2.fill")
+                                        Text("Thử KQ")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                
                 if licenseService.isVoiceUnlocked {
-                    Section(header: Text("Chế Độ Giọng Nói (Voice Mode)")) {
+                    Section(header: Text("Chế Độ Giọng Nói (AI 6000h + Fast Silero)")) {
+                    Toggle("📡 Đồng bộ số lên Web Live Server 2", isOn: $viewModel.isLiveSyncEnabled)
                     Toggle("Chế độ chuyên giọng nói (Ẩn bàn phím)", isOn: $viewModel.isVoiceMode)
+                    
+                    Button(action: {
+                        viewModel.stopAllVoiceRecording()
+                        isShowingPersonalAITraining = true
+                    }) {
+                        HStack {
+                            Image(systemName: viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint ? "lock.fill" : "person.wave.2.fill")
+                                .foregroundColor(viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint ? .green : .purple)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("🔒 Khóa Giọng Chủ & Test Đọc Nhanh")
+                                    .fontWeight(.semibold)
+                                    .foregroundColor(.primary)
+                                Text(
+                                    viewModel.personalVoiceAI.hasOwnerVoiceprint
+                                    ? (viewModel.personalVoiceAI.isOwnerVoiceLockEnabled
+                                       ? "🔒 Đang khóa vân giọng chủ (\(viewModel.personalVoiceAI.ownerVoiceClipsCount) lượt) • Chống người lạ & tạp âm"
+                                       : "🔓 Đã có vân giọng chủ (\(viewModel.personalVoiceAI.ownerVoiceClipsCount) lượt) • Đang tắt")
+                                    : (viewModel.personalVoiceAI.isZipformerReady
+                                       ? "🚀 Sẵn sàng đọc nối nhanh 14 lá • Bấm để khóa giọng chủ (5s)"
+                                       : "Đang nạp AI Tiếng Việt 6000h...")
+                                )
+                                .font(.caption)
+                                .foregroundColor((viewModel.personalVoiceAI.isOwnerVoiceLockEnabled && viewModel.personalVoiceAI.hasOwnerVoiceprint) ? .green : (viewModel.personalVoiceAI.isZipformerReady ? .purple : .secondary))
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                    
+                    Toggle(
+                        viewModel.personalVoiceAI.hasOwnerVoiceprint
+                        ? "🔒 Khóa Vân Giọng Chủ (Chỉ nhận giọng bạn)"
+                        : "🔒 Khóa Vân Giọng Chủ (Thu 5s ở mục trên trước)",
+                        isOn: $viewModel.personalVoiceAI.isOwnerVoiceLockEnabled
+                    )
+                    .disabled(!viewModel.personalVoiceAI.hasOwnerVoiceprint || !viewModel.personalVoiceAI.isSpeakerModelReady)
+                    
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Mức lọc tiếng quạt & lời nói ngoài")
+                            .font(.subheadline)
+                        Picker("Mức lọc tiếng quạt & lời nói ngoài", selection: $viewModel.personalVoiceAI.sensitivity) {
+                            ForEach(PersonalAISensitivity.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(SegmentedPickerStyle())
+                        
+                        Text(viewModel.personalVoiceAI.calibrationSummary)
+                            .font(.caption2.bold())
+                            .foregroundColor(.purple)
+                    }
+                    .padding(.vertical, 2)
+                    
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle("🎙️ Chống ồn Mic Apple (Voice Isolation)", isOn: $viewModel.personalVoiceAI.useAppleVoiceProcessing)
+                        
+                        if viewModel.personalVoiceAI.useAppleVoiceProcessing {
+                            HStack {
+                                Text("Chế độ Mic iOS: \(viewModel.personalVoiceAI.appleMicModeName)")
+                                    .font(.caption.bold())
+                                    .foregroundColor(viewModel.personalVoiceAI.isAppleVoiceIsolationActive ? .green : .orange)
+                                Spacer()
+                                Button(action: {
+                                    viewModel.openAppleMicrophoneModesUI(autoStartMicIfNeeded: false)
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "slider.horizontal.3")
+                                        Text("Chọn Tách giọng")
+                                    }
+                                    .font(.caption.bold())
+                                    .foregroundColor(.purple)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.12))
+                                    .cornerRadius(8)
+                                }
+                                .buttonStyle(PlainButtonStyle())
+                            }
+                        }
+                        
+                        Text("Bật khi ngồi phòng ồn/nhiều người nói (dùng lọc đa-mic phần cứng Apple, vẫn chạy 100% AI 6000h chống ghép chữ). Tắt khi đặt máy xa trên bàn để thu nhạy tối đa. Bấm \"Chọn Tách giọng\" khi đang bật mic để khóa chế độ Tách giọng nói của iOS.")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 2)
                     
                     HStack {
                         Text("Thiết bị thu âm")
                         Spacer()
 
-                        Text(viewModel.voiceService.currentInputDeviceName)
+                        Text(viewModel.personalVoiceAI.currentInputDeviceName)
                             .font(.subheadline)
                             .foregroundColor(.blue)
                     }
                     
-                    Text("Khi bật, toàn bộ bàn phím chọn lá bài sẽ được ẩn đi. Ứng dụng chỉ hiển thị icon micro to bản cùng các thao tác liên quan, giúp nhập bài bằng giọng nói nhanh chóng và rộng rãi.")
+                    Text("Đang chạy 100% offline 🚀 Fast Silero VAD (~0.15s) + AI Tiếng Việt 6000h Dual-Pass + Tự học giọng riêng v4 (tùy chọn chống ồn đa-mic Apple Voice Isolation, không ghép số Apple, chặn tạp âm & lời nói ngoài).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -137,153 +292,6 @@ public struct SettingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
-                }
-                
-                Section(header: Text("🎙️ Bộ Lọc & Huấn Luyện Âm Đọc (J - Q - K)")) {
-                    Picker("Chọn lá bài", selection: $selectedRankForTraining) {
-                        Text("J (Bồi / 11)").tag(Rank.jack)
-                        Text("Q (Đầm / 12)").tag(Rank.queen)
-                        Text("K (Già / 13)").tag(Rank.king)
-                    }
-                    .pickerStyle(SegmentedPickerStyle())
-                    .padding(.vertical, 2)
-                    
-                    // Danh sách từ khóa đã học
-                    if !currentLearnedKeywords.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Từ khóa riêng của bạn cho \(selectedRankForTraining.displaySymbol):")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                            
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(currentLearnedKeywords, id: \.self) { word in
-                                        HStack(spacing: 4) {
-                                            Text(word)
-                                                .font(.subheadline.bold())
-                                            Button(action: {
-                                                VietnameseCardVoiceParser.removeCustomKeyword(word, for: selectedRankForTraining)
-                                                customKeywordsVersion += 1
-                                            }) {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .foregroundColor(.secondary)
-                                            }
-                                            .buttonStyle(PlainButtonStyle())
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color.blue.opacity(0.12))
-                                        .cornerRadius(12)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    } else {
-                        Text("Chưa có từ khóa riêng nào cho \(selectedRankForTraining.displaySymbol). Hãy thu âm phát âm của bạn hoặc gõ từ bên dưới.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    
-                    // Khu vực thu âm huấn luyện
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Button(action: {
-                                toggleTrainingRecording()
-                            }) {
-                                HStack(spacing: 6) {
-                                    Image(systemName: isTrainingRecording ? "stop.circle.fill" : "mic.fill")
-                                        .foregroundColor(isTrainingRecording ? .red : .blue)
-                                    Text(isTrainingRecording ? "DỪNG THU" : "🎙️ Bấm & Đọc Thử")
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(isTrainingRecording ? .red : .blue)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(isTrainingRecording ? Color.red.opacity(0.12) : Color.blue.opacity(0.12))
-                                .cornerRadius(8)
-                            }
-                            .buttonStyle(PlainButtonStyle())
-                            
-                            Spacer()
-                            
-                            if !recordedTokens.isEmpty {
-                                Button("Xóa gợi ý") {
-                                    recordedTokens.removeAll()
-                                    trainedSpokenText = ""
-                                }
-                                .font(.caption)
-                                .foregroundColor(.red)
-                            }
-                        }
-                        
-                        if !trainedSpokenText.isEmpty {
-                            HStack {
-                                Text("Mic nghe:")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                Text("\"\(trainedSpokenText)\"")
-                                    .font(.caption.bold())
-                                    .foregroundColor(.primary)
-                            }
-                        }
-                        
-                        // Hiển thị từng chữ/từ riêng biệt để người dùng chạm 1 cái là thêm ngay
-                        if !recordedTokens.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text("Chạm vào từ để thêm vào \(selectedRankForTraining.displaySymbol):")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(recordedTokens, id: \.self) { token in
-                                            Button(action: {
-                                                saveTrainedWord(token)
-                                            }) {
-                                                HStack(spacing: 4) {
-                                                    Image(systemName: "plus.circle.fill")
-                                                        .foregroundColor(.green)
-                                                    Text(token)
-                                                        .font(.subheadline.bold())
-                                                        .foregroundColor(.primary)
-                                                }
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(Color.green.opacity(0.15))
-                                                .cornerRadius(10)
-                                            }
-                                            .buttonStyle(PlainButtonStyle())
-                                        }
-                                    }
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        
-                        // Hoặc gõ chữ trực tiếp
-                        HStack {
-                            TextField("Hoặc gõ từ (vd: zi, dây, kiu...)", text: $manualCustomKeyword)
-                                .textFieldStyle(RoundedBorderTextFieldStyle())
-                            
-                            if !manualCustomKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Button("Thêm") {
-                                    saveTrainedWord(manualCustomKeyword)
-                                    manualCustomKeyword = ""
-                                }
-                                .buttonStyle(BorderedProminentButtonStyle())
-                            }
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-                
-                Section(header: Text("Tùy Chọn Bàn Phím Số A➔K (Tất Cả Trò Chơi)")) {
-                    Toggle("Chế độ không so chất (Bàn phím A➔K)", isOn: $viewModel.isRankOnlyMode)
-                    
-                    Text("Khi bật, tất cả các trò chơi sẽ dùng bàn phím số A➔K to bản, một lá có thể chọn nhiều lần (không khóa phím), không phân biệt chất bài.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
                 }
                 
                 Section(header: Text("Quy Ước So Chất Bài (Khi Chơi 52 Lá)")) {
@@ -343,7 +351,7 @@ public struct SettingsView: View {
                     }
                     
                     if viewModel.voiceService.voiceLogs.isEmpty {
-                        Text("Chưa có bản ghi âm lời nói nào. Hãy bật mic đọc bài để tự động lưu lại toàn bộ nhật ký từng chữ kèm timestamp (trước & sau khi Apple sửa) để gửi báo cáo.")
+                        Text("Chưa có bản ghi âm lời nói nào. Hãy bật mic đọc bài để tự động lưu nhật ký các lá AI Tự Train nhận diện và các tạp âm/lời nói ngoài bị chặn kèm timestamp.")
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
@@ -361,6 +369,14 @@ public struct SettingsView: View {
                 }
                 }
                 
+                Section(header: Text("Tùy Chọn Bàn Phím Số A➔K (Tất Cả Trò Chơi)")) {
+                    Toggle("Bàn phím số A➔K (Tất cả trò chơi)", isOn: $viewModel.isRankOnlyMode)
+                    
+                    Text("Khi bật, tất cả các trò chơi dùng bàn phím A➔K to bản. Chạm nhanh để nhập số không chất, hoặc bật công tắc Giữ vuốt ♥ ♦ ♣ ♠ dưới bàn phím rồi nhấn giữ số và vuốt lên chọn chất.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                
                 Section(header: Text("Hướng Dẫn Cơ Chế Chia Bài")) {
                     Text("• Chia Tuần Tự (Round-Robin): Khi bấm lá bài trên lưới 52 lá, lá bài sẽ tự động chia xoay vòng: Lá 1 vào A, Lá 2 vào B, Lá 3 vào C, Lá 4 vào A... đúng như ngoài đời thực.")
                         .font(.caption)
@@ -375,19 +391,12 @@ public struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("Xong") {
-                        if isTrainingRecording {
-                            viewModel.voiceService.stopRecording(callEndAudio: false)
-                            isTrainingRecording = false
-                        }
                         presentationMode.wrappedValue.dismiss()
                     }
                 }
             }
-            .onDisappear {
-                if isTrainingRecording {
-                    viewModel.voiceService.stopRecording(callEndAudio: false)
-                    isTrainingRecording = false
-                }
+            .onAppear {
+                licenseService.syncLicenseStatusFromServer()
             }
             .sheet(isPresented: $isShowingLicenseModal) {
                 VoiceLicenseModalView()
@@ -396,48 +405,9 @@ public struct SettingsView: View {
                 FloatingCloseButtonConfigView(viewModel: viewModel)
             }
         }
-
-    }
-    
-    private var currentLearnedKeywords: [String] {
-        _ = customKeywordsVersion
-        return VietnameseCardVoiceParser.getCustomKeywords(for: selectedRankForTraining)
-    }
-    
-    private func toggleTrainingRecording() {
-        if isTrainingRecording {
-            viewModel.voiceService.stopRecording(callEndAudio: false)
-            isTrainingRecording = false
-        } else {
-            trainedSpokenText = ""
-            recordedTokens.removeAll()
-            viewModel.voiceService.startRecording(
-                onResult: { text, _ in
-                    DispatchQueue.main.async {
-                        self.trainedSpokenText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let words = VietnameseCardVoiceParser.extractTrainingWords(text)
-                        for w in words {
-                            if !self.recordedTokens.contains(w) {
-                                self.recordedTokens.append(w)
-                            }
-                        }
-                    }
-                },
-                onError: { _ in
-                    DispatchQueue.main.async {
-                        self.isTrainingRecording = false
-                    }
-                }
-            )
-            isTrainingRecording = true
+        .sheet(isPresented: $isShowingPersonalAITraining) {
+            PersonalVoiceTrainingView(viewModel: viewModel)
         }
-    }
-    
-    private func saveTrainedWord(_ rawWord: String) {
-        let clean = rawWord.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !clean.isEmpty else { return }
-        VietnameseCardVoiceParser.addCustomKeyword(clean, for: selectedRankForTraining)
-        recordedTokens.removeAll { $0 == clean }
-        customKeywordsVersion += 1
+
     }
 }
