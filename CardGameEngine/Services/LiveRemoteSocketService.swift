@@ -38,6 +38,8 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
     public var onInitialStateCardsReceived: ((_ cards: [String], _ updatedAtMs: Double) -> Void)?
     /// Callback khi từ đồng âm của phòng vừa được cập nhật trên Server1
     public var onVoiceAliasesUpdated: ((_ aliases: [String: [String]]) -> Void)?
+    /// Callback khi bảng kết quả Top 3 vừa hiện lên trong phòng (dùng để dừng mic ngay kể cả ở chế độ 2 máy Mic rời)
+    public var onRoundResultReceived: (() -> Void)?
     /// Callback khi trạng thái kết nối thay đổi
     public var onConnectionStatusChanged: ((Bool) -> Void)?
 
@@ -322,6 +324,12 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
                         self.onVoiceAliasesUpdated?(rawMap)
                     }
                 }
+            } else if eventName == "round_result_updated", array.count > 1, let payload = array[1] as? [String: Any] {
+                if let topPlayers = payload["topPlayers"] as? [Any], !topPlayers.isEmpty {
+                    DispatchQueue.main.async {
+                        self.onRoundResultReceived?()
+                    }
+                }
             } else if eventName == "viewer_limit_reached", array.count > 1, let payload = array[1] as? [String: Any] {
                 let msg = (payload["message"] as? String) ?? "Phòng đang đầy giới hạn kết nối"
                 DispatchQueue.main.async {
@@ -410,10 +418,13 @@ public class LiveRemoteSocketService: NSObject, ObservableObject {
         postVoiceHTTP(path: "/api/voice/round-result", body: dict)
     }
 
-    /// Xóa bảng kết quả Top 3 trên Web khi sang ván mới / Undo / Reset
-    public func sendClearRoundResult(roomId: String? = nil) {
+    /// Xóa bảng kết quả Top 3 (và tùy chọn xóa luôn dãy số trên Web khi bấm Làm mới trên điện thoại)
+    public func sendClearRoundResult(roomId: String? = nil, clearCards: Bool = false) {
         let targetRoom = roomId ?? AppAuthManager.shared.currentUserId ?? self.activeRoomId ?? AppAuthManager.shared.currentUsername ?? "viewer"
-        let dict: [String: Any] = ["roomId": targetRoom]
+        var dict: [String: Any] = ["roomId": targetRoom]
+        if clearCards {
+            dict["clearCards"] = true
+        }
         if let jsonData = try? JSONSerialization.data(withJSONObject: dict),
            let jsonStr = String(data: jsonData, encoding: .utf8) {
             let packet = "42[\"live_round_result_clear\",\(jsonStr)]"

@@ -140,6 +140,13 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
     private var onRejectedNoise: ((_ reason: String, _ rms: Float) -> Void)?
     private var onStatusChange: ((_ isRecording: Bool, _ level: Float, _ clarity: String, _ color: String, _ deviceName: String) -> Void)?
     private var onFallbackNeeded: ((_ reason: String) -> Void)?
+    /// Callback khi Server1 thông báo đã hiện bảng kết quả -> dừng mic ngay (hỗ trợ cả chế độ 2 máy Chỉ Làm Mic)
+    public var onServerStopMicRequested: ((_ message: String) -> Void)?
+
+    /// Kiểm tra thực tế mic đang phát hoặc đang trong quá trình nối WebSocket (tránh bỏ sót stopStreaming do race condition)
+    public var isStreamingOrConnecting: Bool {
+        return isStreaming || isConnected || webSocketTask != nil || connectTimeoutWorkItem != nil
+    }
 
     private override init() {
         let savedMode = UserDefaults.standard.string(forKey: "server1_voice_denoise_mode") ?? ServerVoiceDenoiseMode.auto.rawValue
@@ -526,6 +533,11 @@ public class RemoteVoiceStreamService: NSObject, ObservableObject {
                 let reason = (json["reason"] as? String) ?? "Đã chặn tạp âm"
                 let rms = Float((json["rms"] as? Double) ?? 0.0)
                 self.onRejectedNoise?(reason, rms)
+
+            case "round_result_stop_mic":
+                let msg = (json["message"] as? String) ?? "✅ Đã hiện bảng kết quả - Đã dừng mic"
+                self.stopStreaming()
+                self.onServerStopMicRequested?(msg)
 
             case "error":
                 let msg = (json["message"] as? String) ?? "Server Voice AI lỗi"

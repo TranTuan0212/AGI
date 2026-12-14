@@ -64,7 +64,14 @@ public class GameViewModel: ObservableObject {
     
     // Result State
     @Published public var hasCalculatedResults: Bool = false
-    @Published public var isShowResultModal: Bool = false
+    @Published public var isShowResultModal: Bool = false {
+        didSet {
+            // Bất cứ lúc nào bảng kết quả hiện lên đều dừng mic ngay lập tức
+            if isShowResultModal {
+                stopAllVoiceRecording()
+            }
+        }
+    }
     @Published public var isShowingHistory: Bool = false
     @Published public var showdownSummary: String = ""
     @Published public var confrontationMatrix: [[String]] = []
@@ -125,7 +132,7 @@ public class GameViewModel: ObservableObject {
     }
     
     public var isAnyVoiceRecording: Bool {
-        return voiceService.isRecording || personalVoiceAI.isRecording || remoteVoiceStream.isStreaming
+        return voiceService.isRecording || personalVoiceAI.isRecording || remoteVoiceStream.isStreamingOrConnecting
     }
     private struct SegmentMirrorSlot {
         let rank: Rank
@@ -397,7 +404,7 @@ public class GameViewModel: ObservableObject {
     
     public func stopAllVoiceRecording() {
         personalVoiceAI.stopRecording()
-        if remoteVoiceStream.isStreaming {
+        if remoteVoiceStream.isStreamingOrConnecting {
             remoteVoiceStream.stopStreaming()
         }
         // Apple Speech đã tắt hoàn toàn: chỉ đồng bộ lại trạng thái UI của voiceService,
@@ -476,7 +483,7 @@ public class GameViewModel: ObservableObject {
         }
         if !isFromRemote && (isLiveSyncEnabled || isOnlineRemoteMode || useServerVoiceAI) {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
-            LiveRemoteSocketService.shared.sendClearRoundResult()
+            LiveRemoteSocketService.shared.sendClearRoundResult(clearCards: true)
         }
     }
     
@@ -526,7 +533,7 @@ public class GameViewModel: ObservableObject {
         }
         if isLiveSyncEnabled || isOnlineRemoteMode || useServerVoiceAI {
             LiveRemoteSocketService.shared.sendRemoteCard(cardValue: nil, action: "CLEAR")
-            LiveRemoteSocketService.shared.sendClearRoundResult()
+            LiveRemoteSocketService.shared.sendClearRoundResult(clearCards: true)
         }
     }
     
@@ -1022,6 +1029,18 @@ public class GameViewModel: ObservableObject {
             self.remoteVoiceStream.applyServerAliasesPayload(aliases)
             self.personalVoiceAI.applySyncedServerAliases(aliases)
         }
+        LiveRemoteSocketService.shared.onRoundResultReceived = { [weak self] in
+            guard let self = self else { return }
+            if self.isAnyVoiceRecording {
+                self.stopAllVoiceRecording()
+                self.voiceBannerText = "✅ Đã hiện bảng kết quả - Đã dừng mic"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                    if self?.isAnyVoiceRecording == false {
+                        self?.voiceBannerText = nil
+                    }
+                }
+            }
+        }
         LiveRemoteSocketService.shared.onConnectionStatusChanged = { [weak self] connected in
             DispatchQueue.main.async {
                 self?.isOnlineRemoteConnected = connected
@@ -1242,8 +1261,10 @@ public class GameViewModel: ObservableObject {
     }
 
     private func startActiveVoiceEngine(errorDuration: Double) {
+        guard !isShowResultModal else { return }
         personalVoiceAI.requestMicrophonePermission { [weak self] granted in
             guard let self = self else { return }
+            guard !self.isShowResultModal else { return }
             guard granted else {
                 self.voiceBannerText = "Chưa cấp quyền microphone trong Cài đặt iPhone."
                 return
@@ -1283,6 +1304,17 @@ public class GameViewModel: ObservableObject {
         let rolePrefix = remoteVoiceStream.isMicOnlyMode ? "🎙️ Mic rời -> Server1" : "☁️ Mic iPhone -> Server1"
         self.voiceBannerText = "\(rolePrefix) [\(modeTitle)]... Hãy đọc bài"
 
+        remoteVoiceStream.onServerStopMicRequested = { [weak self] msg in
+            guard let self = self else { return }
+            self.stopAllVoiceRecording()
+            self.voiceBannerText = msg
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+                if self?.isAnyVoiceRecording == false {
+                    self?.voiceBannerText = nil
+                }
+            }
+        }
+
         remoteVoiceStream.startStreaming(
             serverURL: auth.serverURL,
             token: token,
@@ -1314,6 +1346,7 @@ public class GameViewModel: ObservableObject {
             },
             onFallbackNeeded: { [weak self] reason in
                 guard let self = self else { return }
+                guard !self.isShowResultModal else { return }
                 self.voiceService.appendActionLog("⚠️ [Fallback Offline] \(reason)")
                 self.voiceBannerText = "⚠️ \(reason)"
                 self.startLocalPersonalVoiceAI(errorDuration: errorDuration)
@@ -1801,7 +1834,6 @@ public class GameViewModel: ObservableObject {
         }
         
         hasCalculatedResults = true
-        isShowResultModal = true
         
         // Ghi lại lịch sử ván đấu (Match History)
         recordMatchToHistory()
@@ -1811,10 +1843,11 @@ public class GameViewModel: ObservableObject {
         
         let leadingCard = pendingLeadingCardForResult
         pendingLeadingCardForResult = nil
+        let wasRecording = isAnyVoiceRecording
         
         // Đọc to xoay vòng 2 lượt qua 2 nhà lớn nhất + lý do thắng ngay khi ra bảng kết quả
-        // Lưu ý: gọi announceTopTwoResults TRƯỚC stopAllVoiceRecording() để gắn cờ isSpeakingOrPending = true,
-        // ngăn SpeechRecognitionService.stopRecording() gọi setActive(false) làm tắt tiếng giữa chừng!
+        // Lưu ý: gọi announceTopTwoResults TRƯỚC isShowResultModal = true / stopAllVoiceRecording() để gắn cờ isSpeakingOrPending = true,
+        // ngăn AVAudioSession.setActive(false) làm tắt tiếng giữa chừng!
         if announceAudio && announceResultsEnabled {
             let delay: TimeInterval = (voiceFeedbackMode == .ting) ? 0.30 : 0.18
             VoiceFeedbackAudioService.shared.announceTopTwoResults(
@@ -1826,9 +1859,11 @@ public class GameViewModel: ObservableObject {
             )
         }
         
-        if announceAudio && isAnyVoiceRecording {
+        // Bật bảng kết quả -> tự động dừng mic vô điều kiện (kể cả khi announceAudio == false)
+        isShowResultModal = true
+        if wasRecording || isAnyVoiceRecording {
             stopAllVoiceRecording()
-            self.voiceBannerText = "✅ Đã chia đủ bài - Xong ván!"
+            self.voiceBannerText = "✅ Đã hiện bảng kết quả - Đã dừng mic"
             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                 if self?.isAnyVoiceRecording == false {
                     self?.voiceBannerText = nil

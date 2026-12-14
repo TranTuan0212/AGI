@@ -277,9 +277,8 @@ public struct ContentView: View {
                 }
             }
             .sheet(isPresented: $viewModel.isShowResultModal, onDismiss: {
-                if viewModel.isVoiceMode {
-                    viewModel.resetTable()
-                }
+                // Đóng bảng kết quả GIỮ NGUYÊN bài & kết quả trên Web; chỉ khi bấm Làm mới / VÁN MỚI trên điện thoại mới xóa
+                VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
             }) {
                 ResultModalView(viewModel: viewModel)
             }

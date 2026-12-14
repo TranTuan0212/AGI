@@ -86,9 +86,6 @@ public struct ResultModalView: View {
                         Button(action: {
                             VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
                             viewModel.isShowResultModal = false
-                            if viewModel.isVoiceMode {
-                                viewModel.resetTable()
-                            }
                         }) {
                             VStack(spacing: 2) {
                                 Image(systemName: "xmark")
@@ -140,9 +137,6 @@ public struct ResultModalView: View {
                     Button(action: {
                         VoiceFeedbackAudioService.shared.stopSpeakingIfNeeded()
                         viewModel.isShowResultModal = false
-                        if viewModel.isVoiceMode {
-                            viewModel.resetTable()
-                        }
                     }) {
                         HStack(spacing: 4) {
                             Image(systemName: "xmark.circle.fill")
